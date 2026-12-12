@@ -1,0 +1,5 @@
+# Use rustc's bundled LLVM `rust-lld` linker on `x86_64-pc-windows-gnu` so paths containing
+# non-ASCII Unicode characters (e.g., Turkish `ı` in user profile directories) link cleanly
+# without hitting MinGW GNU ld's legacy ANSI codepage limitation.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "linker=rust-lld", "-C", "linker-flavor=ld.lld"]

@@ -1,0 +1,599 @@
+//! Keystroke-by-keystroke replay driver running `DaemonController` with an in-process
+//! mock platform adapter and headless overlay renderer.
+
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use core_types::{
+    tr_to_lowercase, AppCategory, CaretContext, CoreError, EditAction, FocusState, InputState,
+    OverlayRenderer, PlatformAdapter, Rect, RenderCommand, RenderMode, StyleProfileStore,
+    Suggestion, SuggestionEngine,
+};
+
+use crate::config::DaemonConfig;
+use crate::controller::DaemonController;
+use crate::metrics::{MetricsAccumulator, ScenarioMetrics};
+use crate::scenarios::ReplayScenario;
+
+/// Lightweight reference adapter allowing a single loaded `SuggestionEngine` to be shared
+/// across all replay scenarios without reloading the model bundle.
+pub struct EngineRef<'a, E: SuggestionEngine>(pub &'a E);
+
+impl<E: SuggestionEngine> SuggestionEngine for EngineRef<'_, E> {
+    fn suggest(
+        &self,
+        state: &InputState,
+        app: AppCategory,
+        deasciify_enabled: bool,
+    ) -> Option<Suggestion> {
+        self.0.suggest(state, app, deasciify_enabled)
+    }
+
+    fn suggest_candidates(
+        &self,
+        state: &InputState,
+        app: AppCategory,
+        deasciify_enabled: bool,
+        limit: usize,
+    ) -> Vec<Suggestion> {
+        self.0
+            .suggest_candidates(state, app, deasciify_enabled, limit)
+    }
+}
+
+/// Lightweight mutable reference adapter allowing a `StyleProfileStore` to be passed into
+/// `DaemonController` across multiple replay scenarios.
+pub struct StyleRef<'a, S: StyleProfileStore>(pub &'a mut S);
+
+impl<S: StyleProfileStore> StyleProfileStore for StyleRef<'_, S> {
+    fn record_word(&mut self, app: AppCategory, prev_words: &[String], word: &str) {
+        self.0.record_word(app, prev_words, word);
+    }
+
+    fn record_accepted(&mut self, app: AppCategory, prev_words: &[String], word: &str) {
+        self.0.record_accepted(app, prev_words, word);
+    }
+
+    fn record_rejected(&mut self, app: AppCategory, prev_words: &[String], word: &str) {
+        self.0.record_rejected(app, prev_words, word);
+    }
+
+    fn score_boost(&self, app: AppCategory, prev_words: &[String], candidate: &str) -> f32 {
+        self.0.score_boost(app, prev_words, candidate)
+    }
+
+    fn start_new_session(&mut self) {
+        self.0.start_new_session();
+    }
+
+    fn reset(&mut self) -> Result<(), CoreError> {
+        self.0.reset()
+    }
+
+    fn export_json(&self) -> Result<String, CoreError> {
+        self.0.export_json()
+    }
+}
+
+/// Controllable in-memory `PlatformAdapter` simulating an active editable document buffer.
+pub struct MockPlatformAdapter {
+    events: VecDeque<EditAction>,
+    focus: FocusState,
+    caret: CaretContext,
+    document: String,
+    hwkb_enabled: bool,
+}
+
+impl MockPlatformAdapter {
+    pub fn new(app_category: AppCategory, process_name: &str) -> Self {
+        let is_chromium = matches!(
+            tr_to_lowercase(process_name).as_str(),
+            "chrome.exe" | "msedge.exe" | "discord.exe" | "slack.exe" | "whatsapp.exe"
+        );
+        Self {
+            events: VecDeque::new(),
+            focus: FocusState {
+                hwnd: 0x1000,
+                process_name: process_name.to_string(),
+                window_title: format!("Replay Eval - {process_name}"),
+                app_category,
+                focus_verified: true,
+                is_password: false,
+                is_editable: true,
+                is_menu_open: false,
+                is_denylisted: false,
+                is_fullscreen_game: false,
+            },
+            caret: CaretContext {
+                rect: Some(Rect::new(160, 240, 2, 18)),
+                control_bounds: Some(Rect::new(40, 80, 960, 600)),
+                font_height_px: Some(16.0),
+                font_family: Some("Segoe UI".to_string()),
+                is_end_of_line: true,
+                is_dark_theme: Some(false),
+                app_category,
+                process_name: process_name.to_string(),
+                window_title: format!("Replay Eval - {process_name}"),
+                is_chromium_or_electron: is_chromium,
+            },
+            document: String::new(),
+            hwkb_enabled: false,
+        }
+    }
+
+    pub fn reset_document(&mut self) {
+        self.document.clear();
+    }
+
+    pub fn push_user_char(&mut self, ch: char) {
+        self.document.push(ch);
+    }
+
+    #[cfg(test)]
+    pub fn document(&self) -> &str {
+        &self.document
+    }
+}
+
+impl PlatformAdapter for MockPlatformAdapter {
+    fn poll_event(&mut self) -> Option<EditAction> {
+        self.events.pop_front()
+    }
+
+    fn query_focus(&self) -> Result<FocusState, CoreError> {
+        Ok(self.focus.clone())
+    }
+
+    fn query_caret(&self) -> Result<CaretContext, CoreError> {
+        Ok(self.caret.clone())
+    }
+
+    fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
+        self.document.push_str(text);
+        Ok(())
+    }
+
+    fn inject_replace(
+        &mut self,
+        backspaces: usize,
+        replacement: &str,
+        _is_electron: bool,
+    ) -> Result<(), CoreError> {
+        for _ in 0..backspaces {
+            self.document.pop();
+        }
+        self.document.push_str(replacement);
+        Ok(())
+    }
+
+    fn is_hwkb_text_prediction_enabled(&self) -> bool {
+        self.hwkb_enabled
+    }
+}
+
+/// Zero-overhead headless `OverlayRenderer` recording render/hide transitions for offline eval.
+#[derive(Debug, Default)]
+pub struct HeadlessOverlayRenderer {
+    last_command: Option<RenderCommand>,
+    visible: bool,
+    render_count: usize,
+    hide_count: usize,
+}
+
+#[cfg(test)]
+impl HeadlessOverlayRenderer {
+    pub fn last_command(&self) -> Option<&RenderCommand> {
+        self.last_command.as_ref()
+    }
+
+    pub fn visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn render_count(&self) -> usize {
+        self.render_count
+    }
+
+    pub fn hide_count(&self) -> usize {
+        self.hide_count
+    }
+}
+
+impl OverlayRenderer for HeadlessOverlayRenderer {
+    fn render(&mut self, cmd: &RenderCommand) -> Result<(), CoreError> {
+        self.render_count += 1;
+        self.visible = cmd.mode != RenderMode::Suppressed && cmd.suggestion.is_some();
+        self.last_command = Some(cmd.clone());
+        Ok(())
+    }
+
+    fn hide(&mut self) -> Result<(), CoreError> {
+        self.hide_count += 1;
+        self.visible = false;
+        Ok(())
+    }
+}
+
+/// Executes a single Turkish replay scenario keystroke-by-keystroke on `DaemonController`,
+/// measuring per-keystroke latency, KSR, Acceptance Rate, and False-Accept Risk.
+#[cfg(test)]
+pub fn run_scenario<E: SuggestionEngine, S: StyleProfileStore>(
+    scenario: &ReplayScenario,
+    engine: &E,
+    style: &mut S,
+    max_p95_ms: f64,
+) -> Result<(ScenarioMetrics, Vec<f64>), CoreError> {
+    run_scenario_with_suggester(scenario, engine, style, max_p95_ms, None)
+}
+
+/// Optional ungated Top-K next-word predictor callback for measuring language-model Top-1/Top-3
+/// next-word accuracy independently of UI confidence gating.
+pub type NextWordTopKFn<E> =
+    fn(&E, &InputState, AppCategory, &dyn StyleProfileStore, usize) -> Vec<Suggestion>;
+
+/// Executes a single Turkish replay scenario with an optional direct style-aware suggester hook
+/// (e.g., wiring `TurkishNlpEngine::suggest_candidates_with_style`).
+#[allow(dead_code)]
+pub fn run_scenario_with_suggester<'a, E: SuggestionEngine, S: StyleProfileStore>(
+    scenario: &ReplayScenario,
+    engine: &'a E,
+    style: &mut S,
+    max_p95_ms: f64,
+    style_suggester: Option<crate::controller::StyleAwareSuggestFn<EngineRef<'a, E>>>,
+) -> Result<(ScenarioMetrics, Vec<f64>), CoreError> {
+    run_scenario_with_hooks(scenario, engine, style, max_p95_ms, style_suggester, None)
+}
+
+/// Same as [`run_scenario_with_suggester`] with an optional ungated Top-K next-word evaluator hook.
+pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
+    scenario: &ReplayScenario,
+    engine: &'a E,
+    style: &mut S,
+    max_p95_ms: f64,
+    style_suggester: Option<crate::controller::StyleAwareSuggestFn<EngineRef<'a, E>>>,
+    next_word_top_k: Option<NextWordTopKFn<EngineRef<'a, E>>>,
+) -> Result<(ScenarioMetrics, Vec<f64>), CoreError> {
+    let platform = MockPlatformAdapter::new(scenario.app_category, scenario.process_name);
+    let renderer = HeadlessOverlayRenderer::default();
+    let config = DaemonConfig {
+        deasciify_enabled: scenario.deasciify_enabled,
+        ..DaemonConfig::default()
+    };
+
+    let mut controller = DaemonController::new(
+        platform,
+        EngineRef(engine),
+        StyleRef(style),
+        renderer,
+        config,
+    );
+    if let Some(suggester) = style_suggester {
+        controller = controller.with_style_aware_suggester(suggester);
+    }
+
+    let mut acc = MetricsAccumulator::default();
+    let mut ts_ms: u64 = 1_000;
+
+    for case in &scenario.cases {
+        acc.sentences_evaluated += 1;
+        // Fresh focus cycle per sentence case.
+        controller.platform_mut().reset_document();
+        controller.handle_action(EditAction::FocusChanged {
+            hwnd: 0x1000,
+            timestamp_ms: ts_ms,
+        })?;
+        ts_ms += 50;
+
+        acc.baseline_keystrokes += case.typed_input.chars().count();
+
+        let typed_words: Vec<&str> = case.typed_input.split_whitespace().collect();
+        let target_words: Vec<&str> = case.expected_target.split_whitespace().collect();
+
+        let mut word_idx = 0usize;
+        while word_idx < typed_words.len() && word_idx < target_words.len() {
+            let typed_word = typed_words[word_idx];
+            let target_word = target_words[word_idx];
+            let target_lower = tr_to_lowercase(target_word);
+            let two_word_target_lower = if word_idx + 1 < target_words.len() {
+                Some(format!(
+                    "{target_lower} {}",
+                    tr_to_lowercase(target_words[word_idx + 1])
+                ))
+            } else {
+                None
+            };
+
+            // Check post-space next-word prediction accuracy and whether active suggestion matches!
+            if word_idx > 0 {
+                acc.next_word_opportunities += 1;
+                let top3 = match next_word_top_k {
+                    Some(f) => f(
+                        &EngineRef(engine),
+                        controller.input_state(),
+                        scenario.app_category,
+                        controller.style().0,
+                        3,
+                    ),
+                    None => match style_suggester {
+                        Some(f) => f(
+                            &EngineRef(engine),
+                            controller.input_state(),
+                            scenario.app_category,
+                            scenario.deasciify_enabled,
+                            controller.style().0,
+                            3,
+                        ),
+                        None => engine.suggest_candidates(
+                            controller.input_state(),
+                            scenario.app_category,
+                            scenario.deasciify_enabled,
+                            3,
+                        ),
+                    },
+                };
+                let matches_next = |s: &Suggestion| -> bool {
+                    if let Suggestion::AppendSuffix { suffix, .. } = s {
+                        let c = tr_to_lowercase(suffix.trim());
+                        c == target_lower
+                            || two_word_target_lower.as_deref() == Some(c.as_str())
+                            || c.split_whitespace().next() == Some(target_lower.as_str())
+                    } else {
+                        false
+                    }
+                };
+                if top3.first().is_some_and(matches_next) {
+                    acc.next_word_top1_hits += 1;
+                }
+                if top3.iter().take(3).any(matches_next) {
+                    acc.next_word_top3_hits += 1;
+                }
+
+                if let Some(suggestion) = controller.active_suggestion().cloned() {
+                    acc.suggestions_shown += 1;
+                    if let Suggestion::AppendSuffix { suffix, .. } = &suggestion {
+                        let cand_lower = tr_to_lowercase(suffix.trim());
+                        let matched_words = if two_word_target_lower.as_deref()
+                            == Some(cand_lower.as_str())
+                            && suffix.chars().count() >= 3
+                        {
+                            2usize
+                        } else if cand_lower == target_lower && suffix.chars().count() >= 2 {
+                            1usize
+                        } else {
+                            0usize
+                        };
+
+                        if matched_words > 0 {
+                            ts_ms += 160;
+                            let t0 = Instant::now();
+                            controller.handle_action(EditAction::AcceptTab {
+                                timestamp_ms: ts_ms,
+                            })?;
+                            acc.record_latency(t0.elapsed().as_secs_f64() * 1000.0);
+                            acc.suggestions_accepted += 1;
+                            acc.actual_keystrokes += 1;
+                            word_idx += matched_words;
+
+                            // Emit trailing space if another word follows.
+                            if word_idx < typed_words.len() {
+                                ts_ms += 60;
+                                controller.platform_mut().push_user_char(' ');
+                                let t_sp = Instant::now();
+                                controller.handle_action(EditAction::WordBoundary {
+                                    ch: ' ',
+                                    timestamp_ms: ts_ms,
+                                })?;
+                                acc.record_latency(t_sp.elapsed().as_secs_f64() * 1000.0);
+                                acc.actual_keystrokes += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    acc.suggestions_mismatched += 1;
+                }
+            }
+
+            // Type the word character-by-character until completed or accepted via Tab.
+            acc.mid_word_opportunities += 1;
+            let typed_chars: Vec<char> = typed_word.chars().collect();
+            let mut char_idx = 0;
+            let mut words_advanced = 1usize;
+
+            while char_idx < typed_chars.len() {
+                let ch = typed_chars[char_idx];
+                ts_ms += 60;
+                controller.platform_mut().push_user_char(ch);
+                let t0 = Instant::now();
+                controller.handle_action(EditAction::InsertText {
+                    text: ch.to_string(),
+                    timestamp_ms: ts_ms,
+                })?;
+                acc.record_latency(t0.elapsed().as_secs_f64() * 1000.0);
+                acc.actual_keystrokes += 1;
+                char_idx += 1;
+
+                if let Some(suggestion) = controller.active_suggestion().cloned() {
+                    acc.suggestions_shown += 1;
+                    let cur_word = controller.input_state().current_word();
+                    let at_end = char_idx == typed_chars.len();
+                    let matches_two = two_word_target_lower.as_deref().is_some_and(|two_target| {
+                        suggestion_matches_word(cur_word, &suggestion, two_target, false)
+                    });
+                    let matches_one =
+                        suggestion_matches_word(cur_word, &suggestion, &target_lower, at_end);
+
+                    if matches_two || matches_one {
+                        ts_ms += 160;
+                        let t_tab = Instant::now();
+                        controller.handle_action(EditAction::AcceptTab {
+                            timestamp_ms: ts_ms,
+                        })?;
+                        acc.record_latency(t_tab.elapsed().as_secs_f64() * 1000.0);
+                        acc.suggestions_accepted += 1;
+                        acc.mid_word_completed_words += 1;
+                        acc.actual_keystrokes += 1;
+                        words_advanced = if matches_two { 2 } else { 1 };
+                        break;
+                    } else {
+                        acc.suggestions_mismatched += 1;
+                    }
+                }
+            }
+
+            word_idx += words_advanced;
+
+            // Emit space between words (triggers Mode B post-space next-word prediction).
+            if word_idx < typed_words.len() {
+                ts_ms += 60;
+                controller.platform_mut().push_user_char(' ');
+                let t_sp = Instant::now();
+                controller.handle_action(EditAction::WordBoundary {
+                    ch: ' ',
+                    timestamp_ms: ts_ms,
+                })?;
+                acc.record_latency(t_sp.elapsed().as_secs_f64() * 1000.0);
+                acc.actual_keystrokes += 1;
+            }
+        }
+    }
+
+    let metrics = acc.finalize(scenario.id, scenario.name, max_p95_ms);
+    Ok((metrics, acc.latencies_ms))
+}
+
+fn suggestion_matches_word(
+    current_word: &str,
+    suggestion: &Suggestion,
+    target_lower: &str,
+    at_end_of_typed_word: bool,
+) -> bool {
+    match suggestion {
+        Suggestion::AppendSuffix { suffix, .. } => {
+            let candidate = format!("{current_word}{suffix}");
+            let cand_lower = tr_to_lowercase(candidate.trim());
+            cand_lower == target_lower
+                && (suffix.chars().count() >= 2
+                    || (current_word.ends_with('\'') && !suffix.is_empty()))
+        }
+        Suggestion::ReplaceCurrentWord {
+            backspaces,
+            replacement,
+            ..
+        } => {
+            let mut chars: Vec<char> = current_word.chars().collect();
+            let keep = chars.len().saturating_sub(*backspaces);
+            chars.truncate(keep);
+            let mut candidate: String = chars.into_iter().collect();
+            candidate.push_str(replacement);
+            let cand_lower = tr_to_lowercase(candidate.trim());
+            // Accept exact deasciify/morphological word match (either mid-word saving chars or at end fixing diacritics).
+            cand_lower == target_lower
+                && (at_end_of_typed_word || current_word.chars().count() < target_lower.chars().count())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenarios::build_scenarios;
+    use core_types::SuggestionSource;
+
+    struct DemoEngine;
+
+    impl SuggestionEngine for DemoEngine {
+        fn suggest(
+            &self,
+            state: &InputState,
+            _app: AppCategory,
+            deasciify_enabled: bool,
+        ) -> Option<Suggestion> {
+            self.suggest_candidates(state, _app, deasciify_enabled, 1)
+                .into_iter()
+                .next()
+        }
+
+        fn suggest_candidates(
+            &self,
+            state: &InputState,
+            _app: AppCategory,
+            deasciify_enabled: bool,
+            _limit: usize,
+        ) -> Vec<Suggestion> {
+            let cur = state.current_word();
+            if cur == "merh" {
+                return vec![Suggestion::AppendSuffix {
+                    suffix: "aba".into(),
+                    confidence: 0.9,
+                    source: SuggestionSource::Lexicon,
+                }];
+            }
+            if cur == "cok" && deasciify_enabled {
+                return vec![Suggestion::ReplaceCurrentWord {
+                    backspaces: 3,
+                    replacement: "çok".into(),
+                    display: "çok".into(),
+                    confidence: 0.9,
+                    source: SuggestionSource::Deasciifier,
+                }];
+            }
+            Vec::new()
+        }
+    }
+
+    #[derive(Default)]
+    struct NoOpStyle;
+
+    impl StyleProfileStore for NoOpStyle {
+        fn record_word(&mut self, _app: AppCategory, _prev_words: &[String], _word: &str) {}
+        fn record_accepted(&mut self, _app: AppCategory, _prev_words: &[String], _word: &str) {}
+        fn record_rejected(&mut self, _app: AppCategory, _prev_words: &[String], _word: &str) {}
+        fn score_boost(&self, _app: AppCategory, _prev_words: &[String], _candidate: &str) -> f32 {
+            0.0
+        }
+        fn start_new_session(&mut self) {}
+        fn reset(&mut self) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn export_json(&self) -> Result<String, CoreError> {
+            Ok("{}".into())
+        }
+    }
+
+    #[test]
+    fn replay_harness_runs_all_scenarios_under_budget() {
+        let scenarios = build_scenarios();
+        let engine = DemoEngine;
+        let mut style = NoOpStyle;
+        for sc in &scenarios {
+            let (metrics, _) = run_scenario(sc, &engine, &mut style, 3.0).unwrap();
+            assert!(metrics.events_timed > 0);
+            assert!(metrics.passed_p95);
+        }
+
+        // Also verify mock platform document + headless renderer counters directly.
+        let mut plat = MockPlatformAdapter::new(AppCategory::Chat, "whatsapp.exe");
+        plat.push_user_char('c');
+        plat.inject_replace(1, "çok", true).unwrap();
+        assert_eq!(plat.document(), "çok");
+
+        let mut renderer = HeadlessOverlayRenderer::default();
+        renderer
+            .render(&RenderCommand {
+                mode: RenderMode::FloatingPill,
+                suggestion: Some(Suggestion::AppendSuffix {
+                    suffix: " güzel".into(),
+                    confidence: 0.9,
+                    source: SuggestionSource::Ngram,
+                }),
+                caret: CaretContext::default(),
+            })
+            .unwrap();
+        assert!(renderer.visible());
+        assert_eq!(renderer.render_count(), 1);
+        assert!(renderer.last_command().is_some());
+        renderer.hide().unwrap();
+        assert!(!renderer.visible());
+        assert_eq!(renderer.hide_count(), 1);
+    }
+}

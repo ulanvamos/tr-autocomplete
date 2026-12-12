@@ -1,0 +1,2520 @@
+//! Core generic daemon orchestration state machine (`DaemonController`).
+//!
+//! Purely generic over `core-types` traits (`PlatformAdapter`, `SuggestionEngine`,
+//! `StyleProfileStore`, `OverlayRenderer`, and Phase-2 `SemanticProvider`) so it can be
+//! unit-tested deterministically and driven identically by both the live Windows daemon
+//! and the offline `replay_eval` benchmark harness.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use core_types::{
+    tr_to_lowercase, AcceptedEdit, AppCategory, CaretContext, CoreError, EditAction, FocusState,
+    InputState, NoOpSemanticProvider, OverlayRenderer, PlatformAdapter, RenderCommand, RenderMode,
+    SemanticProvider, StyleProfileStore, Suggestion, SuggestionEngine,
+};
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use semantic_llm::{
+    build_prompt_context, GeminiSemanticProvider, KumruSemanticProvider, PowerProbe,
+    SemanticBackend, SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
+    DEFAULT_PROMPT_WINDOW_WORDS,
+};
+use tracing::{debug, info, warn};
+
+use crate::config::DaemonConfig;
+
+/// Turkish startup warning displayed when Windows native Hardware Keyboard Text Prediction
+/// is enabled in the registry and may collide with the autocomplete overlay.
+pub const HWKB_TEXT_PREDICTION_WARNING_TR: &str =
+    "Uyarı: Windows 'Donanım klavyesinde yazarken metin önerilerini göster' ayarı açık. \
+     Çift öneri penceresi çakışmasını önlemek için Ayarlar > Saat ve Dil > Yazma \
+     bölümünden bu ayarı kapatmanız önerilir.";
+
+/// Outcome returned by [`DaemonController::handle_action`] for observability and testing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActionOutcome {
+    /// Action was suppressed by fail-closed focus, password, menu, denylist, fullscreen, or desync gate.
+    Suppressed,
+    /// Action was ignored because the daemon is globally paused or disabled for this app.
+    Paused,
+    /// A new or updated suggestion was rendered.
+    SuggestionShown(Suggestion),
+    /// User typed the exact next character(s) of an active `AppendSuffix`; suffix shrank smoothly.
+    PrefixConsumed(Suggestion),
+    /// User accepted the active suggestion via Tab.
+    Accepted(Suggestion),
+    /// Tab arrived before the configured `settle_delay_ms` elapsed; suggestion was dismissed without accepting.
+    TabDeferredBeforeSettle,
+    /// Atomic 1-Backspace Undo reverted the immediately preceding accepted suggestion.
+    Undone(AcceptedEdit),
+    /// Active suggestion (if any) was dismissed and the overlay hidden.
+    Dismissed,
+    /// Action updated state without displaying a suggestion.
+    NoSuggestion,
+}
+
+/// Metadata retained for the immediately preceding accepted suggestion so Atomic 1-Backspace Undo
+/// can record a rejection in `StyleProfileStore` and pace Electron/Chromium injection properly.
+#[derive(Debug, Clone)]
+struct AcceptedMeta {
+    app: AppCategory,
+    prev_words: Vec<String>,
+    accepted_word: String,
+    is_chromium_or_electron: bool,
+}
+
+/// Optional style-aware candidate suggester hook allowing engines such as `TurkishNlpEngine`
+/// to receive `&dyn StyleProfileStore` directly inside Mode A / Mode B / deasciifier scoring.
+pub type StyleAwareSuggestFn<E> =
+    fn(&E, &InputState, AppCategory, bool, &dyn StyleProfileStore, usize) -> Vec<Suggestion>;
+
+/// Optional render-mode decision hook (e.g. `overlay_ui::decide_render_mode`).
+pub type RenderModeDeciderFn = fn(&Suggestion, &CaretContext, &FocusState) -> RenderMode;
+
+struct GenericSemanticRequest {
+    generation_id: u64,
+    context_key: String,
+    state: InputState,
+    app: AppCategory,
+    deasciify: bool,
+    timeout: Duration,
+}
+
+enum GenericSemanticCmd {
+    Predict(GenericSemanticRequest),
+    Shutdown,
+}
+
+/// Dedicated background worker driving any object-safe `Arc<dyn SemanticProvider>` with
+/// latest-request-wins cancellation (`generation_id`), `crossbeam_channel` result delivery,
+/// and hard timeout enforcement.
+struct GenericSemanticWorker {
+    generation_id: Arc<AtomicU64>,
+    cmd_tx: Sender<GenericSemanticCmd>,
+    res_rx: Receiver<SemanticPredictionResult>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl GenericSemanticWorker {
+    fn spawn(provider: Arc<dyn SemanticProvider>) -> Self {
+        let (cmd_tx, cmd_rx) = unbounded::<GenericSemanticCmd>();
+        let (res_tx, res_rx) = unbounded::<SemanticPredictionResult>();
+        let generation_id = Arc::new(AtomicU64::new(0));
+        let worker_gen = Arc::clone(&generation_id);
+
+        let handle = thread::Builder::new()
+            .name("tr-autocomplete-semantic-bridge".to_string())
+            .spawn(move || {
+                run_generic_semantic_loop(provider, worker_gen, cmd_rx, res_tx);
+            })
+            .expect("failed to spawn generic semantic worker thread");
+
+        Self {
+            generation_id,
+            cmd_tx,
+            res_rx,
+            join_handle: Some(handle),
+        }
+    }
+
+    fn cancel_pending(&self) -> u64 {
+        self.generation_id.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn request(
+        &self,
+        context_key: String,
+        state: InputState,
+        app: AppCategory,
+        deasciify: bool,
+        timeout: Duration,
+    ) -> u64 {
+        let gen_id = self.generation_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.cmd_tx.send(GenericSemanticCmd::Predict(GenericSemanticRequest {
+            generation_id: gen_id,
+            context_key,
+            state,
+            app,
+            deasciify,
+            timeout,
+        }));
+        gen_id
+    }
+
+    fn poll_latest(&self, current_state: &InputState) -> Option<SemanticPredictionResult> {
+        let active_gen = self.generation_id.load(Ordering::Acquire);
+        let current_buf = current_state.buffer();
+        let mut latest: Option<SemanticPredictionResult> = None;
+
+        while let Ok(res) = self.res_rx.try_recv() {
+            if res.generation_id < active_gen || res.buffer_snapshot != current_buf {
+                continue;
+            }
+            latest = Some(res);
+        }
+        latest
+    }
+}
+
+impl Drop for GenericSemanticWorker {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(GenericSemanticCmd::Shutdown);
+        if let Some(h) = self.join_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct ThreadSignal {
+    notified: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl Wake for ThreadSignal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if let Ok(mut g) = self.notified.lock() {
+            *g = true;
+            self.cv.notify_all();
+        }
+    }
+}
+
+fn poll_future_with_timeout<F: Future + ?Sized>(
+    mut fut: Pin<&mut F>,
+    timeout: Duration,
+) -> Option<F::Output> {
+    let deadline = Instant::now() + timeout;
+    let signal = Arc::new(ThreadSignal {
+        notified: Mutex::new(false),
+        cv: Condvar::new(),
+    });
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut cx = Context::from_waker(&waker);
+
+    loop {
+        if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
+            return Some(val);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let Ok(mut guard) = signal.notified.lock() else {
+            return None;
+        };
+        if !*guard {
+            let (mut g, _) = signal.cv.wait_timeout(guard, rem).ok()?;
+            *g = false;
+        } else {
+            *guard = false;
+        }
+    }
+}
+
+fn run_generic_semantic_loop(
+    provider: Arc<dyn SemanticProvider>,
+    generation_id: Arc<AtomicU64>,
+    cmd_rx: Receiver<GenericSemanticCmd>,
+    res_tx: Sender<SemanticPredictionResult>,
+) {
+    loop {
+        let first = match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(cmd) => cmd,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
+
+        let mut latest_req: Option<GenericSemanticRequest> = None;
+        let mut shutdown = false;
+
+        match first {
+            GenericSemanticCmd::Predict(r) => latest_req = Some(r),
+            GenericSemanticCmd::Shutdown => shutdown = true,
+        }
+
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                GenericSemanticCmd::Predict(r) => latest_req = Some(r),
+                GenericSemanticCmd::Shutdown => {
+                    shutdown = true;
+                    break;
+                }
+            }
+        }
+
+        if shutdown {
+            break;
+        }
+
+        let Some(req) = latest_req else {
+            continue;
+        };
+
+        if req.generation_id != generation_id.load(Ordering::Acquire) {
+            continue;
+        }
+
+        let start = Instant::now();
+        let mut fut = provider.suggest_async(&req.state, req.app, req.deasciify);
+        let Some(sug_opt) = poll_future_with_timeout(fut.as_mut(), req.timeout) else {
+            continue;
+        };
+        let elapsed = start.elapsed();
+        if elapsed > req.timeout {
+            continue;
+        }
+
+        if req.generation_id != generation_id.load(Ordering::Acquire) {
+            continue;
+        }
+
+        let mut shortlist = Vec::new();
+        if let Some(ref sug) = sug_opt {
+            let full_word = match sug {
+                Suggestion::AppendSuffix { suffix, .. } => {
+                    let cur = req.state.current_word();
+                    if cur.is_empty() {
+                        suffix.trim().to_string()
+                    } else {
+                        format!("{cur}{suffix}").trim().to_string()
+                    }
+                }
+                Suggestion::ReplaceCurrentWord { display, .. } => display.trim().to_string(),
+            };
+            if !full_word.is_empty() {
+                shortlist.push(SemanticCandidate {
+                    word: full_word,
+                    confidence: sug.confidence(),
+                });
+            }
+        }
+
+        let _ = res_tx.send(SemanticPredictionResult {
+            generation_id: req.generation_id,
+            context_key: req.context_key,
+            buffer_snapshot: req.state.buffer().to_string(),
+            suggestion: sug_opt,
+            shortlist,
+            latency_us: elapsed.as_micros() as u64,
+        });
+    }
+}
+
+/// Core autocomplete daemon controller orchestrating platform events, fail-closed safety gates,
+/// 150 ms Tab settle delay, smooth prefix consumption, atomic 1-Backspace Undo, personalization,
+/// Phase-2 Kumru semantic merging, and overlay render routing.
+pub struct DaemonController<P, E, S, R>
+where
+    P: PlatformAdapter,
+    E: SuggestionEngine,
+    S: StyleProfileStore,
+    R: OverlayRenderer,
+{
+    platform: P,
+    engine: E,
+    style: S,
+    renderer: R,
+    semantic: Arc<dyn SemanticProvider>,
+    semantic_backend: Option<Arc<SemanticBackend>>,
+    generic_semantic_worker: Option<GenericSemanticWorker>,
+    power_probe: Arc<dyn PowerProbe>,
+    cached_semantic_slot: Option<(String, Vec<SemanticCandidate>)>,
+    last_typing_ms: Option<u64>,
+    pending_semantic_pause: bool,
+    style_suggest_fn: Option<StyleAwareSuggestFn<E>>,
+    render_mode_decider: Option<RenderModeDeciderFn>,
+    config: DaemonConfig,
+    input_state: InputState,
+    focus: FocusState,
+    last_caret: CaretContext,
+    active_suggestion: Option<Suggestion>,
+    active_target_word: Option<String>,
+    suggestion_shown_at_ms: Option<u64>,
+    last_accepted_meta: Option<AcceptedMeta>,
+    tab_swallow_ready: Arc<AtomicBool>,
+}
+
+impl<P, E, S, R> DaemonController<P, E, S, R>
+where
+    P: PlatformAdapter,
+    E: SuggestionEngine,
+    S: StyleProfileStore,
+    R: OverlayRenderer,
+{
+    /// Creates a new `DaemonController` with default Phase-1 `NoOpSemanticProvider` and a fresh
+    /// disarmed `tab_swallow_ready` atomic flag.
+    pub fn new(platform: P, engine: E, style: S, renderer: R, config: DaemonConfig) -> Self {
+        Self {
+            platform,
+            engine,
+            style,
+            renderer,
+            semantic: Arc::new(NoOpSemanticProvider),
+            semantic_backend: None,
+            generic_semantic_worker: None,
+            power_probe: Arc::new(SystemPowerProbe::new()),
+            cached_semantic_slot: None,
+            last_typing_ms: None,
+            pending_semantic_pause: false,
+            style_suggest_fn: None,
+            render_mode_decider: None,
+            config,
+            input_state: InputState::new(),
+            focus: FocusState::default(),
+            last_caret: CaretContext::default(),
+            active_suggestion: None,
+            active_target_word: None,
+            suggestion_shown_at_ms: None,
+            last_accepted_meta: None,
+            tab_swallow_ready: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Attaches a direct style-aware suggester (e.g. `TurkishNlpEngine::suggest_candidates_with_style`).
+    pub fn with_style_aware_suggester(mut self, f: StyleAwareSuggestFn<E>) -> Self {
+        self.style_suggest_fn = Some(f);
+        self
+    }
+
+    /// Attaches an external render-mode decision function (e.g. `overlay_ui::decide_render_mode`).
+    pub fn with_render_mode_decider(mut self, f: RenderModeDeciderFn) -> Self {
+        self.render_mode_decider = Some(f);
+        self
+    }
+
+    /// Attaches a shared `tab_swallow_ready` atomic flag (e.g., from `WinPlatformAdapter`)
+    /// and immediately disarms it (fail-closed).
+    pub fn with_tab_swallow_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        flag.store(false, Ordering::Release);
+        self.tab_swallow_ready = flag;
+        self
+    }
+
+    /// Attaches a unified Phase-2 [`SemanticBackend`] (Kumru or Gemini) with full shortlist
+    /// caching and power/mode gating.
+    pub fn with_semantic_backend(mut self, backend: Arc<SemanticBackend>) -> Self {
+        self.config.semantic_mode = backend.mode();
+        if matches!(backend.as_ref(), SemanticBackend::Gemini(_))
+            && self.config.semantic_pause_delay_ms == crate::config::DEFAULT_SEMANTIC_PAUSE_DELAY_MS
+        {
+            self.config.semantic_pause_delay_ms = crate::config::DEFAULT_GEMINI_PAUSE_DELAY_MS;
+        }
+        self.semantic = Arc::clone(&backend) as Arc<dyn SemanticProvider>;
+        self.semantic_backend = Some(backend);
+        self.generic_semantic_worker = None;
+        self
+    }
+
+    /// Attaches a Phase-2 [`KumruSemanticProvider`] with full shortlist caching, server supervision,
+    /// and AC/battery power gating.
+    pub fn with_kumru_provider(self, kumru: Arc<KumruSemanticProvider>) -> Self {
+        self.with_semantic_backend(Arc::new(SemanticBackend::Kumru(kumru)))
+    }
+
+    /// Attaches a Phase-2 [`GeminiSemanticProvider`] (Gemini Interactions v1 REST API) with
+    /// shortlist caching and zero local GPU load.
+    pub fn with_gemini_provider(self, gemini: Arc<GeminiSemanticProvider>) -> Self {
+        self.with_semantic_backend(Arc::new(SemanticBackend::Gemini(gemini)))
+    }
+
+    /// Attaches an optional Phase-2 `SemanticProvider` (defaults to [`NoOpSemanticProvider`]).
+    pub fn with_semantic_provider(mut self, semantic: Arc<dyn SemanticProvider>) -> Self {
+        let worker = GenericSemanticWorker::spawn(Arc::clone(&semantic));
+        self.semantic = semantic;
+        self.semantic_backend = None;
+        self.generic_semantic_worker = Some(worker);
+        self
+    }
+
+    /// Attaches a custom [`PowerProbe`] for deterministic AC/battery power testing.
+    pub fn with_power_probe(mut self, probe: Arc<dyn PowerProbe>) -> Self {
+        self.power_probe = probe;
+        self
+    }
+
+    /// Returns a reference to the configured Phase-2 semantic provider socket.
+    pub fn semantic_provider(&self) -> &Arc<dyn SemanticProvider> {
+        &self.semantic
+    }
+
+    /// Returns a reference to the attached [`KumruSemanticProvider`], if any.
+    pub fn kumru_provider(&self) -> Option<&Arc<KumruSemanticProvider>> {
+        match self.semantic_backend.as_deref() {
+            Some(SemanticBackend::Kumru(k)) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// Returns a reference to the attached [`GeminiSemanticProvider`], if any.
+    pub fn gemini_provider(&self) -> Option<&Arc<GeminiSemanticProvider>> {
+        match self.semantic_backend.as_deref() {
+            Some(SemanticBackend::Gemini(g)) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// Returns the Turkish label for the active semantic backend (`"Kumru"` or `"Gemini"`).
+    pub fn semantic_backend_label_tr(&self) -> &'static str {
+        self.semantic_backend
+            .as_deref()
+            .map_or("Kumru", SemanticBackend::backend_label_tr)
+    }
+
+    /// Returns a clone of the shared `tab_swallow_ready` atomic flag.
+    pub fn tab_swallow_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tab_swallow_ready)
+    }
+
+    /// Returns whether the OS hook is currently armed to swallow `VK_TAB`.
+    pub fn is_tab_swallow_armed(&self) -> bool {
+        self.tab_swallow_ready.load(Ordering::Acquire)
+    }
+
+    /// Returns a read-only reference to the runtime configuration.
+    pub fn config(&self) -> &DaemonConfig {
+        &self.config
+    }
+
+    /// Returns a read-only reference to the canonical shadow input buffer.
+    pub fn input_state(&self) -> &InputState {
+        &self.input_state
+    }
+
+    /// Returns the most recently observed focus state.
+    pub fn focus_state(&self) -> &FocusState {
+        &self.focus
+    }
+
+    /// Returns the currently displayed suggestion, if any.
+    pub fn active_suggestion(&self) -> Option<&Suggestion> {
+        self.active_suggestion.as_ref()
+    }
+
+    /// Returns the monotonic millisecond timestamp when the current suggestion target first appeared.
+    pub fn suggestion_shown_at_ms(&self) -> Option<u64> {
+        self.suggestion_shown_at_ms
+    }
+
+    /// Returns read-only references to the underlying adapters (useful in tests and harnesses).
+    pub fn platform(&self) -> &P {
+        &self.platform
+    }
+
+    /// Returns a mutable reference to the platform adapter.
+    pub fn platform_mut(&mut self) -> &mut P {
+        &mut self.platform
+    }
+
+    /// Returns a read-only reference to the style profile store.
+    pub fn style(&self) -> &S {
+        &self.style
+    }
+
+    /// Returns a mutable reference to the style profile store.
+    pub fn style_mut(&mut self) -> &mut S {
+        &mut self.style
+    }
+
+    /// Returns a read-only reference to the overlay renderer.
+    pub fn renderer(&self) -> &R {
+        &self.renderer
+    }
+
+    /// Returns a mutable reference to the overlay renderer.
+    pub fn renderer_mut(&mut self) -> &mut R {
+        &mut self.renderer
+    }
+
+    /// Checks platform startup warnings (e.g. Windows Hardware Keyboard Text Prediction registry key).
+    /// Logs a Turkish warning and returns the user-facing message if action is recommended.
+    pub fn check_startup_warnings(&self) -> Option<String> {
+        if self.platform.is_hwkb_text_prediction_enabled() {
+            warn!("{}", HWKB_TEXT_PREDICTION_WARNING_TR);
+            Some(HWKB_TEXT_PREDICTION_WARNING_TR.to_string())
+        } else {
+            None
+        }
+    }
+
+    /// Returns `true` if autocomplete is globally paused.
+    pub fn is_paused(&self) -> bool {
+        self.config.paused
+    }
+
+    /// Sets global pause state. Pausing immediately hides the overlay and disarms Tab swallow.
+    pub fn set_paused(&mut self, paused: bool) -> Result<(), CoreError> {
+        self.config.paused = paused;
+        if paused {
+            self.cancel_and_clear_semantic();
+            self.clear_and_hide()?;
+        }
+        info!(paused, "Daemon pause state updated");
+        Ok(())
+    }
+
+    /// Toggles global pause state and returns the new `paused` value.
+    pub fn toggle_paused(&mut self) -> Result<bool, CoreError> {
+        let next = !self.config.paused;
+        self.set_paused(next)?;
+        Ok(next)
+    }
+
+    /// Returns `true` if Turkish deasciification is enabled.
+    pub fn is_deasciify_enabled(&self) -> bool {
+        self.config.deasciify_enabled
+    }
+
+    /// Enables or disables Turkish deasciification at runtime.
+    pub fn set_deasciify_enabled(&mut self, enabled: bool) {
+        self.config.deasciify_enabled = enabled;
+        info!(deasciify_enabled = enabled, "Deasciifier toggle updated");
+    }
+
+    /// Toggles Turkish deasciification and returns the new enabled state.
+    pub fn toggle_deasciify(&mut self) -> bool {
+        let next = !self.config.deasciify_enabled;
+        self.set_deasciify_enabled(next);
+        next
+    }
+
+    /// Enables or disables inline ghost text rendering at runtime.
+    pub fn set_inline_ghost_enabled(&mut self, enabled: bool) {
+        self.config.inline_ghost_enabled = enabled;
+        info!(inline_ghost_enabled = enabled, "Inline ghost toggle updated");
+    }
+
+    /// Updates the minimum settle delay (ms) before accepting a newly shown suggestion.
+    pub fn set_settle_delay_ms(&mut self, ms: u64) {
+        self.config.settle_delay_ms = ms.clamp(50, 500);
+        info!(settle_delay_ms = self.config.settle_delay_ms, "Settle delay updated");
+    }
+
+    /// Returns the configured [`SemanticMode`] (`Auto`, `On`, `Off`, or `Gemini`).
+    pub fn semantic_mode(&self) -> SemanticMode {
+        if let Some(ref backend) = self.semantic_backend {
+            backend.mode()
+        } else {
+            self.config.semantic_mode
+        }
+    }
+
+    /// Returns `true` if the semantic AI toggle is currently enabled (`On`, `Auto`, or `Gemini`),
+    /// and `false` when explicitly turned `Off`.
+    pub fn is_semantic_enabled(&self) -> bool {
+        self.semantic_mode() != SemanticMode::Off
+    }
+
+    /// Returns `true` if semantic AI queries are currently permitted given [`SemanticMode`]
+    /// and the current AC/battery power state.
+    pub fn is_semantic_power_permitted(&self) -> bool {
+        if let Some(ref backend) = self.semantic_backend {
+            backend.is_power_permitted()
+        } else {
+            self.config
+                .semantic_mode
+                .is_permitted_on_power(self.power_probe.is_on_ac_power())
+        }
+    }
+
+    /// Sets the [`SemanticMode`] (`Auto`, `On`, `Off`, or `Gemini`) at runtime.
+    pub fn set_semantic_mode(&mut self, mode: SemanticMode) {
+        self.config.semantic_mode = mode;
+        if let Some(ref backend) = self.semantic_backend {
+            backend.set_mode(mode);
+            self.config.semantic_mode = backend.mode();
+        }
+        if mode == SemanticMode::Off {
+            self.cancel_and_clear_semantic();
+        }
+        info!(mode = ?self.config.semantic_mode, backend = self.semantic_backend_label_tr(), "Semantic mode updated");
+    }
+
+    /// Toggles the Phase-2 semantic layer on/off from the system tray
+    /// (`Yapay Zeka (<Kumru|Gemini>): Açık/Kapalı`), returning `true` if now enabled.
+    pub fn toggle_semantic(&mut self) -> bool {
+        if let Some(ref backend) = self.semantic_backend {
+            let enabled = backend.toggle_enabled();
+            let new_mode = backend.mode();
+            let label = backend.backend_label_tr();
+            self.config.semantic_mode = new_mode;
+            if !enabled {
+                self.cancel_and_clear_semantic();
+            }
+            info!(
+                mode = ?self.config.semantic_mode,
+                backend = label,
+                "Semantic mode toggled"
+            );
+            return enabled;
+        }
+        let next = if self.semantic_mode() == SemanticMode::Off {
+            SemanticMode::On
+        } else {
+            SemanticMode::Off
+        };
+        self.set_semantic_mode(next);
+        next != SemanticMode::Off
+    }
+
+    /// Sets per-application override enablement (`false` disables autocomplete for that process).
+    pub fn set_app_enabled(&mut self, process_name: &str, enabled: bool) -> Result<(), CoreError> {
+        self.config.set_process_enabled(process_name, enabled);
+        if !enabled && self.config.is_process_disabled(&self.focus.process_name) {
+            self.cancel_and_clear_semantic();
+            self.clear_and_hide()?;
+        }
+        Ok(())
+    }
+
+    /// Toggles per-application enablement for `process_name` and returns the new enabled state.
+    pub fn toggle_app_enabled(&mut self, process_name: &str) -> Result<bool, CoreError> {
+        let now_enabled = self.config.toggle_process_enabled(process_name);
+        if !now_enabled && self.config.is_process_disabled(&self.focus.process_name) {
+            self.cancel_and_clear_semantic();
+            self.clear_and_hide()?;
+        }
+        Ok(now_enabled)
+    }
+
+    /// Resets the persisted user style profile.
+    pub fn reset_style_profile(&mut self) -> Result<(), CoreError> {
+        self.style.reset()?;
+        info!("User style profile reset");
+        Ok(())
+    }
+
+    /// Advances the style profile session counter (for the 3-session promotion gate).
+    pub fn start_new_session(&mut self) {
+        self.style.start_new_session();
+    }
+
+    /// Formats a concise Turkish status string suitable for tray status inspection.
+    pub fn status_summary(&self) -> String {
+        let state_label = if self.config.paused {
+            "Duraklatıldı"
+        } else {
+            "Aktif"
+        };
+        let deasciify_label = if self.config.deasciify_enabled {
+            "Açık"
+        } else {
+            "Kapalı"
+        };
+        let semantic_backend_name = self.semantic_backend_label_tr();
+        let semantic_label = match self.semantic_mode() {
+            SemanticMode::Off => "Kapalı".to_string(),
+            mode => {
+                let power_ok = self.is_semantic_power_permitted();
+                let health_ok = self
+                    .semantic_backend
+                    .as_ref()
+                    .map_or(self.generic_semantic_worker.is_some(), |b| b.is_healthy());
+                if !power_ok {
+                    format!("{} (Pil Gücü - Tier-1 Yedek)", mode.display_name_tr())
+                } else if health_ok {
+                    format!("{} (Hazır)", mode.display_name_tr())
+                } else {
+                    format!("{} (Yükleniyor / Tier-1 Yedek)", mode.display_name_tr())
+                }
+            }
+        };
+        let app_name = if self.focus.process_name.is_empty() {
+            "(Bilinmiyor)"
+        } else {
+            self.focus.process_name.as_str()
+        };
+        let focus_label = if self.focus.can_suggest() {
+            "Doğrulandı"
+        } else if self.focus.is_password {
+            "Engellendi (Parola Alanı)"
+        } else if self.focus.is_denylisted {
+            "Engellendi (Hariç Tutulan Uygulama)"
+        } else if self.focus.is_fullscreen_game {
+            "Engellendi (Tam Ekran)"
+        } else if self.focus.is_menu_open {
+            "Bastırıldı (Menü Açık)"
+        } else {
+            "Doğrulanmadı / Düzenlenemez"
+        };
+
+        format!(
+            "Durum: {state_label}\nDeasciifier: {deasciify_label}\nYapay Zeka ({semantic_backend_name}): {semantic_label}\nAktif Uygulama: {app_name}\nKategori: {:?}\nOdak Güvenliği: {focus_label}",
+            self.focus.app_category
+        )
+    }
+
+    /// Periodic tick called by the daemon event loop to:
+    /// 1. Trigger a semantic LLM query after a typing pause (~100 ms),
+    /// 2. Poll and merge any completed async semantic prediction without blocking or flickering,
+    /// 3. Arm `tab_swallow_ready` once the active suggestion has settled for `config.settle_delay_ms`.
+    pub fn tick(&mut self, now_ms: u64) {
+        if !self.config.paused
+            && !self.config.is_process_disabled(&self.focus.process_name)
+            && self.focus.can_suggest()
+            && !self.input_state.is_desynced()
+        {
+            if self.pending_semantic_pause {
+                if let Some(last_edit) = self.last_typing_ms {
+                    if now_ms.saturating_sub(last_edit) >= self.config.semantic_pause_delay_ms {
+                        self.pending_semantic_pause = false;
+                        self.dispatch_semantic_request();
+                    }
+                }
+            }
+            let _ = self.poll_and_apply_async_semantic(now_ms);
+        } else {
+            self.pending_semantic_pause = false;
+        }
+
+        self.sync_tab_swallow_flag(now_ms);
+    }
+
+    /// Polls one pending event from `PlatformAdapter` and processes it, if available.
+    pub fn poll_and_handle(&mut self) -> Result<Option<ActionOutcome>, CoreError> {
+        let Some(action) = self.platform.poll_event() else {
+            return Ok(None);
+        };
+        let outcome = self.handle_action(action)?;
+        Ok(Some(outcome))
+    }
+
+    /// Processes a single normalized [`EditAction`] through all fail-closed safety gates,
+    /// settle-delay checks, prefix consumption, atomic undo, NLP ranking, and overlay rendering.
+    pub fn handle_action(&mut self, action: EditAction) -> Result<ActionOutcome, CoreError> {
+        match action {
+            EditAction::FocusChanged { hwnd, .. } => {
+                // Fail-closed: immediately wipe shadow state, cancel semantic requests, clear cache,
+                // hide overlay, disarm Tab swallow, and mark focus unverified.
+                self.input_state.clear();
+                self.last_accepted_meta = None;
+                self.last_caret = CaretContext::default();
+                self.cancel_and_clear_semantic();
+                self.focus = FocusState {
+                    hwnd,
+                    focus_verified: false,
+                    ..FocusState::default()
+                };
+                self.clear_and_hide()?;
+                debug!(hwnd, "FocusChanged: fail-closed state cleared");
+                Ok(ActionOutcome::Suppressed)
+            }
+
+            EditAction::NavigationOrMouseDesync { .. } => {
+                self.last_accepted_meta = None;
+                self.input_state.mark_desync();
+                self.cancel_and_clear_semantic();
+                self.clear_and_hide()?;
+                Ok(ActionOutcome::Dismissed)
+            }
+
+            EditAction::DismissEscape { .. } => {
+                self.cancel_pending_semantic_requests();
+                self.pending_semantic_pause = false;
+                if let Some(target) = self.active_target_word.take() {
+                    if self.refresh_focus_and_check_hard_gate()? && self.focus.can_suggest() {
+                        let prev = self.input_state.previous_words(3);
+                        self.style
+                            .record_rejected(self.focus.app_category, &prev, &target);
+                    }
+                }
+                self.clear_and_hide()?;
+                Ok(ActionOutcome::Dismissed)
+            }
+
+            EditAction::InsertText { text, timestamp_ms } => {
+                if let Some(blocked) = self.enforce_gates()? {
+                    return Ok(blocked);
+                }
+
+                // If a single word-boundary character arrived via InsertText, route identically.
+                let mut chars = text.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if !ch.is_alphanumeric() && !core_types::is_apostrophe(ch) {
+                        return self.handle_word_boundary_unlocked(ch, timestamp_ms);
+                    }
+                }
+
+                self.last_accepted_meta = None;
+                // Invalidate any stale in-flight LLM call from previous keystroke.
+                self.cancel_pending_semantic_requests();
+
+                // Smooth Prefix Consumption: if user typed the exact next char(s) of an active
+                // AppendSuffix, slice it off in-place without resetting suggestion_shown_at_ms
+                // or causing hide/show flicker.
+                if let Some(Suggestion::AppendSuffix {
+                    suffix,
+                    confidence,
+                    source,
+                }) = self.active_suggestion.clone()
+                {
+                    if let Some(remainder) = suffix.strip_prefix(&text) {
+                        self.input_state.push_text(&text);
+                        self.last_typing_ms = Some(timestamp_ms);
+                        self.pending_semantic_pause = false;
+                        if !remainder.is_empty() {
+                            let updated = Suggestion::AppendSuffix {
+                                suffix: remainder.to_string(),
+                                confidence,
+                                source,
+                            };
+                            self.active_suggestion = Some(updated.clone());
+                            // Preserve self.suggestion_shown_at_ms and self.active_target_word!
+                            self.render_active_suggestion(timestamp_ms)?;
+                            return Ok(ActionOutcome::PrefixConsumed(updated));
+                        }
+                        // Entire suffix has now been manually typed; clear and check for new suggestion.
+                        self.clear_active_suggestion_state();
+                        let out = self.update_suggestion(timestamp_ms)?;
+                        self.arm_typing_pause_if_needed(timestamp_ms);
+                        return Ok(out);
+                    }
+                }
+
+                self.input_state.push_text(&text);
+                let out = self.update_suggestion(timestamp_ms)?;
+                self.arm_typing_pause_if_needed(timestamp_ms);
+                Ok(out)
+            }
+
+            EditAction::WordBoundary { ch, timestamp_ms } => {
+                if let Some(blocked) = self.enforce_gates()? {
+                    return Ok(blocked);
+                }
+                self.handle_word_boundary_unlocked(ch, timestamp_ms)
+            }
+
+            EditAction::AcceptTab { timestamp_ms } => {
+                if let Some(blocked) = self.enforce_gates()? {
+                    return Ok(blocked);
+                }
+
+                let (Some(suggestion), Some(shown_at)) =
+                    (self.active_suggestion.clone(), self.suggestion_shown_at_ms)
+                else {
+                    self.clear_and_hide()?;
+                    return Ok(ActionOutcome::NoSuggestion);
+                };
+
+                // Enforce 150 ms Tab Settle Delay strictly.
+                let elapsed = timestamp_ms.saturating_sub(shown_at);
+                if elapsed < self.config.settle_delay_ms {
+                    debug!(
+                        elapsed,
+                        required = self.config.settle_delay_ms,
+                        "Tab ignored before settle delay"
+                    );
+                    self.clear_and_hide()?;
+                    return Ok(ActionOutcome::TabDeferredBeforeSettle);
+                }
+
+                self.accept_suggestion(suggestion, timestamp_ms)
+            }
+
+            EditAction::Backspace { timestamp_ms } => {
+                if let Some(blocked) = self.enforce_gates()? {
+                    return Ok(blocked);
+                }
+
+                self.cancel_pending_semantic_requests();
+                self.pending_semantic_pause = false;
+
+                // Atomic 1-Backspace Undo: if the very previous action accepted a suggestion,
+                // revert the entire edit atomically and record a rejection in StyleProfileStore.
+                if let Some(edit) = self.input_state.pop_atomic_undo() {
+                    self.clear_and_hide()?;
+                    let meta = self.last_accepted_meta.take();
+                    let is_electron = meta
+                        .as_ref()
+                        .map(|m| m.is_chromium_or_electron)
+                        .unwrap_or(self.last_caret.is_chromium_or_electron);
+
+                    self.platform.inject_replace(
+                        edit.undo_backspaces(),
+                        edit.restore_text(),
+                        is_electron,
+                    )?;
+
+                    if let Some(meta) = meta {
+                        self.style.record_rejected(
+                            meta.app,
+                            &meta.prev_words,
+                            &meta.accepted_word,
+                        );
+                    }
+                    return Ok(ActionOutcome::Undone(edit));
+                }
+
+                self.last_accepted_meta = None;
+                self.input_state.backspace();
+                self.last_typing_ms = Some(timestamp_ms);
+                self.clear_and_hide()?;
+                Ok(ActionOutcome::Dismissed)
+            }
+
+            EditAction::CtrlBackspace { .. } => {
+                if let Some(blocked) = self.enforce_gates()? {
+                    return Ok(blocked);
+                }
+
+                self.last_accepted_meta = None;
+                self.input_state.ctrl_backspace();
+                self.cancel_and_clear_semantic();
+                self.clear_and_hide()?;
+                Ok(ActionOutcome::Dismissed)
+            }
+        }
+    }
+
+    fn handle_word_boundary_unlocked(
+        &mut self,
+        ch: char,
+        timestamp_ms: u64,
+    ) -> Result<ActionOutcome, CoreError> {
+        let completed_word = self.input_state.current_word().to_string();
+        let prev_words = self.input_state.previous_words(3);
+
+        self.last_accepted_meta = None;
+        self.input_state.push_char(ch);
+        self.last_typing_ms = Some(timestamp_ms);
+        self.pending_semantic_pause = false;
+
+        if !completed_word.is_empty() && self.focus.can_suggest() {
+            self.style
+                .record_word(self.focus.app_category, &prev_words, &completed_word);
+        }
+
+        if ch == ' ' {
+            // Instant Tier-1 path first (<3 ms).
+            let out = self.update_suggestion(timestamp_ms)?;
+            if self.is_gemini_backend() {
+                // Cloud Gemini: do not fire immediately on every space while the user is typing
+                // fast; arm the typing-pause trigger (350 ms default) instead.
+                self.cancel_pending_semantic_requests();
+                self.arm_typing_pause_if_needed(timestamp_ms);
+            } else {
+                // Local Kumru: dispatch async next-word query immediately on space.
+                self.dispatch_semantic_request();
+            }
+            Ok(out)
+        } else {
+            self.cancel_and_clear_semantic();
+            self.clear_and_hide()?;
+            Ok(ActionOutcome::Dismissed)
+        }
+    }
+
+    #[inline]
+    fn is_gemini_backend(&self) -> bool {
+        matches!(
+            self.semantic_backend.as_deref(),
+            Some(SemanticBackend::Gemini(_))
+        ) || self.semantic_mode() == SemanticMode::Gemini
+    }
+
+    fn arm_typing_pause_if_needed(&mut self, timestamp_ms: u64) {
+        self.last_typing_ms = Some(timestamp_ms);
+        // Only schedule a pause-triggered LLM query if we have semantic enabled and no cached
+        // shortlist already matched the current mid-word prefix.
+        let has_cached_hit = self.select_cached_semantic_suggestion().is_some();
+        self.pending_semantic_pause = !has_cached_hit && self.has_semantic_backend();
+    }
+
+    #[inline]
+    fn has_semantic_backend(&self) -> bool {
+        self.semantic_backend.is_some() || self.generic_semantic_worker.is_some()
+    }
+
+    fn dispatch_semantic_request(&mut self) {
+        if !self.has_semantic_backend() || !self.is_semantic_power_permitted() {
+            return;
+        }
+        if self.input_state.is_desynced() || !self.focus.can_suggest() {
+            return;
+        }
+        if let Some(ref backend) = self.semantic_backend {
+            let _ = backend.request_prediction_for_app(
+                &self.input_state,
+                Some(self.focus.app_category),
+            );
+        } else if let Some(ref worker) = self.generic_semantic_worker {
+            if let Some(ctx) =
+                build_prompt_context(&self.input_state, DEFAULT_PROMPT_WINDOW_WORDS)
+            {
+                let timeout = Duration::from_millis(self.config.semantic_timeout_ms.max(1));
+                let _ = worker.request(
+                    ctx.context_key,
+                    self.input_state.clone(),
+                    self.focus.app_category,
+                    self.config.deasciify_enabled,
+                    timeout,
+                );
+            }
+        }
+    }
+
+    fn cancel_pending_semantic_requests(&self) {
+        if let Some(ref backend) = self.semantic_backend {
+            backend.cancel_pending();
+        }
+        if let Some(ref worker) = self.generic_semantic_worker {
+            worker.cancel_pending();
+        }
+    }
+
+    fn cancel_and_clear_semantic(&mut self) {
+        self.pending_semantic_pause = false;
+        self.last_typing_ms = None;
+        self.cached_semantic_slot = None;
+        self.cancel_pending_semantic_requests();
+        if let Some(ref backend) = self.semantic_backend {
+            backend.clear_shortlist_cache();
+        }
+    }
+
+    fn poll_and_apply_async_semantic(&mut self, now_ms: u64) -> Result<bool, CoreError> {
+        if !self.is_semantic_power_permitted() {
+            return Ok(false);
+        }
+
+        let res_opt = if let Some(ref backend) = self.semantic_backend {
+            backend.poll_latest_result(&self.input_state)
+        } else if let Some(ref worker) = self.generic_semantic_worker {
+            worker.poll_latest(&self.input_state)
+        } else {
+            None
+        };
+
+        let Some(res) = res_opt else {
+            return Ok(false);
+        };
+
+        // Cache the shortlist for this word slot so subsequent mid-word typing filters by prefix
+        // with zero new LLM calls.
+        if !res.shortlist.is_empty() {
+            self.cached_semantic_slot = Some((res.context_key.clone(), res.shortlist.clone()));
+        }
+
+        let Some(sem_sug) = res.suggestion else {
+            return Ok(false);
+        };
+
+        if sem_sug.confidence() < self.config.min_confidence {
+            return Ok(false);
+        }
+
+        let cur_word = self.input_state.current_word();
+        let sem_target = self.resolve_candidate_target_word(cur_word, &sem_sug);
+        if sem_target.is_empty() {
+            return Ok(false);
+        }
+
+        // Decide whether the arriving semantic suggestion should be displayed:
+        if let Some(ref active) = self.active_suggestion {
+            // No-flicker guarantee: if the user is mid-word and already viewing a suggestion,
+            // never swap it out under their fingers when an async response arrives.
+            if !cur_word.is_empty() {
+                return Ok(false);
+            }
+            // Never overwrite a high-confidence ReplaceCurrentWord (deasciifier/morphology).
+            if matches!(active, Suggestion::ReplaceCurrentWord { .. })
+                && active.confidence() >= 0.70
+            {
+                return Ok(false);
+            }
+            // Only upgrade if Kumru is strictly more confident than the currently shown Tier-1 suggestion.
+            if sem_sug.confidence() <= active.confidence() {
+                return Ok(false);
+            }
+        }
+
+        let same_target = self
+            .active_target_word
+            .as_deref()
+            .is_some_and(|prev| tr_to_lowercase(prev) == tr_to_lowercase(&sem_target));
+
+        // Reset the 150 ms settle delay whenever the displayed target word changes!
+        if !same_target || self.suggestion_shown_at_ms.is_none() {
+            self.suggestion_shown_at_ms = Some(now_ms);
+        }
+
+        self.active_suggestion = Some(sem_sug);
+        self.active_target_word = Some(sem_target);
+        self.render_active_suggestion(now_ms)
+    }
+
+    /// Queries focus from the platform and enforces fail-closed security gates, menu suppression,
+    /// global pause, and per-app overrides.
+    ///
+    /// Returns `Ok(Some(outcome))` when the action must be blocked immediately, or `Ok(None)`
+    /// when safe to proceed.
+    fn enforce_gates(&mut self) -> Result<Option<ActionOutcome>, CoreError> {
+        let hard_ok = self.refresh_focus_and_check_hard_gate()?;
+        if !hard_ok {
+            return Ok(Some(ActionOutcome::Suppressed));
+        }
+
+        if self.focus.is_menu_open {
+            self.cancel_pending_semantic_requests();
+            self.pending_semantic_pause = false;
+            self.clear_and_hide()?;
+            return Ok(Some(ActionOutcome::Suppressed));
+        }
+
+        if self.config.paused || self.config.is_process_disabled(&self.focus.process_name) {
+            self.cancel_and_clear_semantic();
+            self.clear_and_hide()?;
+            return Ok(Some(ActionOutcome::Paused));
+        }
+
+        if !self.focus.can_suggest() {
+            self.cancel_and_clear_semantic();
+            self.clear_and_hide()?;
+            return Ok(Some(ActionOutcome::Suppressed));
+        }
+
+        Ok(None)
+    }
+
+    /// Queries `platform.query_focus()` and enforces hard fail-closed security gates
+    /// (`hwnd != 0`, `focus_verified`, `is_editable`, `!is_password`, `!is_denylisted`,
+    /// `!is_fullscreen_game`). If any hard gate fails, wipes `InputState` immediately so
+    /// password or unverified keystrokes are never buffered or learned.
+    fn refresh_focus_and_check_hard_gate(&mut self) -> Result<bool, CoreError> {
+        let queried = match self.platform.query_focus() {
+            Ok(state) => state,
+            Err(err) => {
+                debug!(error = %err, "query_focus failed; enforcing fail-closed suppression");
+                self.focus.focus_verified = false;
+                self.input_state.clear();
+                self.last_accepted_meta = None;
+                self.cancel_and_clear_semantic();
+                self.clear_and_hide()?;
+                return Ok(false);
+            }
+        };
+
+        // Detect silent window handle switch even if a FocusChanged event was dropped.
+        if queried.hwnd != self.focus.hwnd && self.focus.hwnd != 0 {
+            self.input_state.clear();
+            self.last_accepted_meta = None;
+            self.cancel_and_clear_semantic();
+            self.clear_and_hide()?;
+        }
+
+        self.focus = queried;
+
+        let hard_safe = self.focus.hwnd != 0
+            && self.focus.focus_verified
+            && self.focus.is_editable
+            && !self.focus.is_password
+            && !self.focus.is_denylisted
+            && !self.focus.is_fullscreen_game;
+
+        if !hard_safe {
+            // Never retain password or unverified keystrokes in the shadow buffer or semantic cache.
+            self.input_state.clear();
+            self.last_accepted_meta = None;
+            self.cancel_and_clear_semantic();
+            self.clear_and_hide()?;
+            return Ok(false);
+        }
+
+        Ok(true)
+    }
+
+    fn update_suggestion(&mut self, timestamp_ms: u64) -> Result<ActionOutcome, CoreError> {
+        if self.input_state.is_desynced() || !self.focus.can_suggest() {
+            self.clear_and_hide()?;
+            return Ok(ActionOutcome::Suppressed);
+        }
+
+        let Some((suggestion, target_word)) = self.select_best_suggestion() else {
+            self.clear_and_hide()?;
+            return Ok(ActionOutcome::NoSuggestion);
+        };
+
+        // Preserve suggestion_shown_at_ms only if the target word didn't change.
+        let same_target = self
+            .active_target_word
+            .as_deref()
+            .is_some_and(|prev| tr_to_lowercase(prev) == tr_to_lowercase(&target_word));
+
+        if !same_target || self.suggestion_shown_at_ms.is_none() {
+            self.suggestion_shown_at_ms = Some(timestamp_ms);
+        }
+
+        self.active_suggestion = Some(suggestion.clone());
+        self.active_target_word = Some(target_word);
+
+        let rendered = self.render_active_suggestion(timestamp_ms)?;
+        if rendered {
+            Ok(ActionOutcome::SuggestionShown(suggestion))
+        } else {
+            Ok(ActionOutcome::Suppressed)
+        }
+    }
+
+    fn select_best_suggestion(&self) -> Option<(Suggestion, String)> {
+        let tier1_best = self.select_best_tier1_suggestion();
+        let cached_sem_best = self.select_cached_semantic_suggestion();
+
+        match (tier1_best, cached_sem_best) {
+            (None, None) => None,
+            (Some(t1), None) => Some(t1),
+            (None, Some(sem)) => Some(sem),
+            (Some((t1_sug, t1_target)), Some((sem_sug, sem_target))) => {
+                // Keep Tier-1 ReplaceCurrentWord (deasciifier / consonant softening morphology)
+                // when confidence is solid.
+                if matches!(t1_sug, Suggestion::ReplaceCurrentWord { .. })
+                    && t1_sug.confidence() >= 0.70
+                {
+                    return Some((t1_sug, t1_target));
+                }
+                if sem_sug.confidence() > t1_sug.confidence() {
+                    Some((sem_sug, sem_target))
+                } else {
+                    Some((t1_sug, t1_target))
+                }
+            }
+        }
+    }
+
+    fn select_cached_semantic_suggestion(&self) -> Option<(Suggestion, String)> {
+        if !self.is_semantic_power_permitted() {
+            return None;
+        }
+        let current_word = self.input_state.current_word();
+
+        // 1. Check semantic backend's internal slot shortlist cache if attached.
+        if let Some(ref backend) = self.semantic_backend {
+            if let Some(sug) = backend.suggest_from_cached_shortlist(&self.input_state) {
+                if sug.confidence() >= self.config.min_confidence {
+                    let target = self.resolve_candidate_target_word(current_word, &sug);
+                    if !target.is_empty() {
+                        return Some((sug, target));
+                    }
+                }
+            }
+        }
+
+        // 2. Check controller's cached semantic slot shortlist (works for both Kumru and mock providers).
+        let (ref cached_key, ref shortlist) = self.cached_semantic_slot.as_ref()?;
+        let ctx = build_prompt_context(&self.input_state, DEFAULT_PROMPT_WINDOW_WORDS)?;
+        if &ctx.context_key != cached_key {
+            return None;
+        }
+
+        for cand in shortlist {
+            if cand.confidence < self.config.min_confidence {
+                continue;
+            }
+            if let Some(sug) = cand.to_suggestion_for_prefix(current_word) {
+                let target = self.resolve_candidate_target_word(current_word, &sug);
+                if !target.is_empty() {
+                    return Some((sug, target));
+                }
+            }
+        }
+        None
+    }
+
+    fn select_best_tier1_suggestion(&self) -> Option<(Suggestion, String)> {
+        let app = self.focus.app_category;
+        let deasciify = self.config.deasciify_enabled;
+        let max_candidates = self.config.max_candidates.max(1);
+
+        let mut candidates = if let Some(style_fn) = self.style_suggest_fn {
+            style_fn(
+                &self.engine,
+                &self.input_state,
+                app,
+                deasciify,
+                &self.style,
+                max_candidates,
+            )
+        } else {
+            self.engine
+                .suggest_candidates(&self.input_state, app, deasciify, max_candidates)
+        };
+
+        if candidates.is_empty() && self.style_suggest_fn.is_none() {
+            if let Some(single) = self.engine.suggest(&self.input_state, app, deasciify) {
+                candidates.push(single);
+            }
+        }
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        // If the engine already applied style scoring internally, pick the top qualifying candidate
+        // without double-counting style_boost.
+        if self.style_suggest_fn.is_some() {
+            for cand in candidates {
+                if cand.confidence() < self.config.min_confidence {
+                    continue;
+                }
+                let target_word = self
+                    .resolve_candidate_target_word(self.input_state.current_word(), &cand);
+                if !target_word.is_empty() {
+                    return Some((cand, target_word));
+                }
+            }
+            return None;
+        }
+
+        let prev_words = self.input_state.previous_words(3);
+        let current_word = self.input_state.current_word();
+        let boost_weight = self.config.style_boost_weight;
+
+        let mut best: Option<(f32, Suggestion, String)> = None;
+
+        for cand in candidates {
+            if cand.confidence() < self.config.min_confidence {
+                continue;
+            }
+            let target_word = self.resolve_candidate_target_word(current_word, &cand);
+            if target_word.is_empty() {
+                continue;
+            }
+            let norm_target = tr_to_lowercase(&target_word);
+            let style_boost = self.style.score_boost(app, &prev_words, &norm_target);
+            let combined_score = cand.confidence() + boost_weight * style_boost;
+
+            // Suppress strongly rejected candidates if style profile pushed score below floor.
+            if combined_score <= 0.0 && cand.confidence() > 0.0 {
+                continue;
+            }
+
+            let replace = match &best {
+                None => true,
+                Some((best_score, _, _)) => combined_score > *best_score,
+            };
+            if replace {
+                best = Some((combined_score, cand, target_word));
+            }
+        }
+
+        best.map(|(_, cand, target)| (cand, target))
+    }
+
+    fn resolve_candidate_target_word(&self, current_word: &str, suggestion: &Suggestion) -> String {
+        match suggestion {
+            Suggestion::AppendSuffix { suffix, .. } => {
+                if current_word.is_empty() {
+                    suffix.trim().to_string()
+                } else {
+                    format!("{current_word}{suffix}").trim().to_string()
+                }
+            }
+            Suggestion::ReplaceCurrentWord {
+                backspaces,
+                replacement,
+                display,
+                ..
+            } => {
+                if !display.trim().is_empty() {
+                    display.trim().to_string()
+                } else {
+                    let mut tmp = self.input_state.clone();
+                    for _ in 0..*backspaces {
+                        tmp.backspace();
+                    }
+                    tmp.push_text(replacement);
+                    tmp.current_word().to_string()
+                }
+            }
+        }
+    }
+
+    fn accept_suggestion(
+        &mut self,
+        suggestion: Suggestion,
+        timestamp_ms: u64,
+    ) -> Result<ActionOutcome, CoreError> {
+        self.cancel_pending_semantic_requests();
+        self.pending_semantic_pause = false;
+
+        let prev_words = self.input_state.previous_words(3);
+        let caret = self
+            .platform
+            .query_caret()
+            .unwrap_or_else(|_| self.last_caret.clone());
+        self.last_caret = caret.clone();
+
+        match &suggestion {
+            Suggestion::AppendSuffix { suffix, .. } => {
+                self.platform.inject_append(suffix)?;
+                let edit = AcceptedEdit {
+                    previous_text: String::new(),
+                    inserted_text: suffix.clone(),
+                    replaced_chars: 0,
+                    timestamp_ms,
+                };
+                self.input_state.record_accepted(edit);
+            }
+            Suggestion::ReplaceCurrentWord {
+                backspaces,
+                replacement,
+                ..
+            } => {
+                let previous_text = self.extract_trailing_graphemes(*backspaces);
+                self.platform.inject_replace(
+                    *backspaces,
+                    replacement,
+                    caret.is_chromium_or_electron,
+                )?;
+                let edit = AcceptedEdit {
+                    previous_text,
+                    inserted_text: replacement.clone(),
+                    replaced_chars: *backspaces,
+                    timestamp_ms,
+                };
+                self.input_state.record_accepted(edit);
+            }
+        }
+
+        let accepted_word = self.input_state.current_word().trim().to_string();
+        if !accepted_word.is_empty() {
+            self.style
+                .record_accepted(self.focus.app_category, &prev_words, &accepted_word);
+            self.last_accepted_meta = Some(AcceptedMeta {
+                app: self.focus.app_category,
+                prev_words,
+                accepted_word,
+                is_chromium_or_electron: caret.is_chromium_or_electron,
+            });
+        } else {
+            self.last_accepted_meta = None;
+        }
+
+        self.clear_and_hide()?;
+        Ok(ActionOutcome::Accepted(suggestion))
+    }
+
+    /// Extracts the exact last `count` extended grapheme clusters from `self.input_state.buffer()`
+    /// using `InputState`'s canonical grapheme-safe `backspace()` implementation.
+    fn extract_trailing_graphemes(&self, count: usize) -> String {
+        if count == 0 || self.input_state.buffer().is_empty() {
+            return String::new();
+        }
+        let mut tmp = self.input_state.clone();
+        for _ in 0..count {
+            tmp.backspace();
+        }
+        let prefix_len = tmp.buffer().len();
+        self.input_state.buffer()[prefix_len..].to_string()
+    }
+
+    fn render_active_suggestion(&mut self, now_ms: u64) -> Result<bool, CoreError> {
+        let Some(suggestion) = self.active_suggestion.clone() else {
+            self.clear_and_hide()?;
+            return Ok(false);
+        };
+
+        let caret = match self.platform.query_caret() {
+            Ok(c) => c,
+            Err(err) => {
+                debug!(error = %err, "query_caret failed; suppressing overlay");
+                self.clear_and_hide()?;
+                return Ok(false);
+            }
+        };
+        self.last_caret = caret.clone();
+
+        let mode = if let Some(decider) = self.render_mode_decider {
+            let decided = decider(&suggestion, &caret, &self.focus);
+            if decided == RenderMode::InlineGhost && !self.config.inline_ghost_enabled {
+                RenderMode::FloatingPill
+            } else {
+                decided
+            }
+        } else {
+            compute_render_mode(
+                &suggestion,
+                &caret,
+                &self.focus,
+                self.config.inline_ghost_enabled,
+            )
+        };
+
+        if mode == RenderMode::Suppressed {
+            self.clear_and_hide()?;
+            return Ok(false);
+        }
+
+        let cmd = RenderCommand {
+            mode,
+            suggestion: Some(suggestion),
+            caret,
+        };
+        self.renderer.render(&cmd)?;
+        self.sync_tab_swallow_flag(now_ms);
+        Ok(true)
+    }
+
+    fn sync_tab_swallow_flag(&self, now_ms: u64) {
+        let ready = !self.config.paused
+            && !self.config.is_process_disabled(&self.focus.process_name)
+            && self.focus.can_suggest()
+            && self.active_suggestion.is_some()
+            && self.suggestion_shown_at_ms.is_some_and(|shown_at| {
+                now_ms.saturating_sub(shown_at) >= self.config.settle_delay_ms
+            });
+
+        self.tab_swallow_ready.store(ready, Ordering::Release);
+    }
+
+    fn clear_active_suggestion_state(&mut self) {
+        self.active_suggestion = None;
+        self.active_target_word = None;
+        self.suggestion_shown_at_ms = None;
+        self.tab_swallow_ready.store(false, Ordering::Release);
+    }
+
+    fn clear_and_hide(&mut self) -> Result<(), CoreError> {
+        self.clear_active_suggestion_state();
+        self.renderer.hide()
+    }
+}
+
+/// Computes the presentation mode (`InlineGhost`, `FloatingPill`, or `Suppressed`) for a
+/// suggestion given focus safety, caret bounds, and inline-ghost preference.
+pub fn compute_render_mode(
+    suggestion: &Suggestion,
+    caret: &CaretContext,
+    focus: &FocusState,
+    inline_ghost_enabled: bool,
+) -> RenderMode {
+    if !focus.can_suggest() || caret.rect.is_none() {
+        return RenderMode::Suppressed;
+    }
+
+    match suggestion {
+        Suggestion::ReplaceCurrentWord { .. } => RenderMode::FloatingPill,
+        Suggestion::AppendSuffix { suffix, .. } => {
+            if !inline_ghost_enabled || !caret.is_end_of_line {
+                return RenderMode::FloatingPill;
+            }
+            let Some(font_h) = caret.font_height_px else {
+                return RenderMode::FloatingPill;
+            };
+            if !(8.0..=96.0).contains(&font_h) {
+                return RenderMode::FloatingPill;
+            }
+            if let (Some(cr), Some(bounds)) = (caret.rect, caret.control_bounds) {
+                let est_width = (suffix.chars().count() as f32 * font_h * 0.58).ceil() as i32;
+                if cr.right().saturating_add(est_width) > bounds.right().saturating_sub(4) {
+                    return RenderMode::FloatingPill;
+                }
+            }
+            RenderMode::InlineGhost
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_types::{Rect, SemanticFuture, SuggestionSource};
+    use semantic_llm::PowerOverride;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum InjectionCall {
+        Append(String),
+        Replace {
+            backspaces: usize,
+            replacement: String,
+            is_electron: bool,
+        },
+    }
+
+    struct MockPlatform {
+        events: VecDeque<EditAction>,
+        focus: FocusState,
+        caret: CaretContext,
+        injections: Vec<InjectionCall>,
+        hwkb_enabled: bool,
+    }
+
+    impl MockPlatform {
+        fn new_verified() -> Self {
+            Self {
+                events: VecDeque::new(),
+                focus: FocusState {
+                    hwnd: 1001,
+                    process_name: "notepad.exe".into(),
+                    window_title: "Notlar - Notepad".into(),
+                    app_category: AppCategory::General,
+                    focus_verified: true,
+                    is_password: false,
+                    is_editable: true,
+                    is_menu_open: false,
+                    is_denylisted: false,
+                    is_fullscreen_game: false,
+                },
+                caret: CaretContext {
+                    rect: Some(Rect::new(120, 200, 2, 18)),
+                    control_bounds: Some(Rect::new(0, 0, 800, 600)),
+                    font_height_px: Some(16.0),
+                    font_family: Some("Segoe UI".into()),
+                    is_end_of_line: true,
+                    is_dark_theme: Some(false),
+                    app_category: AppCategory::General,
+                    process_name: "notepad.exe".into(),
+                    window_title: "Notlar - Notepad".into(),
+                    is_chromium_or_electron: false,
+                },
+                injections: Vec::new(),
+                hwkb_enabled: false,
+            }
+        }
+    }
+
+    impl PlatformAdapter for MockPlatform {
+        fn poll_event(&mut self) -> Option<EditAction> {
+            self.events.pop_front()
+        }
+
+        fn query_focus(&self) -> Result<FocusState, CoreError> {
+            Ok(self.focus.clone())
+        }
+
+        fn query_caret(&self) -> Result<CaretContext, CoreError> {
+            Ok(self.caret.clone())
+        }
+
+        fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
+            self.injections.push(InjectionCall::Append(text.to_string()));
+            Ok(())
+        }
+
+        fn inject_replace(
+            &mut self,
+            backspaces: usize,
+            replacement: &str,
+            is_electron: bool,
+        ) -> Result<(), CoreError> {
+            self.injections.push(InjectionCall::Replace {
+                backspaces,
+                replacement: replacement.to_string(),
+                is_electron,
+            });
+            Ok(())
+        }
+
+        fn is_hwkb_text_prediction_enabled(&self) -> bool {
+            self.hwkb_enabled
+        }
+    }
+
+    struct StubEngine;
+
+    impl SuggestionEngine for StubEngine {
+        fn suggest(
+            &self,
+            state: &InputState,
+            _app: AppCategory,
+            deasciify_enabled: bool,
+        ) -> Option<Suggestion> {
+            self.suggest_candidates(state, _app, deasciify_enabled, 1)
+                .into_iter()
+                .next()
+        }
+
+        fn suggest_candidates(
+            &self,
+            state: &InputState,
+            _app: AppCategory,
+            deasciify_enabled: bool,
+            _limit: usize,
+        ) -> Vec<Suggestion> {
+            let cur = state.current_word();
+            if cur == "merh" {
+                return vec![Suggestion::AppendSuffix {
+                    suffix: "aba".into(),
+                    confidence: 0.9,
+                    source: SuggestionSource::Lexicon,
+                }];
+            }
+            if cur == "merha" {
+                return vec![Suggestion::AppendSuffix {
+                    suffix: "ba".into(),
+                    confidence: 0.9,
+                    source: SuggestionSource::Lexicon,
+                }];
+            }
+            if cur == "cok" && deasciify_enabled {
+                return vec![Suggestion::ReplaceCurrentWord {
+                    backspaces: 3,
+                    replacement: "çok".into(),
+                    display: "çok".into(),
+                    confidence: 0.92,
+                    source: SuggestionSource::Deasciifier,
+                }];
+            }
+            if cur == "kitap" {
+                return vec![Suggestion::ReplaceCurrentWord {
+                    backspaces: 1,
+                    replacement: "bı".into(),
+                    display: "kitabı".into(),
+                    confidence: 0.85,
+                    source: SuggestionSource::Morphology,
+                }];
+            }
+            if state.buffer() == "teşekkür " {
+                // Low-confidence Tier-1 guess ("ler" at 0.35) so Kumru ("ederim" at 0.80) can outrank it.
+                return vec![Suggestion::AppendSuffix {
+                    suffix: "ler".into(),
+                    confidence: 0.35,
+                    source: SuggestionSource::Ngram,
+                }];
+            }
+            Vec::new()
+        }
+    }
+
+    #[derive(Default)]
+    struct MockStyleStore {
+        recorded_words: Vec<(AppCategory, Vec<String>, String)>,
+        accepted: Vec<(AppCategory, Vec<String>, String)>,
+        rejected: Vec<(AppCategory, Vec<String>, String)>,
+        sessions: usize,
+        reset_count: usize,
+    }
+
+    impl StyleProfileStore for MockStyleStore {
+        fn record_word(&mut self, app: AppCategory, prev_words: &[String], word: &str) {
+            self.recorded_words
+                .push((app, prev_words.to_vec(), word.to_string()));
+        }
+
+        fn record_accepted(&mut self, app: AppCategory, prev_words: &[String], word: &str) {
+            self.accepted
+                .push((app, prev_words.to_vec(), word.to_string()));
+        }
+
+        fn record_rejected(&mut self, app: AppCategory, prev_words: &[String], word: &str) {
+            self.rejected
+                .push((app, prev_words.to_vec(), word.to_string()));
+        }
+
+        fn score_boost(&self, _app: AppCategory, _prev_words: &[String], _candidate: &str) -> f32 {
+            0.0
+        }
+
+        fn start_new_session(&mut self) {
+            self.sessions += 1;
+        }
+
+        fn reset(&mut self) -> Result<(), CoreError> {
+            self.recorded_words.clear();
+            self.accepted.clear();
+            self.rejected.clear();
+            self.reset_count += 1;
+            Ok(())
+        }
+
+        fn export_json(&self) -> Result<String, CoreError> {
+            Ok("{}".into())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockRenderer {
+        commands: Vec<RenderCommand>,
+        hide_count: usize,
+        visible: bool,
+    }
+
+    impl OverlayRenderer for MockRenderer {
+        fn render(&mut self, cmd: &RenderCommand) -> Result<(), CoreError> {
+            self.commands.push(cmd.clone());
+            self.visible = cmd.mode != RenderMode::Suppressed && cmd.suggestion.is_some();
+            Ok(())
+        }
+
+        fn hide(&mut self) -> Result<(), CoreError> {
+            self.hide_count += 1;
+            self.visible = false;
+            Ok(())
+        }
+    }
+
+    struct MockSemanticProvider {
+        calls: Arc<AtomicUsize>,
+        delay: Duration,
+    }
+
+    impl MockSemanticProvider {
+        fn new(delay: Duration) -> (Arc<Self>, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            (
+                Arc::new(Self {
+                    calls: Arc::clone(&calls),
+                    delay,
+                }),
+                calls,
+            )
+        }
+    }
+
+    impl SemanticProvider for MockSemanticProvider {
+        fn suggest_async<'a>(
+            &'a self,
+            state: &'a InputState,
+            _app: AppCategory,
+            _deasciify_enabled: bool,
+        ) -> SemanticFuture<'a> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            let buf = state.buffer().to_string();
+            let delay = self.delay;
+            Box::pin(async move {
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                if buf == "teşekkür " || buf == "çok teşekkür " {
+                    return Some(Suggestion::AppendSuffix {
+                        suffix: "ederim".into(),
+                        confidence: 0.82,
+                        source: SuggestionSource::Semantic,
+                    });
+                }
+                if buf == "toplantı yarın " {
+                    return Some(Suggestion::AppendSuffix {
+                        suffix: "sabah".into(),
+                        confidence: 0.78,
+                        source: SuggestionSource::Semantic,
+                    });
+                }
+                if buf == "onayınıza su" {
+                    return Some(Suggestion::AppendSuffix {
+                        suffix: "nulur".into(),
+                        confidence: 0.84,
+                        source: SuggestionSource::Semantic,
+                    });
+                }
+                None
+            })
+        }
+    }
+
+    fn make_controller() -> DaemonController<MockPlatform, StubEngine, MockStyleStore, MockRenderer>
+    {
+        let power = Arc::new(SystemPowerProbe::with_override(
+            PowerOverride::ForceAcOnline,
+        ));
+        DaemonController::new(
+            MockPlatform::new_verified(),
+            StubEngine,
+            MockStyleStore::default(),
+            MockRenderer::default(),
+            DaemonConfig::default(),
+        )
+        .with_power_probe(power)
+    }
+
+    #[test]
+    fn fail_closed_password_race_blocks_suggestions_and_learning() {
+        let mut ctrl = make_controller();
+
+        // 1. FocusChanged arrives -> immediately fail-closed & unverified.
+        ctrl.platform_mut().focus.focus_verified = false;
+        let out = ctrl
+            .handle_action(EditAction::FocusChanged {
+                hwnd: 2002,
+                timestamp_ms: 10,
+            })
+            .unwrap();
+        assert_eq!(out, ActionOutcome::Suppressed);
+        assert!(!ctrl.is_tab_swallow_armed());
+        assert!(!ctrl.renderer().visible);
+
+        // 2. User types "merh " before UIA finishes verifying focus -> ZERO suggestions, ZERO learning.
+        for (idx, ch) in ['m', 'e', 'r', 'h'].into_iter().enumerate() {
+            let res = ctrl
+                .handle_action(EditAction::InsertText {
+                    text: ch.to_string(),
+                    timestamp_ms: 20 + idx as u64 * 10,
+                })
+                .unwrap();
+            assert_eq!(res, ActionOutcome::Suppressed);
+        }
+        let wb = ctrl
+            .handle_action(EditAction::WordBoundary {
+                ch: ' ',
+                timestamp_ms: 70,
+            })
+            .unwrap();
+        assert_eq!(wb, ActionOutcome::Suppressed);
+        assert!(ctrl.active_suggestion().is_none());
+        assert!(ctrl.input_state().buffer().is_empty());
+        assert!(ctrl.style().recorded_words.is_empty());
+        assert!(ctrl.renderer().commands.is_empty());
+
+        // 3. UIA verifies focus as a password field -> still ZERO suggestions & ZERO learning.
+        ctrl.platform_mut().focus.hwnd = 2002;
+        ctrl.platform_mut().focus.focus_verified = true;
+        ctrl.platform_mut().focus.is_password = true;
+
+        for ch in ['m', 'e', 'r', 'h'] {
+            let res = ctrl
+                .handle_action(EditAction::InsertText {
+                    text: ch.to_string(),
+                    timestamp_ms: 100,
+                })
+                .unwrap();
+            assert_eq!(res, ActionOutcome::Suppressed);
+        }
+        let wb2 = ctrl
+            .handle_action(EditAction::WordBoundary {
+                ch: ' ',
+                timestamp_ms: 110,
+            })
+            .unwrap();
+        assert_eq!(wb2, ActionOutcome::Suppressed);
+        assert!(ctrl.active_suggestion().is_none());
+        assert!(ctrl.input_state().buffer().is_empty());
+        assert!(ctrl.style().recorded_words.is_empty());
+        assert!(ctrl.renderer().commands.is_empty());
+    }
+
+    #[test]
+    fn tab_settle_delay_enforces_exact_150ms_threshold() {
+        // Test 1: Tab at 50ms and 149ms must NOT accept.
+        for early_delta in [50_u64, 149_u64] {
+            let mut ctrl = make_controller();
+            for (i, ch) in ['m', 'e', 'r', 'h'].into_iter().enumerate() {
+                ctrl.handle_action(EditAction::InsertText {
+                    text: ch.to_string(),
+                    timestamp_ms: 1000 + i as u64,
+                })
+                .unwrap();
+            }
+            let shown_at = ctrl.suggestion_shown_at_ms().expect("suggestion shown");
+            assert_eq!(shown_at, 1003);
+            assert!(!ctrl.is_tab_swallow_armed());
+
+            ctrl.tick(shown_at + early_delta);
+            assert!(!ctrl.is_tab_swallow_armed());
+
+            let tab_out = ctrl
+                .handle_action(EditAction::AcceptTab {
+                    timestamp_ms: shown_at + early_delta,
+                })
+                .unwrap();
+            assert_eq!(tab_out, ActionOutcome::TabDeferredBeforeSettle);
+            assert!(ctrl.platform().injections.is_empty());
+            assert_eq!(ctrl.input_state().buffer(), "merh");
+        }
+
+        // Test 2: Tab at 150ms and 200ms MUST accept.
+        for valid_delta in [150_u64, 200_u64] {
+            let mut ctrl = make_controller();
+            for (i, ch) in ['m', 'e', 'r', 'h'].into_iter().enumerate() {
+                ctrl.handle_action(EditAction::InsertText {
+                    text: ch.to_string(),
+                    timestamp_ms: 2000 + i as u64,
+                })
+                .unwrap();
+            }
+            let shown_at = ctrl.suggestion_shown_at_ms().expect("suggestion shown");
+
+            ctrl.tick(shown_at + valid_delta);
+            assert!(ctrl.is_tab_swallow_armed());
+
+            let tab_out = ctrl
+                .handle_action(EditAction::AcceptTab {
+                    timestamp_ms: shown_at + valid_delta,
+                })
+                .unwrap();
+            assert!(matches!(tab_out, ActionOutcome::Accepted(_)));
+            assert_eq!(
+                ctrl.platform().injections,
+                vec![InjectionCall::Append("aba".into())]
+            );
+            assert_eq!(ctrl.input_state().buffer(), "merhaba");
+            assert!(!ctrl.is_tab_swallow_armed());
+        }
+    }
+
+    #[test]
+    fn atomic_one_backspace_undo_for_append_and_replace() {
+        // 1. AppendSuffix atomic undo ("merh" + "aba" -> Backspace -> "merh")
+        let mut ctrl = make_controller();
+        for ch in ['m', 'e', 'r', 'h'] {
+            ctrl.handle_action(EditAction::InsertText {
+                text: ch.to_string(),
+                timestamp_ms: 100,
+            })
+            .unwrap();
+        }
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+            .unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "merhaba");
+        assert_eq!(ctrl.style().accepted.len(), 1);
+        assert_eq!(ctrl.style().accepted[0].2, "merhaba");
+
+        let undo_out = ctrl
+            .handle_action(EditAction::Backspace { timestamp_ms: 350 })
+            .unwrap();
+        assert!(matches!(undo_out, ActionOutcome::Undone(_)));
+        assert_eq!(ctrl.input_state().buffer(), "merh");
+        assert_eq!(
+            ctrl.platform().injections.last(),
+            Some(&InjectionCall::Replace {
+                backspaces: 3,
+                replacement: String::new(),
+                is_electron: false,
+            })
+        );
+        assert_eq!(ctrl.style().rejected.len(), 1);
+        assert_eq!(ctrl.style().rejected[0].2, "merhaba");
+
+        // 2. ReplaceCurrentWord (full replace: "cok" -> "çok", Electron pacing enabled)
+        let mut ctrl2 = make_controller();
+        ctrl2.platform_mut().caret.is_chromium_or_electron = true;
+        for ch in ['c', 'o', 'k'] {
+            ctrl2
+                .handle_action(EditAction::InsertText {
+                    text: ch.to_string(),
+                    timestamp_ms: 500,
+                })
+                .unwrap();
+        }
+        // ReplaceCurrentWord must always route to FloatingPill!
+        assert_eq!(
+            ctrl2.renderer().commands.last().unwrap().mode,
+            RenderMode::FloatingPill
+        );
+
+        ctrl2
+            .handle_action(EditAction::AcceptTab { timestamp_ms: 700 })
+            .unwrap();
+        assert_eq!(ctrl2.input_state().buffer(), "çok");
+        assert_eq!(
+            ctrl2.platform().injections[0],
+            InjectionCall::Replace {
+                backspaces: 3,
+                replacement: "çok".into(),
+                is_electron: true,
+            }
+        );
+
+        let undo2 = ctrl2
+            .handle_action(EditAction::Backspace { timestamp_ms: 750 })
+            .unwrap();
+        assert!(matches!(undo2, ActionOutcome::Undone(_)));
+        assert_eq!(ctrl2.input_state().buffer(), "cok");
+        assert_eq!(
+            ctrl2.platform().injections[1],
+            InjectionCall::Replace {
+                backspaces: 3,
+                replacement: "cok".into(),
+                is_electron: true,
+            }
+        );
+        assert_eq!(ctrl2.style().rejected.len(), 1);
+        assert_eq!(ctrl2.style().rejected[0].2, "çok");
+
+        // 3. ReplaceCurrentWord (minimal-diff consonant softening: "kitap" -> "kitabı")
+        let mut ctrl3 = make_controller();
+        for ch in ['k', 'i', 't', 'a', 'p'] {
+            ctrl3
+                .handle_action(EditAction::InsertText {
+                    text: ch.to_string(),
+                    timestamp_ms: 800,
+                })
+                .unwrap();
+        }
+        ctrl3
+            .handle_action(EditAction::AcceptTab { timestamp_ms: 1000 })
+            .unwrap();
+        assert_eq!(ctrl3.input_state().buffer(), "kitabı");
+        assert_eq!(
+            ctrl3.platform().injections[0],
+            InjectionCall::Replace {
+                backspaces: 1,
+                replacement: "bı".into(),
+                is_electron: false,
+            }
+        );
+
+        ctrl3
+            .handle_action(EditAction::Backspace { timestamp_ms: 1050 })
+            .unwrap();
+        assert_eq!(ctrl3.input_state().buffer(), "kitap");
+        assert_eq!(
+            ctrl3.platform().injections[1],
+            InjectionCall::Replace {
+                backspaces: 2,
+                replacement: "p".into(),
+                is_electron: false,
+            }
+        );
+    }
+
+    #[test]
+    fn menu_open_suppression_and_prefix_consumption_stability() {
+        let mut ctrl = make_controller();
+
+        // Type "merh" -> suggestion "aba" shown at t=1000 in InlineGhost mode.
+        for ch in ['m', 'e', 'r', 'h'] {
+            ctrl.handle_action(EditAction::InsertText {
+                text: ch.to_string(),
+                timestamp_ms: 1000,
+            })
+            .unwrap();
+        }
+        assert_eq!(ctrl.suggestion_shown_at_ms(), Some(1000));
+        assert_eq!(
+            ctrl.renderer().commands.last().unwrap().mode,
+            RenderMode::InlineGhost
+        );
+        let hides_before_prefix = ctrl.renderer().hide_count;
+
+        // Type 'a' at t=1100 -> smooth prefix consumption slices "aba" -> "ba",
+        // preserving shown_at=1000 and calling ZERO hide()!
+        let consumed = ctrl
+            .handle_action(EditAction::InsertText {
+                text: "a".into(),
+                timestamp_ms: 1100,
+            })
+            .unwrap();
+        assert_eq!(
+            consumed,
+            ActionOutcome::PrefixConsumed(Suggestion::AppendSuffix {
+                suffix: "ba".into(),
+                confidence: 0.9,
+                source: SuggestionSource::Lexicon,
+            })
+        );
+        assert_eq!(ctrl.suggestion_shown_at_ms(), Some(1000));
+        assert_eq!(ctrl.renderer().hide_count, hides_before_prefix);
+
+        // At t=1160 (160ms since 1000ms), Tab would normally be ready,
+        // EXCEPT now a popup menu opens!
+        ctrl.platform_mut().focus.is_menu_open = true;
+        let blocked_tab = ctrl
+            .handle_action(EditAction::AcceptTab { timestamp_ms: 1160 })
+            .unwrap();
+        assert_eq!(blocked_tab, ActionOutcome::Suppressed);
+        assert!(!ctrl.renderer().visible);
+        assert!(!ctrl.is_tab_swallow_armed());
+        assert!(ctrl.platform().injections.is_empty());
+
+        // Closing menu restores normal behavior cleanly.
+        ctrl.platform_mut().focus.is_menu_open = false;
+        let resumed = ctrl
+            .handle_action(EditAction::InsertText {
+                text: "b".into(),
+                timestamp_ms: 1200,
+            })
+            .unwrap();
+        // "merhab" has no stub suggestion -> NoSuggestion, but no longer suppressed.
+        assert_eq!(resumed, ActionOutcome::NoSuggestion);
+    }
+
+    #[test]
+    fn runtime_toggles_and_startup_hwkb_warning() {
+        let mut ctrl = make_controller();
+        assert!(ctrl.check_startup_warnings().is_none());
+
+        ctrl.platform_mut().hwkb_enabled = true;
+        let warning = ctrl
+            .check_startup_warnings()
+            .expect("should warn when HWKB text prediction is enabled");
+        assert!(warning.contains("Donanım klavyesinde"));
+
+        // Deasciifier toggle suppresses "cok" -> "çok" when disabled.
+        assert!(ctrl.is_deasciify_enabled());
+        assert!(!ctrl.toggle_deasciify());
+        for ch in ['c', 'o', 'k'] {
+            ctrl.handle_action(EditAction::InsertText {
+                text: ch.to_string(),
+                timestamp_ms: 100,
+            })
+            .unwrap();
+        }
+        assert!(ctrl.active_suggestion().is_none());
+
+        // Global pause toggle hides overlay and blocks suggestions.
+        assert!(ctrl.toggle_paused().unwrap());
+        let paused_out = ctrl
+            .handle_action(EditAction::InsertText {
+                text: "a".into(),
+                timestamp_ms: 200,
+            })
+            .unwrap();
+        assert_eq!(paused_out, ActionOutcome::Paused);
+        assert!(!ctrl.toggle_paused().unwrap());
+
+        // Per-app override disables notepad.exe.
+        ctrl.set_app_enabled("NOTEPAD.EXE", false).unwrap();
+        let app_disabled = ctrl
+            .handle_action(EditAction::InsertText {
+                text: "b".into(),
+                timestamp_ms: 300,
+            })
+            .unwrap();
+        assert_eq!(app_disabled, ActionOutcome::Paused);
+    }
+
+    #[test]
+    fn semantic_merge_outranks_low_confidence_tier1_and_resets_settle_delay_and_caches_shortlist() {
+        let (mock_sem, sem_calls) = MockSemanticProvider::new(Duration::from_millis(10));
+        let mut ctrl = make_controller().with_semantic_provider(mock_sem);
+
+        // 1. User types "teşekkür" + Space at t=1000.
+        // Tier-1 immediately returns low-confidence "ler" (0.35) at t=1000.
+        ctrl.handle_action(EditAction::InsertText {
+            text: "teşekkür".into(),
+            timestamp_ms: 990,
+        })
+        .unwrap();
+        let wb_out = ctrl
+            .handle_action(EditAction::WordBoundary {
+                ch: ' ',
+                timestamp_ms: 1000,
+            })
+            .unwrap();
+        assert_eq!(
+            wb_out,
+            ActionOutcome::SuggestionShown(Suggestion::AppendSuffix {
+                suffix: "ler".into(),
+                confidence: 0.35,
+                source: SuggestionSource::Ngram,
+            })
+        );
+        assert_eq!(ctrl.suggestion_shown_at_ms(), Some(1000));
+
+        // 2. Wait for the async semantic result ("ederim" at confidence 0.82) to arrive,
+        // then tick at t=1060.
+        thread::sleep(Duration::from_millis(35));
+        ctrl.tick(1060);
+
+        // Kumru outranks Tier-1 ("ederim" 0.82 > "ler" 0.35) AND resets suggestion_shown_at_ms to 1060!
+        assert_eq!(
+            ctrl.active_suggestion(),
+            Some(&Suggestion::AppendSuffix {
+                suffix: "ederim".into(),
+                confidence: 0.82,
+                source: SuggestionSource::Semantic,
+            })
+        );
+        assert_eq!(ctrl.suggestion_shown_at_ms(), Some(1060));
+        assert!(!ctrl.is_tab_swallow_armed());
+        assert_eq!(sem_calls.load(Ordering::Acquire), 1);
+
+        // 3. Pressing Tab at t=1180 (120ms since 1060, even though 180ms since 1000!) MUST be rejected
+        // because the settle delay was reset when the target changed from "ler" to "ederim"!
+        let early_tab = ctrl
+            .handle_action(EditAction::AcceptTab { timestamp_ms: 1180 })
+            .unwrap();
+        assert_eq!(early_tab, ActionOutcome::TabDeferredBeforeSettle);
+
+        // 4. Now user types "E" mid-word in the same slot ("teşekkür E"):
+        // Cached shortlist filters "ederim" -> "Ederim" -> suffix "derim" with ZERO new LLM calls!
+        let mid_out = ctrl
+            .handle_action(EditAction::InsertText {
+                text: "E".into(),
+                timestamp_ms: 1200,
+            })
+            .unwrap();
+        assert_eq!(
+            mid_out,
+            ActionOutcome::SuggestionShown(Suggestion::AppendSuffix {
+                suffix: "derim".into(),
+                confidence: 0.82,
+                source: SuggestionSource::Semantic,
+            })
+        );
+        assert_eq!(sem_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn typing_pause_100ms_triggers_semantic_query_without_flickering_midword() {
+        let (mock_sem, sem_calls) = MockSemanticProvider::new(Duration::from_millis(5));
+        let mut ctrl = make_controller().with_semantic_provider(mock_sem);
+
+        // User types "onayınıza su" at t=2000 (no space at the end, Tier-1 has no suggestion).
+        ctrl.handle_action(EditAction::InsertText {
+            text: "onayınıza".into(),
+            timestamp_ms: 1900,
+        })
+        .unwrap();
+        ctrl.handle_action(EditAction::InsertText {
+            text: "su".into(),
+            timestamp_ms: 2000,
+        })
+        .unwrap();
+        // Wait: "onayımızasu" without space wouldn't match, let's reset and type with space + mid-word "su"
+        ctrl.handle_action(EditAction::FocusChanged {
+            hwnd: 1001,
+            timestamp_ms: 2010,
+        })
+        .unwrap();
+        ctrl.handle_action(EditAction::InsertText {
+            text: "onayınıza su".into(),
+            timestamp_ms: 3000,
+        })
+        .unwrap();
+        assert!(ctrl.active_suggestion().is_none());
+        assert_eq!(sem_calls.load(Ordering::Acquire), 0);
+
+        // Tick at t=3050 (50ms < 100ms pause delay) -> no semantic call yet!
+        ctrl.tick(3050);
+        assert_eq!(sem_calls.load(Ordering::Acquire), 0);
+
+        // Tick at t=3100 (100ms elapsed) -> triggers semantic query!
+        ctrl.tick(3100);
+        thread::sleep(Duration::from_millis(30));
+        ctrl.tick(3130);
+
+        assert_eq!(sem_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            ctrl.active_suggestion(),
+            Some(&Suggestion::AppendSuffix {
+                suffix: "nulur".into(),
+                confidence: 0.84,
+                source: SuggestionSource::Semantic,
+            })
+        );
+    }
+
+    #[test]
+    fn controller_battery_fallback_and_semantic_tray_toggle() {
+        let (mock_sem, sem_calls) = MockSemanticProvider::new(Duration::from_millis(5));
+        let power = Arc::new(SystemPowerProbe::with_override(
+            PowerOverride::ForceBatteryOffline,
+        ));
+        let mut ctrl = DaemonController::new(
+            MockPlatform::new_verified(),
+            StubEngine,
+            MockStyleStore::default(),
+            MockRenderer::default(),
+            DaemonConfig::default(),
+        )
+        .with_power_probe(Arc::clone(&power) as Arc<dyn PowerProbe>)
+        .with_semantic_provider(mock_sem);
+
+        // 1. In default Auto mode on Battery power -> falls back to Tier-1 only ("ler" at 0.35),
+        // making ZERO semantic LLM calls!
+        ctrl.handle_action(EditAction::InsertText {
+            text: "teşekkür".into(),
+            timestamp_ms: 1000,
+        })
+        .unwrap();
+        let wb_battery = ctrl
+            .handle_action(EditAction::WordBoundary {
+                ch: ' ',
+                timestamp_ms: 1010,
+            })
+            .unwrap();
+        assert_eq!(
+            wb_battery,
+            ActionOutcome::SuggestionShown(Suggestion::AppendSuffix {
+                suffix: "ler".into(),
+                confidence: 0.35,
+                source: SuggestionSource::Ngram,
+            })
+        );
+        thread::sleep(Duration::from_millis(25));
+        ctrl.tick(1040);
+        assert_eq!(sem_calls.load(Ordering::Acquire), 0);
+
+        // 2. Plug into AC power -> semantic layer activates automatically in Auto mode!
+        power.set_override(PowerOverride::ForceAcOnline);
+        ctrl.handle_action(EditAction::FocusChanged {
+            hwnd: 1001,
+            timestamp_ms: 2000,
+        })
+        .unwrap();
+        ctrl.handle_action(EditAction::InsertText {
+            text: "teşekkür".into(),
+            timestamp_ms: 2010,
+        })
+        .unwrap();
+        ctrl.handle_action(EditAction::WordBoundary {
+            ch: ' ',
+            timestamp_ms: 2020,
+        })
+        .unwrap();
+        thread::sleep(Duration::from_millis(25));
+        ctrl.tick(2060);
+        assert_eq!(sem_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            ctrl.active_suggestion(),
+            Some(&Suggestion::AppendSuffix {
+                suffix: "ederim".into(),
+                confidence: 0.82,
+                source: SuggestionSource::Semantic,
+            })
+        );
+
+        // 3. Toggle semantic OFF via tray command -> disables semantic queries even on AC power.
+        assert!(!ctrl.toggle_semantic());
+        assert_eq!(ctrl.semantic_mode(), SemanticMode::Off);
+        assert!(!ctrl.is_semantic_enabled());
+    }
+
+    #[test]
+    fn gemini_mode_defers_space_to_350ms_pause_instead_of_firing_on_every_space() {
+        let (mock_sem, sem_calls) = MockSemanticProvider::new(Duration::from_millis(5));
+        let mut ctrl = DaemonController::new(
+            MockPlatform::new_verified(),
+            StubEngine,
+            MockStyleStore::default(),
+            MockRenderer::default(),
+            DaemonConfig {
+                semantic_mode: SemanticMode::Gemini,
+                semantic_pause_delay_ms: crate::config::DEFAULT_GEMINI_PAUSE_DELAY_MS,
+                ..DaemonConfig::default()
+            },
+        )
+        .with_semantic_provider(mock_sem);
+
+        // User types fast across spaces: "teşekkür " at t=1000.
+        ctrl.handle_action(EditAction::InsertText {
+            text: "teşekkür".into(),
+            timestamp_ms: 950,
+        })
+        .unwrap();
+        ctrl.handle_action(EditAction::WordBoundary {
+            ch: ' ',
+            timestamp_ms: 1000,
+        })
+        .unwrap();
+
+        // Gemini mode must NOT fire immediately on space!
+        thread::sleep(Duration::from_millis(20));
+        ctrl.tick(1200); // 200 ms < 350 ms
+        assert_eq!(sem_calls.load(Ordering::Acquire), 0);
+
+        // Once the user pauses for 350 ms (t=1350), ONE clean Gemini request fires!
+        ctrl.tick(1350);
+        thread::sleep(Duration::from_millis(25));
+        ctrl.tick(1380);
+        assert_eq!(sem_calls.load(Ordering::Acquire), 1);
+        assert_eq!(
+            ctrl.active_suggestion(),
+            Some(&Suggestion::AppendSuffix {
+                suffix: "ederim".into(),
+                confidence: 0.82,
+                source: SuggestionSource::Semantic,
+            })
+        );
+    }
+}

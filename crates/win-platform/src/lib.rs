@@ -1,0 +1,416 @@
+//! Windows OS integration layer (`WH_KEYBOARD_LL`, `SetWinEventHook`, Turkish Q/F dead-key
+//! decoder, 2-stage fail-closed UIA focus gate & caret coordinates, `SendInput` Unicode injection,
+//! and `MockPlatformAdapter`).
+
+pub mod dead_key;
+pub mod hook;
+pub mod inject;
+pub mod mock;
+pub mod policy;
+pub mod uia;
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use core_types::{is_apostrophe, CaretContext, CoreError, EditAction, FocusState, PlatformAdapter};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL,
+    VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN,
+    VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+
+pub use dead_key::{compose_dead_key, DeadKeyDecoder, DeadKeyOutcome, ModifierState};
+pub use hook::{
+    consume_swallowed_accept_keyup, monotonic_now_ms, should_ignore_keyboard_event,
+    should_swallow_accept, should_swallow_tab, AcceptKey, RawKeyInput,
+};
+pub use inject::{is_hwkb_text_prediction_enabled, OUR_MAGIC_TAG};
+pub use mock::{InjectedOp, MockPlatformAdapter};
+pub use policy::{
+    classify_app_category, is_chromium_or_electron, is_fullscreen_game, is_process_denylisted,
+    is_sensitive_window_title,
+};
+pub use uia::{evaluate_focus_gate, UiaElementInfo, UiaFocusProbe};
+
+use hook::{HookThread, RawHookEvent};
+use uia::{foreground_thread_id, UiaWorker};
+
+/// Live Windows [`PlatformAdapter`] backed by a dedicated lock-free hook thread and an
+/// asynchronous MTA COM UIA worker thread.
+pub struct WinPlatformAdapter {
+    hook_thread: HookThread,
+    uia_worker: UiaWorker,
+    tab_swallow_ready: Arc<AtomicBool>,
+    accept_key_mode: Arc<AtomicU8>,
+    is_menu_open: Arc<AtomicBool>,
+    caret_location_seq: Arc<AtomicU64>,
+    decoder: DeadKeyDecoder,
+    pending_actions: VecDeque<EditAction>,
+}
+
+impl WinPlatformAdapter {
+    /// Starts the dedicated UIA MTA worker thread and Win32 keyboard/WinEvent hook thread.
+    pub fn new() -> Result<Self, CoreError> {
+        let tab_swallow_ready = Arc::new(AtomicBool::new(false));
+        let accept_key_mode = Arc::new(AtomicU8::new(AcceptKey::default() as u8));
+        let is_menu_open = Arc::new(AtomicBool::new(false));
+        let caret_location_seq = Arc::new(AtomicU64::new(0));
+
+        let uia_worker = UiaWorker::start(Arc::clone(&is_menu_open))?;
+        let focus_notifier = uia_worker.focus_notifier();
+        let hook_thread = HookThread::start(
+            Arc::clone(&tab_swallow_ready),
+            Arc::clone(&accept_key_mode),
+            Arc::clone(&is_menu_open),
+            Arc::clone(&caret_location_seq),
+            focus_notifier,
+        )?;
+
+        Ok(Self {
+            hook_thread,
+            uia_worker,
+            tab_swallow_ready,
+            accept_key_mode,
+            is_menu_open,
+            caret_location_seq,
+            decoder: DeadKeyDecoder::new(),
+            pending_actions: VecDeque::new(),
+        })
+    }
+
+    /// Returns the shared atomic flag controlling whether the active accept key is swallowed
+    /// inside `WH_KEYBOARD_LL` and emitted as [`EditAction::AcceptTab`].
+    pub fn tab_swallow_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.tab_swallow_ready)
+    }
+
+    /// Returns the shared atomic mode flag storing the active [`AcceptKey`] (`as u8`).
+    pub fn accept_key_mode_flag(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.accept_key_mode)
+    }
+
+    /// Updates the active accept-key shortcut live without restarting the keyboard hook.
+    pub fn set_accept_key(&self, key: AcceptKey) {
+        self.accept_key_mode.store(key as u8, Ordering::Release);
+    }
+
+    /// Returns the currently configured accept-key shortcut.
+    pub fn accept_key(&self) -> AcceptKey {
+        AcceptKey::from_u8(self.accept_key_mode.load(Ordering::Acquire))
+    }
+
+    /// Returns `true` if a popup/context menu is currently open (`EVENT_SYSTEM_MENUPOPUPSTART`).
+    pub fn is_menu_open(&self) -> bool {
+        self.is_menu_open.load(Ordering::Acquire)
+    }
+
+    /// Monotonic counter incremented on `EVENT_OBJECT_LOCATIONCHANGE` for `OBJID_CARET`.
+    pub fn caret_location_seq(&self) -> u64 {
+        self.caret_location_seq.load(Ordering::Acquire)
+    }
+
+    fn translate_raw_event(&mut self, raw: RawHookEvent) {
+        match raw {
+            RawHookEvent::AcceptTab { timestamp_ms } => {
+                self.decoder.reset();
+                self.pending_actions
+                    .push_back(EditAction::AcceptTab { timestamp_ms });
+            }
+            RawHookEvent::FocusChanged { hwnd, timestamp_ms } => {
+                self.decoder.reset();
+                self.pending_actions
+                    .push_back(EditAction::FocusChanged { hwnd, timestamp_ms });
+            }
+            RawHookEvent::KeyDown {
+                vk_code,
+                scan_code,
+                modifiers,
+                is_injected: _,
+                timestamp_ms,
+            } => {
+                self.translate_key_down(vk_code, scan_code, &modifiers, timestamp_ms);
+            }
+        }
+    }
+
+    fn translate_key_down(
+        &mut self,
+        vk_code: u32,
+        scan_code: u32,
+        mod_state: &ModifierState,
+        timestamp_ms: u64,
+    ) {
+        let vk = vk_code as u16;
+        let mods = mod_state.to_modifiers();
+
+        // Ignore pure modifier keys.
+        if is_modifier_vk(vk) {
+            return;
+        }
+
+        // Escape dismisses any active suggestion and clears dead-key state.
+        if vk == VK_ESCAPE.0 && !mods.ctrl && !mods.alt && !mods.win {
+            self.decoder.reset();
+            self.pending_actions
+                .push_back(EditAction::DismissEscape { timestamp_ms });
+            return;
+        }
+
+        // Backspace / Ctrl+Backspace.
+        if vk == VK_BACK.0 && !mods.alt && !mods.win {
+            self.decoder.reset();
+            if mods.ctrl {
+                self.pending_actions
+                    .push_back(EditAction::CtrlBackspace { timestamp_ms });
+            } else {
+                self.pending_actions
+                    .push_back(EditAction::Backspace { timestamp_ms });
+            }
+            return;
+        }
+
+        // Cursor navigation and forward delete invalidate shadow buffer synchronization.
+        if is_navigation_vk(vk) {
+            self.decoder.reset();
+            self.pending_actions
+                .push_back(EditAction::NavigationOrMouseDesync { timestamp_ms });
+            return;
+        }
+
+        // Command shortcuts (Ctrl+V/X/Z/Y/A, Alt+*, Win+*) — skip AltGr which produces chars.
+        if mods.win || (mods.alt && !mods.alt_gr) {
+            self.decoder.reset();
+            return;
+        }
+        if mods.ctrl && !mods.alt_gr {
+            self.decoder.reset();
+            // Mutating/selection shortcuts desync the shadow buffer.
+            if matches!(vk, 0x41 | 0x56 | 0x58 | 0x59 | 0x5A) {
+                self.pending_actions
+                    .push_back(EditAction::NavigationOrMouseDesync { timestamp_ms });
+            }
+            return;
+        }
+
+        // Enter / Tab (when not swallowed) act as word boundaries.
+        if vk == VK_RETURN.0 {
+            self.decoder.reset();
+            self.pending_actions.push_back(EditAction::WordBoundary {
+                ch: '\n',
+                timestamp_ms,
+            });
+            return;
+        }
+        if vk == VK_TAB.0 {
+            self.decoder.reset();
+            self.pending_actions.push_back(EditAction::WordBoundary {
+                ch: '\t',
+                timestamp_ms,
+            });
+            return;
+        }
+
+        // Space: if a dead key is pending, let the decoder flush the literal dead-key symbol.
+        if vk == VK_SPACE.0 && self.decoder.pending().is_none() {
+            self.pending_actions.push_back(EditAction::WordBoundary {
+                ch: ' ',
+                timestamp_ms,
+            });
+            return;
+        }
+
+        // Decode printable / Turkish Q/F dead-key / AltGr text via ToUnicodeEx(0x04).
+        let fg_tid = foreground_thread_id();
+        match self
+            .decoder
+            .decode_win32_key(vk_code, scan_code, mod_state, fg_tid)
+        {
+            DeadKeyOutcome::None | DeadKeyOutcome::PendingDeadKey(_) => {}
+            DeadKeyOutcome::Text(text) => {
+                emit_decoded_text_actions(&text, timestamp_ms, &mut self.pending_actions);
+            }
+        }
+    }
+}
+
+/// Splits decoded UTF-8 text into [`EditAction::InsertText`] and [`EditAction::WordBoundary`]
+/// actions so word-internal Turkish characters & apostrophes stay contiguous while punctuation
+/// and whitespace emit explicit word boundaries.
+fn emit_decoded_text_actions(
+    text: &str,
+    timestamp_ms: u64,
+    out: &mut VecDeque<EditAction>,
+) {
+    let mut word_chunk = String::new();
+    for ch in text.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_alphanumeric() || is_apostrophe(ch) {
+            word_chunk.push(ch);
+        } else {
+            if !word_chunk.is_empty() {
+                out.push_back(EditAction::InsertText {
+                    text: std::mem::take(&mut word_chunk),
+                    timestamp_ms,
+                });
+            }
+            out.push_back(EditAction::WordBoundary { ch, timestamp_ms });
+        }
+    }
+    if !word_chunk.is_empty() {
+        out.push_back(EditAction::InsertText {
+            text: word_chunk,
+            timestamp_ms,
+        });
+    }
+}
+
+#[inline]
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        x if x == VK_SHIFT.0
+            || x == VK_LSHIFT.0
+            || x == VK_RSHIFT.0
+            || x == VK_CONTROL.0
+            || x == VK_LCONTROL.0
+            || x == VK_RCONTROL.0
+            || x == VK_MENU.0
+            || x == VK_LMENU.0
+            || x == VK_RMENU.0
+            || x == VK_LWIN.0
+            || x == VK_RWIN.0
+            || x == VK_CAPITAL.0
+    )
+}
+
+#[inline]
+fn is_navigation_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        x if x == VK_LEFT.0
+            || x == VK_RIGHT.0
+            || x == VK_UP.0
+            || x == VK_DOWN.0
+            || x == VK_HOME.0
+            || x == VK_END.0
+            || x == VK_PRIOR.0
+            || x == VK_NEXT.0
+            || x == VK_DELETE.0
+    )
+}
+
+impl PlatformAdapter for WinPlatformAdapter {
+    fn poll_event(&mut self) -> Option<EditAction> {
+        if let Some(action) = self.pending_actions.pop_front() {
+            return Some(action);
+        }
+        while let Ok(raw) = self.hook_thread.receiver().try_recv() {
+            self.translate_raw_event(raw);
+            if let Some(action) = self.pending_actions.pop_front() {
+                return Some(action);
+            }
+        }
+        None
+    }
+
+    fn recv_event_timeout(&mut self, timeout: Duration) -> Option<EditAction> {
+        if let Some(action) = self.pending_actions.pop_front() {
+            return Some(action);
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return self.poll_event();
+            }
+            match self.hook_thread.receiver().recv_timeout(remaining) {
+                Ok(raw) => {
+                    self.translate_raw_event(raw);
+                    if let Some(action) = self.pending_actions.pop_front() {
+                        return Some(action);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn query_focus(&self) -> Result<FocusState, CoreError> {
+        self.uia_worker.query_focus()
+    }
+
+    fn query_caret(&self) -> Result<CaretContext, CoreError> {
+        self.uia_worker.query_caret()
+    }
+
+    fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
+        inject::inject_append(text)
+    }
+
+    fn inject_replace(
+        &mut self,
+        backspaces: usize,
+        replacement: &str,
+        is_electron: bool,
+    ) -> Result<(), CoreError> {
+        inject::inject_replace(backspaces, replacement, is_electron)
+    }
+
+    fn is_hwkb_text_prediction_enabled(&self) -> bool {
+        inject::is_hwkb_text_prediction_enabled()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoded_text_splits_turkish_words_apostrophes_and_boundaries() {
+        let mut out = VecDeque::new();
+        emit_decoded_text_actions("İstanbul'da,", 42, &mut out);
+        assert_eq!(
+            out.into_iter().collect::<Vec<_>>(),
+            vec![
+                EditAction::InsertText {
+                    text: "İstanbul'da".into(),
+                    timestamp_ms: 42,
+                },
+                EditAction::WordBoundary {
+                    ch: ',',
+                    timestamp_ms: 42,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dead_key_flush_with_non_composable_char_emits_boundary_and_insert() {
+        let mut out = VecDeque::new();
+        emit_decoded_text_actions("^k", 99, &mut out);
+        assert_eq!(
+            out.into_iter().collect::<Vec<_>>(),
+            vec![
+                EditAction::WordBoundary {
+                    ch: '^',
+                    timestamp_ms: 99,
+                },
+                EditAction::InsertText {
+                    text: "k".into(),
+                    timestamp_ms: 99,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn platform_adapter_trait_object_and_send_bounds_hold() {
+        fn assert_send<T: Send>() {}
+        assert_send::<WinPlatformAdapter>();
+        assert_send::<MockPlatformAdapter>();
+    }
+}

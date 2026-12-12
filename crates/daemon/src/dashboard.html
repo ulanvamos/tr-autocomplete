@@ -1,0 +1,1347 @@
+<!DOCTYPE html>
+<html lang="tr" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TR Flow</title>
+  <style>
+    :root {
+      /* Authentic Wispr Flow warm editorial palette (Light default) */
+      --bg-canvas: #f8f7f4;
+      --bg-sidebar: #f2f1ec;
+      --bg-surface: #ffffff;
+      --bg-subtle: #f3f2ee;
+      --bg-hover: rgba(20, 20, 19, 0.045);
+      --bg-active: rgba(20, 20, 19, 0.075);
+
+      --ink: #171716;
+      --ink-secondary: #5c5b57;
+      --ink-tertiary: #8d8c86;
+
+      --hairline: rgba(23, 23, 22, 0.08);
+      --hairline-strong: rgba(23, 23, 22, 0.14);
+
+      --accent: #171716;
+      --accent-fg: #ffffff;
+      --live: #15803d;
+      --live-soft: rgba(21, 128, 61, 0.10);
+      --pause: #b45309;
+      --pause-soft: rgba(180, 83, 9, 0.10);
+      --danger: #be123c;
+      --danger-soft: rgba(190, 18, 60, 0.08);
+
+      --shadow-xs: 0 1px 2px rgba(23, 23, 22, 0.04);
+      --shadow-sm: 0 2px 8px rgba(23, 23, 22, 0.05), 0 1px 2px rgba(23, 23, 22, 0.03);
+      --shadow-toast: 0 12px 32px rgba(23, 23, 22, 0.14), 0 2px 6px rgba(23, 23, 22, 0.06);
+
+      /* Emil Kowalski custom easing curves */
+      --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    }
+
+    html[data-theme="dark"] {
+      --bg-canvas: #121211;
+      --bg-sidebar: #171716;
+      --bg-surface: #1b1b1a;
+      --bg-subtle: #222220;
+      --bg-hover: rgba(255, 255, 255, 0.055);
+      --bg-active: rgba(255, 255, 255, 0.09);
+
+      --ink: #f3f2ee;
+      --ink-secondary: #a1a09a;
+      --ink-tertiary: #6e6d68;
+
+      --hairline: rgba(255, 255, 255, 0.08);
+      --hairline-strong: rgba(255, 255, 255, 0.15);
+
+      --accent: #f3f2ee;
+      --accent-fg: #121211;
+      --live: #34d399;
+      --live-soft: rgba(52, 211, 153, 0.12);
+      --pause: #fbbf24;
+      --pause-soft: rgba(251, 191, 36, 0.12);
+      --danger: #fb7185;
+      --danger-soft: rgba(251, 113, 133, 0.12);
+
+      --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+      --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.28);
+      --shadow-toast: 0 14px 36px rgba(0, 0, 0, 0.45);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font: 14px/1.5 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg-canvas);
+      color: var(--ink);
+      min-height: 100vh;
+      display: flex;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      transition: background-color 220ms var(--ease-out), color 220ms var(--ease-out);
+    }
+
+    button, input, select, textarea {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    /* Sidebar — calm, architectural, Wispr Flow proportions */
+    .sidebar {
+      width: 232px;
+      flex-shrink: 0;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--hairline);
+      padding: 20px 12px 16px;
+      display: flex;
+      flex-direction: column;
+      user-select: none;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 10px 18px;
+    }
+
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .wave-mark {
+      display: inline-flex;
+      align-items: center;
+      gap: 2.5px;
+      height: 18px;
+    }
+    .wave-mark span {
+      width: 2.5px;
+      border-radius: 99px;
+      background: var(--ink);
+      display: block;
+    }
+    .wave-mark span:nth-child(1) { height: 7px; opacity: 0.45; }
+    .wave-mark span:nth-child(2) { height: 15px; }
+    .wave-mark span:nth-child(3) { height: 11px; opacity: 0.72; }
+    .wave-mark span:nth-child(4) { height: 17px; }
+    .wave-mark span:nth-child(5) { height: 8px; opacity: 0.45; }
+
+    .brand-name {
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.025em;
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, transform 140ms var(--ease-out);
+    }
+    .icon-btn:hover { background: var(--bg-hover); color: var(--ink); }
+    .icon-btn:active { transform: scale(0.95); }
+
+    .nav {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .nav-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-size: 13.5px;
+      font-weight: 500;
+      cursor: pointer;
+      text-align: left;
+      transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease-out);
+    }
+    .nav-item svg {
+      width: 16px;
+      height: 16px;
+      stroke: currentColor;
+      stroke-width: 1.7;
+      fill: none;
+      flex-shrink: 0;
+      opacity: 0.8;
+    }
+    .nav-item:hover { background: var(--bg-hover); color: var(--ink); }
+    .nav-item:active { transform: scale(0.98); }
+    .nav-item.active {
+      background: var(--bg-surface);
+      color: var(--ink);
+      font-weight: 600;
+      box-shadow: var(--shadow-xs);
+    }
+    .nav-item.active svg { opacity: 1; }
+
+    .sidebar-bottom {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--hairline);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .engine-pill {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 10px;
+      border-radius: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--hairline);
+      font-size: 12.5px;
+      box-shadow: var(--shadow-xs);
+    }
+    .engine-pill-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--live);
+      flex-shrink: 0;
+    }
+    .live-dot.paused { background: var(--pause); }
+    .engine-name {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .kbd {
+      display: inline-flex;
+      align-items: center;
+      padding: 1.5px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--hairline-strong);
+      background: var(--bg-subtle);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      letter-spacing: 0.01em;
+    }
+
+    /* Main Workspace */
+    .workspace {
+      flex: 1;
+      overflow-y: auto;
+      padding: 36px 48px 56px;
+    }
+
+    .container {
+      max-width: 740px;
+      margin: 0 auto;
+    }
+
+    /* Top quiet stats ribbon (Wispr Flow style: no loud KPI cards) */
+    .top-bar {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 28px;
+    }
+
+    .greeting h1 {
+      font-size: 24px;
+      font-weight: 650;
+      line-height: 1.15;
+      letter-spacing: -0.03em;
+    }
+
+    .quiet-stats {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 14px;
+      margin-top: 8px;
+      font-size: 12.5px;
+      color: var(--ink-secondary);
+    }
+    .quiet-stat {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .quiet-stat strong {
+      color: var(--ink);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .sep {
+      width: 3px;
+      height: 3px;
+      border-radius: 50%;
+      background: var(--ink-tertiary);
+      opacity: 0.6;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 999px;
+      border: none;
+      background: var(--accent);
+      color: var(--accent-fg);
+      font-size: 13px;
+      font-weight: 550;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: opacity 150ms ease, transform 140ms var(--ease-out);
+    }
+    .btn-primary:hover { opacity: 0.88; }
+    .btn-primary:active { transform: scale(0.97); }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--hairline-strong);
+      background: var(--bg-surface);
+      color: var(--ink);
+      font-size: 12.5px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background-color 140ms ease, transform 140ms var(--ease-out);
+    }
+    .btn-secondary:hover { background: var(--bg-subtle); }
+    .btn-secondary:active { transform: scale(0.97); }
+
+    .btn-danger-quiet {
+      display: inline-flex;
+      align-items: center;
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: var(--danger-soft);
+      color: var(--danger);
+      font-size: 12.5px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: filter 140ms ease, transform 140ms var(--ease-out);
+    }
+    .btn-danger-quiet:hover { filter: brightness(0.95); }
+    .btn-danger-quiet:active { transform: scale(0.97); }
+
+    /* Views */
+    .view { display: none; }
+    .view.active {
+      display: block;
+      animation: viewIn 180ms var(--ease-out);
+    }
+
+    @keyframes viewIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Wispr Flow Hero Canvas (Interactive Practice & Live Status) */
+    .flow-hero {
+      background: var(--bg-surface);
+      border: 1px solid var(--hairline);
+      border-radius: 16px;
+      padding: 20px 22px;
+      box-shadow: var(--shadow-sm);
+      margin-bottom: 24px;
+    }
+
+    .flow-hero-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+
+    .section-eyebrow {
+      font-size: 11.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-tertiary);
+    }
+
+    .status-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 550;
+      background: var(--live-soft);
+      color: var(--live);
+    }
+    .status-chip.paused {
+      background: var(--pause-soft);
+      color: var(--pause);
+    }
+
+    .sandbox-input {
+      width: 100%;
+      min-height: 76px;
+      border: none;
+      outline: none;
+      resize: none;
+      background: transparent;
+      font-size: 16px;
+      line-height: 1.55;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+    .sandbox-input::placeholder { color: var(--ink-tertiary); }
+
+    .flow-hero-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 12px;
+      margin-top: 8px;
+      border-top: 1px solid var(--hairline);
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    .quick-toggles {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .chip-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 999px;
+      border: 1px solid var(--hairline);
+      background: var(--bg-subtle);
+      color: var(--ink-secondary);
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms var(--ease-out);
+    }
+    .chip-toggle:hover { color: var(--ink); border-color: var(--hairline-strong); }
+    .chip-toggle:active { transform: scale(0.97); }
+    .chip-toggle.on {
+      background: var(--accent);
+      color: var(--accent-fg);
+      border-color: var(--accent);
+    }
+
+    /* Editorial History Timeline (Wispr Flow signature) */
+    .block-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      padding: 0 2px;
+    }
+    .block-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+    }
+
+    .timeline {
+      background: var(--bg-surface);
+      border: 1px solid var(--hairline);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: var(--shadow-xs);
+    }
+
+    .timeline-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 13px 18px;
+      border-bottom: 1px solid var(--hairline);
+      transition: background-color 120ms ease;
+    }
+    .timeline-row:last-child { border-bottom: none; }
+    .timeline-row:hover { background: var(--bg-hover); }
+
+    .timeline-text {
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--ink);
+      letter-spacing: -0.005em;
+    }
+    .timeline-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+      font-size: 12px;
+      color: var(--ink-tertiary);
+      font-variant-numeric: tabular-nums;
+    }
+    .tag-quiet {
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--bg-subtle);
+      color: var(--ink-secondary);
+      font-size: 11px;
+      font-weight: 550;
+    }
+
+    .empty-state {
+      padding: 34px 20px;
+      text-align: center;
+      color: var(--ink-tertiary);
+      font-size: 13px;
+      line-height: 1.6;
+    }
+
+    /* Clean Settings Lists (Apple / Wispr Flow style) */
+    .list-group {
+      background: var(--bg-surface);
+      border: 1px solid var(--hairline);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: var(--shadow-xs);
+      margin-bottom: 20px;
+    }
+
+    .list-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+      padding: 15px 18px;
+      border-bottom: 1px solid var(--hairline);
+    }
+    .list-row:last-child { border-bottom: none; }
+
+    .row-title { font-size: 13.5px; font-weight: 580; color: var(--ink); }
+    .row-desc { font-size: 12px; color: var(--ink-secondary); margin-top: 2px; line-height: 1.45; }
+
+    /* Segmented Control (Apple-style tactile selector) */
+    .segmented {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 10px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--hairline);
+      gap: 2px;
+    }
+    .seg-btn {
+      padding: 5px 11px;
+      border-radius: 7px;
+      border: none;
+      background: transparent;
+      color: var(--ink-secondary);
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      transition: background-color 140ms var(--ease-out), color 140ms ease, transform 120ms var(--ease-out);
+    }
+    .seg-btn:hover { color: var(--ink); }
+    .seg-btn:active { transform: scale(0.97); }
+    .seg-btn.active {
+      background: var(--bg-surface);
+      color: var(--ink);
+      box-shadow: var(--shadow-xs);
+    }
+
+    /* Apple-style Toggle Switch */
+    .switch {
+      position: relative;
+      width: 40px;
+      height: 22px;
+      flex-shrink: 0;
+    }
+    .switch input { opacity: 0; width: 0; height: 0; }
+    .switch-track {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: var(--hairline-strong);
+      cursor: pointer;
+      transition: background-color 180ms var(--ease-out);
+    }
+    .switch-track::before {
+      content: "";
+      position: absolute;
+      width: 18px;
+      height: 18px;
+      left: 2px;
+      top: 2px;
+      border-radius: 50%;
+      background: #ffffff;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+      transition: transform 200ms var(--ease-out);
+    }
+    .switch input:checked + .switch-track { background: var(--ink); }
+    html[data-theme="dark"] .switch input:checked + .switch-track { background: var(--live); }
+    .switch input:checked + .switch-track::before { transform: translateX(18px); }
+
+    /* Personal Memory / Notes (Wispr Flow Dictionary & Notes aesthetic) */
+    .composer {
+      background: var(--bg-surface);
+      border: 1px solid var(--hairline);
+      border-radius: 14px;
+      padding: 16px 18px;
+      box-shadow: var(--shadow-xs);
+      margin-bottom: 18px;
+    }
+    .composer-top {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 10px;
+    }
+    .field {
+      width: 100%;
+      padding: 8px 11px;
+      border-radius: 9px;
+      border: 1px solid var(--hairline-strong);
+      background: var(--bg-canvas);
+      font-size: 13px;
+      outline: none;
+      transition: border-color 140ms ease, background-color 140ms ease;
+    }
+    .field:focus {
+      border-color: var(--ink);
+      background: var(--bg-surface);
+    }
+    .field-area {
+      min-height: 82px;
+      resize: vertical;
+      line-height: 1.5;
+    }
+    .composer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 10px;
+      gap: 12px;
+    }
+
+    .search-bar {
+      width: 220px;
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--hairline-strong);
+      background: var(--bg-surface);
+      font-size: 12.5px;
+      outline: none;
+    }
+    .search-bar:focus { border-color: var(--ink); }
+
+    .note-row {
+      padding: 15px 18px;
+      border-bottom: 1px solid var(--hairline);
+    }
+    .note-row:last-child { border-bottom: none; }
+    .note-row-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 5px;
+    }
+    .note-row-title {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .note-row-body {
+      font-size: 13px;
+      color: var(--ink-secondary);
+      white-space: pre-wrap;
+      line-height: 1.55;
+    }
+
+    /* Style Preview (Wispr Flow Style tab) */
+    .style-preview {
+      padding: 16px 18px;
+      background: var(--bg-subtle);
+      border-top: 1px solid var(--hairline);
+      font-size: 13.5px;
+      line-height: 1.6;
+      color: var(--ink-secondary);
+    }
+    .ghost-sample {
+      color: var(--ink-tertiary);
+      font-style: italic;
+    }
+
+    /* Range slider */
+    .range-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    input[type="range"] {
+      width: 140px;
+      accent-color: var(--ink);
+      cursor: pointer;
+    }
+
+    /* Sonner-inspired subtle toast */
+    .toast {
+      position: fixed;
+      right: 22px;
+      bottom: 22px;
+      padding: 10px 15px;
+      border-radius: 11px;
+      background: var(--ink);
+      color: var(--accent-fg);
+      font-size: 12.5px;
+      font-weight: 550;
+      box-shadow: var(--shadow-toast);
+      opacity: 0;
+      transform: translateY(8px) scale(0.97);
+      pointer-events: none;
+      transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    @media (max-width: 780px) {
+      .sidebar { width: 196px; }
+      .workspace { padding: 24px 20px; }
+      .list-row { flex-direction: column; align-items: flex-start; }
+    }
+  </style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-left">
+        <div class="wave-mark" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <span class="brand-name">TR Flow</span>
+      </div>
+      <button id="btn-theme" class="icon-btn" title="Temayı Değiştir" aria-label="Temayı Değiştir">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+        </svg>
+      </button>
+    </div>
+
+    <nav class="nav">
+      <button class="nav-item active" data-tab="flow">
+        <svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg>
+        <span>Akış</span>
+      </button>
+      <button class="nav-item" data-tab="notes">
+        <svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+        <span>Hafıza &amp; Notlar</span>
+      </button>
+      <button class="nav-item" data-tab="style">
+        <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        <span>Stil &amp; Motor</span>
+      </button>
+      <button class="nav-item" data-tab="privacy">
+        <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        <span>Gizlilik</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-bottom">
+      <div class="engine-pill">
+        <div class="engine-pill-left">
+          <span id="sidebar-dot" class="live-dot"></span>
+          <span id="sidebar-engine" class="engine-name">Kumru</span>
+        </div>
+        <span id="sidebar-kbd" class="kbd">→</span>
+      </div>
+    </div>
+  </aside>
+
+  <main class="workspace">
+    <div class="container">
+      <header class="top-bar">
+        <div class="greeting">
+          <h1 id="page-title">Yazmaya hazırsın</h1>
+          <div class="quiet-stats">
+            <span class="quiet-stat"><strong id="stat-saved">0</strong> tuş tasarrufu</span>
+            <span class="sep"></span>
+            <span class="quiet-stat"><strong id="stat-latency">0.0 ms</strong> hız</span>
+            <span class="sep"></span>
+            <span class="quiet-stat"><strong id="stat-rate">0%</strong> kabul</span>
+            <span class="sep"></span>
+            <span class="quiet-stat" id="stat-app">Genel</span>
+          </div>
+        </div>
+        <button id="btn-pause" class="btn-primary">Duraklat</button>
+      </header>
+
+      <!-- TAB 1: AKIŞ (Flow) -->
+      <section id="tab-flow" class="view active">
+        <div class="flow-hero">
+          <div class="flow-hero-head">
+            <span class="section-eyebrow">Canlı Deneme Alanı</span>
+            <span id="hero-status-chip" class="status-chip">Aktif • Dinliyor</span>
+          </div>
+          <textarea
+            id="sandbox"
+            class="sandbox-input"
+            placeholder="Buraya Türkçe bir cümle yazarak tamamlamayı anında test et… (ör. Merhaba, yarınki toplantı için…)"
+          ></textarea>
+          <div class="flow-hero-foot">
+            <div class="quick-toggles">
+              <button id="chip-dock" class="chip-toggle on">Yüzen Kapsül</button>
+              <button id="chip-deasciify" class="chip-toggle on">Deasciifier</button>
+              <button id="chip-ghost" class="chip-toggle on">Hayalet Metin</button>
+            </div>
+            <span>Kabul: <span id="hero-kbd" class="kbd">→</span></span>
+          </div>
+        </div>
+
+        <div class="block-header">
+          <span class="block-title">Son Tamamlamalar</span>
+          <span class="quiet-stat" id="history-count" style="font-size:12px; color:var(--ink-tertiary);">0 kayıt</span>
+        </div>
+        <div id="timeline" class="timeline">
+          <div class="empty-state">
+            Herhangi bir uygulamada tamamlama kabul ettiğinde burada temiz bir akış olarak görünür.<br />
+            Yukarıdaki deneme alanında hemen test edebilirsin.
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: HAFIZA & NOTLAR -->
+      <section id="tab-notes" class="view">
+        <div class="list-group" style="margin-bottom:16px;">
+          <div class="list-row">
+            <div>
+              <div class="row-title">Otomatik RAG Hafızası (Auto-Capture)</div>
+              <div class="row-desc">Yazdığın anlamlı cümleleri (parola ve PII hariç) Bilge-1B ile otomatik vektörleştirip hatırlar.</div>
+            </div>
+            <div style="display:flex; align-items:center; gap:10px;">
+              <button id="btn-clear-auto" class="btn-secondary">Otomatikleri Temizle (0)</button>
+              <label class="switch">
+                <input id="sw-auto-rag" type="checkbox" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer">
+          <div class="composer-top">
+            <input id="note-title" class="field" placeholder="Başlık (ör. Haftalık Rapor, Proje Terimleri)" />
+            <select id="note-category" class="field" style="max-width:160px;">
+              <option value="Genel">Genel</option>
+              <option value="İş / E-posta">İş / E-posta</option>
+              <option value="Teknik">Teknik</option>
+              <option value="Kişisel">Kişisel</option>
+            </select>
+          </div>
+          <textarea
+            id="note-content"
+            class="field field-area"
+            placeholder="Sık kullandığın kalıpları, özel isimleri veya proje bağlamını yaz…"
+          ></textarea>
+          <div class="composer-foot">
+            <span id="rag-status" class="row-desc" style="margin:0;">Bilge-embedding-1B hazırlanıyor…</span>
+            <button id="btn-add-note" class="btn-primary">Kaydet</button>
+          </div>
+        </div>
+
+        <div class="block-header">
+          <span class="block-title">Kayıtlı Notlar (<span id="notes-count">0</span>)</span>
+          <input id="note-search" class="search-bar" placeholder="Notlarda ara…" />
+        </div>
+        <div id="notes-list" class="timeline">
+          <div class="empty-state">Henüz not eklenmedi.</div>
+        </div>
+      </section>
+
+      <!-- TAB 3: STİL & MOTOR -->
+      <section id="tab-style" class="view">
+        <div class="block-header">
+          <span class="block-title">Yapay Zeka &amp; Kısayol</span>
+        </div>
+        <div class="list-group">
+          <div class="list-row">
+            <div>
+              <div class="row-title">Tahmin Motoru</div>
+              <div class="row-desc">Kumru-2B yerel RTX GPU’da çalışır; Tier-1 ise &lt;1 ms gecikmeyle anlık tamamlar.</div>
+            </div>
+            <div class="segmented" id="seg-ai">
+              <button class="seg-btn" data-ai="auto">Otomatik</button>
+              <button class="seg-btn" data-ai="on">Kumru</button>
+              <button class="seg-btn" data-ai="off">Tier-1</button>
+              <button class="seg-btn" data-ai="gemini">Gemini</button>
+            </div>
+          </div>
+
+          <div class="list-row">
+            <div>
+              <div class="row-title">Kabul Kısayolu</div>
+              <div class="row-desc">Öneriyi metne eklemek için basacağın tuş.</div>
+            </div>
+            <div class="segmented" id="seg-key">
+              <button class="seg-btn" data-key="right">→</button>
+              <button class="seg-btn" data-key="ctrl-space">Ctrl+Space</button>
+              <button class="seg-btn" data-key="tab">Tab</button>
+              <button class="seg-btn" data-key="tab-or-right">Tab / →</button>
+            </div>
+          </div>
+
+          <div class="list-row">
+            <div>
+              <div class="row-title">Yerleşme Gecikmesi</div>
+              <div class="row-desc">Yeni beliren önerinin yanlışlıkla kabul edilmesini önler (<strong id="settle-val">150</strong> ms).</div>
+            </div>
+            <div class="range-row">
+              <input id="settle-slider" type="range" min="50" max="400" step="10" value="150" />
+            </div>
+          </div>
+        </div>
+
+        <div class="block-header">
+          <span class="block-title">Görünüm &amp; Yazma Tonu</span>
+        </div>
+        <div class="list-group">
+          <div class="list-row">
+            <div>
+              <div class="row-title">Yüzen Alt Kapsül</div>
+              <div class="row-desc">Ekranın alt ortasında odak çalmayan ince durum ve öneri hapı.</div>
+            </div>
+            <label class="switch">
+              <input id="sw-dock" type="checkbox" checked />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="list-row">
+            <div>
+              <div class="row-title">Türkçe Deasciifier</div>
+              <div class="row-desc">İngilizce klavye yazımlarını bağlama göre düzeltir (cok → çok, oldu / öldü).</div>
+            </div>
+            <label class="switch">
+              <input id="sw-deasciify" type="checkbox" checked />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="list-row">
+            <div>
+              <div class="row-title">Satır İçi Hayalet Metin</div>
+              <div class="row-desc">Satır sonunda imleç yanında hafif gri tamamlama gösterir.</div>
+            </div>
+            <label class="switch">
+              <input id="sw-ghost" type="checkbox" checked />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+          <div class="style-preview">
+            <strong>Uygulama bazlı uyum:</strong> WhatsApp/Discord’da samimi ve kısa (<span class="ghost-sample">“akşam görüşürüz”</span>), e-postada resmi (<span class="ghost-sample">“bilgilerinize sunarım”</span>), teknik araçlarda TR+EN ek uyumlu (<span class="ghost-sample">“Docker’ı yeniden başlatalım”</span>) çalışır.
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: GİZLİLİK -->
+      <section id="tab-privacy" class="view">
+        <div class="block-header">
+          <span class="block-title">Yerel Koruma</span>
+        </div>
+        <div class="list-group">
+          <div class="list-row">
+            <div>
+              <div class="row-title">Windows DPAPI Şifreleme</div>
+              <div class="row-desc">Kişisel yazma stilin yalnızca kendi Windows oturumunla çözülebilir.</div>
+            </div>
+            <span class="tag-quiet">Açık</span>
+          </div>
+          <div class="list-row">
+            <div>
+              <div class="row-title">Hassas Veri &amp; Parola Kalkanı</div>
+              <div class="row-desc">Parola alanları, TCKN, TR IBAN, kredi kartı, API anahtarı ve OTP asla kaydedilmez.</div>
+            </div>
+            <span class="tag-quiet">Fail-Closed</span>
+          </div>
+          <div class="list-row">
+            <div>
+              <div class="row-title">3-Oturum Öğrenme Eşiği</div>
+              <div class="row-desc">Yeni ifadeler en az 3 farklı oturumda tekrarlanmadan kalıcı profile eklenmez.</div>
+            </div>
+            <span class="tag-quiet">Aktif</span>
+          </div>
+        </div>
+
+        <div class="block-header">
+          <span class="block-title">Veri Kontrolü</span>
+        </div>
+        <div class="list-group">
+          <div class="list-row">
+            <div>
+              <div class="row-title">Stil Profilini Dışa Aktar</div>
+              <div class="row-desc">Öğrenilmiş kişisel verilerini okunabilir JSON formatında indir.</div>
+            </div>
+            <button id="btn-export" class="btn-secondary">JSON İndir</button>
+          </div>
+          <div class="list-row">
+            <div>
+              <div class="row-title">Stil Profilini Sıfırla</div>
+              <div class="row-desc">Öğrenilmiş tüm yerel yazma alışkanlıklarını kalıcı olarak temizler.</div>
+            </div>
+            <button id="btn-reset" class="btn-danger-quiet">Sıfırla</button>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script>
+    const PAGE_TITLES = {
+      flow: "Yazmaya hazırsın",
+      notes: "Hafıza & Notlar",
+      style: "Stil & Motor",
+      privacy: "Gizlilik"
+    };
+
+    let state = null;
+
+    // Theme persistence (Warm Light default, Wispr Flow signature)
+    const savedTheme = localStorage.getItem("trflow-theme") || "light";
+    document.documentElement.dataset.theme = savedTheme;
+
+    document.getElementById("btn-theme").addEventListener("click", () => {
+      const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      localStorage.setItem("trflow-theme", next);
+    });
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(window.__t);
+      window.__t = setTimeout(() => el.classList.remove("show"), 2200);
+    }
+
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.tab;
+        document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("tab-" + tab).classList.add("active");
+        document.getElementById("page-title").textContent = PAGE_TITLES[tab];
+      });
+    });
+
+    async function getJson(url) {
+      const r = await fetch(url, { cache: "no-store" });
+      if (!r.ok) throw new Error(await r.text());
+      return r.json();
+    }
+
+    async function postJson(url, body) {
+      const r = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {})
+      });
+      if (!r.ok) throw new Error(await r.text());
+      return r.json();
+    }
+
+    async function patchSettings(patch, message) {
+      await postJson("/api/settings", patch);
+      if (message) toast(message);
+      setTimeout(refreshState, 60);
+    }
+
+    function renderState(s) {
+      state = s;
+      const m = s.metrics;
+
+      document.getElementById("stat-saved").textContent = String(m.keystrokes_saved);
+      document.getElementById("stat-latency").textContent = m.p50_latency_ms.toFixed(1) + " ms";
+      document.getElementById("stat-rate").textContent = Math.round(m.acceptance_rate_pct) + "%";
+      document.getElementById("stat-app").textContent = s.active_process
+        ? s.active_app_category + " · " + s.active_process
+        : s.active_app_category;
+
+      document.getElementById("btn-pause").textContent = s.paused ? "Devam Et" : "Duraklat";
+      document.getElementById("sidebar-dot").classList.toggle("paused", s.paused);
+      document.getElementById("sidebar-engine").textContent =
+        s.semantic_mode_key === "off" ? "Tier-1" : s.semantic_backend_label;
+      document.getElementById("sidebar-kbd").textContent = s.accept_badge;
+      document.getElementById("hero-kbd").textContent = s.accept_badge;
+      if (s.rag_status) {
+        document.getElementById("rag-status").textContent = s.rag_status;
+      }
+
+      const chip = document.getElementById("hero-status-chip");
+      chip.classList.toggle("paused", s.paused);
+      chip.textContent = s.paused ? "Duraklatıldı" : "Aktif · " + s.semantic_backend_label;
+
+      document.getElementById("chip-dock").classList.toggle("on", s.dock_visible);
+      document.getElementById("chip-deasciify").classList.toggle("on", s.deasciify_enabled);
+      document.getElementById("chip-ghost").classList.toggle("on", s.inline_ghost_enabled);
+
+      document.getElementById("sw-dock").checked = s.dock_visible;
+      document.getElementById("sw-deasciify").checked = s.deasciify_enabled;
+      document.getElementById("sw-ghost").checked = s.inline_ghost_enabled;
+      document.getElementById("sw-auto-rag").checked = s.auto_rag_enabled;
+      document.getElementById("btn-clear-auto").textContent =
+        "Otomatikleri Temizle (" + (s.auto_rag_count || 0) + ")";
+
+      document.querySelectorAll("#seg-ai .seg-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.ai === s.semantic_mode_key);
+      });
+      document.querySelectorAll("#seg-key .seg-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.key === s.accept_key_id);
+      });
+
+      const slider = document.getElementById("settle-slider");
+      if (document.activeElement !== slider) {
+        slider.value = s.settle_delay_ms;
+        document.getElementById("settle-val").textContent = s.settle_delay_ms;
+      }
+
+      const timeline = document.getElementById("timeline");
+      const items = m.recent_completions || [];
+      document.getElementById("history-count").textContent = items.length + " kayıt";
+      if (items.length === 0) {
+        timeline.innerHTML =
+          '<div class="empty-state">Herhangi bir uygulamada tamamlama kabul ettiğinde burada temiz bir akış olarak görünür.<br />Yukarıdaki deneme alanında hemen test edebilirsin.</div>';
+      } else {
+        timeline.innerHTML = "";
+        for (const item of items) {
+          const row = document.createElement("div");
+          row.className = "timeline-row";
+
+          const txt = document.createElement("span");
+          txt.className = "timeline-text";
+          txt.textContent = item.text;
+
+          const meta = document.createElement("div");
+          meta.className = "timeline-meta";
+
+          const tag = document.createElement("span");
+          tag.className = "tag-quiet";
+          tag.textContent = item.source;
+
+          const info = document.createElement("span");
+          info.textContent = item.app_category + " · +" + item.saved_chars;
+
+          meta.appendChild(tag);
+          meta.appendChild(info);
+          row.appendChild(txt);
+          row.appendChild(meta);
+          timeline.appendChild(row);
+        }
+      }
+    }
+
+    async function refreshState() {
+      try {
+        renderState(await getJson("/api/state"));
+      } catch (_) {}
+    }
+
+    function renderNotes(notes) {
+      document.getElementById("notes-count").textContent = String(notes.length);
+      const list = document.getElementById("notes-list");
+      if (notes.length === 0) {
+        list.innerHTML = '<div class="empty-state">Henüz not eklenmedi. Yukarıdan sık kullandığın kalıpları veya terimleri ekleyebilirsin.</div>';
+        return;
+      }
+      list.innerHTML = "";
+      for (const n of notes) {
+        const row = document.createElement("div");
+        row.className = "note-row";
+
+        const head = document.createElement("div");
+        head.className = "note-row-head";
+
+        const left = document.createElement("div");
+        left.style.display = "flex";
+        left.style.alignItems = "center";
+        left.style.gap = "8px";
+
+        const title = document.createElement("span");
+        title.className = "note-row-title";
+        title.textContent = n.title;
+
+        const cat = document.createElement("span");
+        cat.className = "tag-quiet";
+        cat.textContent = n.category;
+
+        left.appendChild(title);
+        left.appendChild(cat);
+
+        const del = document.createElement("button");
+        del.className = "btn-danger-quiet";
+        del.style.height = "26px";
+        del.style.padding = "0 9px";
+        del.style.fontSize = "11.5px";
+        del.textContent = "Sil";
+        del.addEventListener("click", async () => {
+          await fetch("/api/notes/" + n.id, { method: "DELETE" });
+          toast("Not silindi");
+          refreshNotes();
+        });
+
+        head.appendChild(left);
+        head.appendChild(del);
+
+        const body = document.createElement("div");
+        body.className = "note-row-body";
+        body.textContent = n.content;
+
+        row.appendChild(head);
+        row.appendChild(body);
+        list.appendChild(row);
+      }
+    }
+
+    async function refreshNotes() {
+      try {
+        const q = document.getElementById("note-search").value.trim();
+        const data = await getJson(q ? "/api/notes?q=" + encodeURIComponent(q) : "/api/notes");
+        renderNotes(data.notes || []);
+      } catch (_) {}
+    }
+
+    // Bindings
+    document.getElementById("btn-pause").addEventListener("click", () => {
+      if (!state) return;
+      patchSettings({ paused: !state.paused }, !state.paused ? "Duraklatıldı" : "Devam ediyor");
+    });
+
+    document.getElementById("chip-dock").addEventListener("click", () => {
+      if (!state) return;
+      patchSettings({ dock_visible: !state.dock_visible }, !state.dock_visible ? "Yüzen kapsül açıldı" : "Yüzen kapsül gizlendi");
+    });
+
+    document.getElementById("chip-deasciify").addEventListener("click", () => {
+      if (!state) return;
+      patchSettings({ deasciify_enabled: !state.deasciify_enabled }, !state.deasciify_enabled ? "Deasciifier açıldı" : "Deasciifier kapatıldı");
+    });
+
+    document.getElementById("chip-ghost").addEventListener("click", () => {
+      if (!state) return;
+      patchSettings({ inline_ghost_enabled: !state.inline_ghost_enabled }, !state.inline_ghost_enabled ? "Hayalet metin açıldı" : "Hayalet metin kapatıldı");
+    });
+
+    document.getElementById("sw-dock").addEventListener("change", (e) => {
+      patchSettings({ dock_visible: e.target.checked });
+    });
+    document.getElementById("sw-deasciify").addEventListener("change", (e) => {
+      patchSettings({ deasciify_enabled: e.target.checked });
+    });
+    document.getElementById("sw-ghost").addEventListener("change", (e) => {
+      patchSettings({ inline_ghost_enabled: e.target.checked });
+    });
+    document.getElementById("sw-auto-rag").addEventListener("change", (e) => {
+      patchSettings({ auto_rag_enabled: e.target.checked }, e.target.checked ? "Otomatik RAG açıldı" : "Otomatik RAG kapatıldı");
+    });
+    document.getElementById("btn-clear-auto").addEventListener("click", async () => {
+      await postJson("/api/notes/clear-auto", {});
+      toast("Otomatik yakalanan hafıza temizlendi");
+      refreshNotes();
+      setTimeout(refreshState, 80);
+    });
+
+    document.querySelectorAll("#seg-ai .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => patchSettings({ semantic_mode: b.dataset.ai }, "Motor güncellendi"));
+    });
+
+    document.querySelectorAll("#seg-key .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => patchSettings({ accept_key: b.dataset.key }, "Kısayol güncellendi"));
+    });
+
+    document.getElementById("settle-slider").addEventListener("input", (e) => {
+      document.getElementById("settle-val").textContent = e.target.value;
+    });
+    document.getElementById("settle-slider").addEventListener("change", (e) => {
+      patchSettings({ settle_delay_ms: Number(e.target.value) }, "Yerleşme gecikmesi " + e.target.value + " ms");
+    });
+
+    document.getElementById("btn-add-note").addEventListener("click", async () => {
+      const title = document.getElementById("note-title").value.trim();
+      const category = document.getElementById("note-category").value;
+      const content = document.getElementById("note-content").value.trim();
+      if (!title || !content) {
+        toast("Başlık ve içerik boş olamaz");
+        return;
+      }
+      await postJson("/api/notes", { title, category, content });
+      document.getElementById("note-title").value = "";
+      document.getElementById("note-content").value = "";
+      toast("Not kaydedildi");
+      refreshNotes();
+    });
+
+    document.getElementById("note-search").addEventListener("input", refreshNotes);
+
+    document.getElementById("btn-export").addEventListener("click", async () => {
+      const r = await fetch("/api/profile/export");
+      const text = await r.text();
+      const blob = new Blob([text], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "tr-flow-stil-profili.json";
+      a.click();
+      URL.revokeObjectURL(url);
+      toast("Profil indirildi");
+    });
+
+    document.getElementById("btn-reset").addEventListener("click", async () => {
+      if (!confirm("Öğrenilmiş tüm stil verileri silinecek. Devam edilsin mi?")) return;
+      await postJson("/api/profile/reset", {});
+      toast("Stil profili sıfırlandı");
+      setTimeout(refreshState, 80);
+    });
+
+    refreshState();
+    refreshNotes();
+    setInterval(refreshState, 1000);
+  </script>
+</body>
+</html>

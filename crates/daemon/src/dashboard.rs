@@ -1,0 +1,648 @@
+//! Zero-dependency local HTTP server (`127.0.0.1`) serving the Wispr Flow-style
+//! desktop management dashboard and JSON control API.
+//!
+//! Opens as a clean frameless desktop app window via `msedge.exe --app=...` (or Chrome
+//! fallback), consuming 0 MB of browser RAM when closed.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info, warn};
+
+use crate::metrics::MetricsSnapshot;
+use crate::notes::PersonalNotesStore;
+
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Live daemon state snapshot rendered by the dashboard UI (`GET /api/state`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardStateSnapshot {
+    pub paused: bool,
+    pub deasciify_enabled: bool,
+    pub dock_visible: bool,
+    pub inline_ghost_enabled: bool,
+    pub settle_delay_ms: u64,
+    pub accept_key_id: String,
+    pub accept_key_label: String,
+    pub accept_badge: String,
+    pub semantic_mode_key: String,
+    pub semantic_mode_label: String,
+    pub semantic_backend_label: String,
+    pub active_app_category: String,
+    pub active_process: String,
+    pub rag_status: String,
+    pub auto_rag_enabled: bool,
+    pub auto_rag_count: usize,
+    pub metrics: MetricsSnapshot,
+}
+
+impl Default for DashboardStateSnapshot {
+    fn default() -> Self {
+        Self {
+            paused: false,
+            deasciify_enabled: true,
+            dock_visible: true,
+            inline_ghost_enabled: true,
+            settle_delay_ms: crate::config::DEFAULT_SETTLE_DELAY_MS,
+            accept_key_id: "right".to_string(),
+            accept_key_label: "Sağ Ok (→)".to_string(),
+            accept_badge: "→".to_string(),
+            semantic_mode_key: "auto".to_string(),
+            semantic_mode_label: "Otomatik".to_string(),
+            semantic_backend_label: "Kumru".to_string(),
+            active_app_category: "Genel".to_string(),
+            active_process: String::new(),
+            rag_status: "Bilge-embedding-1B hazırlanıyor".to_string(),
+            auto_rag_enabled: true,
+            auto_rag_count: 0,
+            metrics: MetricsSnapshot {
+                suggestions_shown: 0,
+                accepted_count: 0,
+                undone_count: 0,
+                dismissed_count: 0,
+                keystrokes_saved: 0,
+                acceptance_rate_pct: 0.0,
+                p50_latency_ms: 0.0,
+                p95_latency_ms: 0.0,
+                recent_completions: Vec::new(),
+            },
+        }
+    }
+}
+
+/// Control commands emitted by the dashboard HTTP API back to the daemon event loop.
+#[derive(Debug)]
+pub enum DashboardCommand {
+    SetPaused(bool),
+    SetDeasciify(bool),
+    SetDockVisible(bool),
+    SetInlineGhost(bool),
+    SetSettleDelayMs(u64),
+    SetAcceptKey(String),
+    SetSemanticMode(String),
+    SetAutoRag(bool),
+    ResetProfile,
+    NotesUpdated,
+    ExportProfile {
+        reply: Sender<Result<String, String>>,
+    },
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SettingsPatch {
+    paused: Option<bool>,
+    deasciify_enabled: Option<bool>,
+    dock_visible: Option<bool>,
+    inline_ghost_enabled: Option<bool>,
+    settle_delay_ms: Option<u64>,
+    accept_key: Option<String>,
+    semantic_mode: Option<String>,
+    auto_rag_enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateNoteBody {
+    title: String,
+    #[serde(default)]
+    category: String,
+    content: String,
+}
+
+/// Running local HTTP dashboard server (`127.0.0.1:<port>`).
+pub struct DashboardServer {
+    port: u16,
+    shared_state: Arc<Mutex<DashboardStateSnapshot>>,
+    shutdown: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl DashboardServer {
+    /// Starts the local loopback HTTP server on an ephemeral port (`127.0.0.1:0`).
+    pub fn start(
+        initial_state: DashboardStateSnapshot,
+        notes: Arc<Mutex<PersonalNotesStore>>,
+    ) -> Result<(Self, Receiver<DashboardCommand>), String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("Yönetim paneli sunucusu başlatılamadı: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Yerel port okunamadı: {e}"))?
+            .port();
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Non-blocking mod ayarlanamadı: {e}"))?;
+
+        let (cmd_tx, cmd_rx) = unbounded::<DashboardCommand>();
+        let shared_state = Arc::new(Mutex::new(initial_state));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let thread_state = Arc::clone(&shared_state);
+        let thread_shutdown = Arc::clone(&shutdown);
+
+        let worker = thread::Builder::new()
+            .name("tr-autocomplete-dashboard".to_string())
+            .spawn(move || {
+                run_server_loop(listener, thread_state, notes, cmd_tx, thread_shutdown);
+            })
+            .map_err(|e| format!("Yönetim paneli thread'i başlatılamadı: {e}"))?;
+
+        info!(port, "Wispr Flow management dashboard listening on 127.0.0.1");
+
+        Ok((
+            Self {
+                port,
+                shared_state,
+                shutdown,
+                worker: Some(worker),
+            },
+            cmd_rx,
+        ))
+    }
+
+    /// Returns the loopback URL for opening the management dashboard.
+    #[must_use]
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.port)
+    }
+
+    /// Returns the bound ephemeral TCP port.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Updates the live state snapshot served by `GET /api/state`.
+    pub fn update_state(&self, snapshot: DashboardStateSnapshot) {
+        if let Ok(mut guard) = self.shared_state.lock() {
+            *guard = snapshot;
+        }
+    }
+
+    /// Opens the dashboard in a clean frameless desktop app window (Edge/Chrome `--app` mode).
+    pub fn open_window(&self) {
+        open_dashboard_window(&self.url());
+    }
+}
+
+impl Drop for DashboardServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Launches the dashboard URL in Edge or Chrome `--app` frameless desktop window mode,
+/// falling back to the default system browser if neither is installed.
+pub fn open_dashboard_window(url: &str) {
+    let app_arg = format!("--app={url}");
+    let size_arg = "--window-size=1100,740";
+
+    let candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    ];
+
+    for exe in candidates {
+        if std::path::Path::new(exe).exists()
+            && Command::new(exe).args([&app_arg, size_arg]).spawn().is_ok()
+        {
+            return;
+        }
+    }
+
+    if Command::new("msedge")
+        .args([&app_arg, size_arg])
+        .spawn()
+        .is_ok()
+    {
+        return;
+    }
+
+    if let Err(err) = Command::new("cmd").args(["/C", "start", "", url]).spawn() {
+        warn!(error = %err, url, "Failed to open dashboard window");
+    }
+}
+
+fn run_server_loop(
+    listener: TcpListener,
+    shared_state: Arc<Mutex<DashboardStateSnapshot>>,
+    notes: Arc<Mutex<PersonalNotesStore>>,
+    cmd_tx: Sender<DashboardCommand>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _addr)) => {
+                if let Err(err) = handle_connection(stream, &shared_state, &notes, &cmd_tx) {
+                    debug!(error = %err, "Dashboard HTTP connection handling error");
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                warn!(error = %err, "Dashboard accept error");
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    shared_state: &Arc<Mutex<DashboardStateSnapshot>>,
+    notes: &Arc<Mutex<PersonalNotesStore>>,
+    cmd_tx: &Sender<DashboardCommand>,
+) -> std::io::Result<()> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(());
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    if content_length > MAX_BODY_BYTES {
+        return write_response(
+            &mut stream,
+            "413 Payload Too Large",
+            "application/json; charset=utf-8",
+            r#"{"error":"İstek boyutu çok büyük"}"#,
+        );
+    }
+
+    let mut body_bytes = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body_bytes)?;
+    }
+    let body_str = String::from_utf8_lossy(&body_bytes);
+
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    match (method, path) {
+        ("GET", "/") | ("GET", "/index.html") => write_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            DASHBOARD_HTML,
+        ),
+        ("GET", "/api/state") => {
+            let snap = shared_state
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
+        }
+        ("POST", "/api/settings") => {
+            let patch: SettingsPatch = match serde_json::from_str(&body_str) {
+                Ok(p) => p,
+                Err(e) => {
+                    return write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json; charset=utf-8",
+                        &format!(r#"{{"error":"Geçersiz JSON: {e}"}}"#),
+                    );
+                }
+            };
+            if let Some(v) = patch.paused {
+                let _ = cmd_tx.send(DashboardCommand::SetPaused(v));
+            }
+            if let Some(v) = patch.deasciify_enabled {
+                let _ = cmd_tx.send(DashboardCommand::SetDeasciify(v));
+            }
+            if let Some(v) = patch.dock_visible {
+                let _ = cmd_tx.send(DashboardCommand::SetDockVisible(v));
+            }
+            if let Some(v) = patch.inline_ghost_enabled {
+                let _ = cmd_tx.send(DashboardCommand::SetInlineGhost(v));
+            }
+            if let Some(v) = patch.settle_delay_ms {
+                let _ = cmd_tx.send(DashboardCommand::SetSettleDelayMs(v.clamp(50, 500)));
+            }
+            if let Some(v) = patch.accept_key {
+                let _ = cmd_tx.send(DashboardCommand::SetAcceptKey(v));
+            }
+            if let Some(v) = patch.semantic_mode {
+                let _ = cmd_tx.send(DashboardCommand::SetSemanticMode(v));
+            }
+            if let Some(v) = patch.auto_rag_enabled {
+                let _ = cmd_tx.send(DashboardCommand::SetAutoRag(v));
+            }
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                r#"{"ok":true}"#,
+            )
+        }
+        ("GET", "/api/notes") => {
+            let q = extract_query_param(query, "q").unwrap_or_default();
+            let list = notes
+                .lock()
+                .map(|store| {
+                    if q.is_empty() {
+                        store.list()
+                    } else {
+                        store.search(&q)
+                    }
+                })
+                .unwrap_or_default();
+            let json = serde_json::json!({ "notes": list }).to_string();
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
+        }
+        ("POST", "/api/notes") => {
+            let body: CreateNoteBody = match serde_json::from_str(&body_str) {
+                Ok(b) => b,
+                Err(e) => {
+                    return write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json; charset=utf-8",
+                        &format!(r#"{{"error":"Geçersiz not verisi: {e}"}}"#),
+                    );
+                }
+            };
+            let res = notes
+                .lock()
+                .map_err(|_| "Not deposu kilitlenemedi".to_string())
+                .and_then(|mut store| store.add(body.title, body.category, body.content));
+            match res {
+                Ok(note) => {
+                    let _ = cmd_tx.send(DashboardCommand::NotesUpdated);
+                    let json = serde_json::to_string(&note).unwrap_or_else(|_| "{}".to_string());
+                    write_response(
+                        &mut stream,
+                        "201 Created",
+                        "application/json; charset=utf-8",
+                        &json,
+                    )
+                }
+                Err(msg) => {
+                    let json = serde_json::json!({ "error": msg }).to_string();
+                    write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json; charset=utf-8",
+                        &json,
+                    )
+                }
+            }
+        }
+        ("POST", "/api/notes/clear-auto") => {
+            let res = notes
+                .lock()
+                .map_err(|_| "Not deposu kilitlenemedi".to_string())
+                .and_then(|mut store| store.clear_auto_captured());
+            match res {
+                Ok(removed) => {
+                    if removed > 0 {
+                        let _ = cmd_tx.send(DashboardCommand::NotesUpdated);
+                    }
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &serde_json::json!({ "ok": true, "removed": removed }).to_string(),
+                    )
+                }
+                Err(msg) => write_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json; charset=utf-8",
+                    &serde_json::json!({ "error": msg }).to_string(),
+                ),
+            }
+        }
+        ("DELETE", p) if p.starts_with("/api/notes/") => {
+            let id_str = p.trim_start_matches("/api/notes/");
+            let Ok(id) = id_str.parse::<u64>() else {
+                return write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Geçersiz not kimliği"}"#,
+                );
+            };
+            let res = notes
+                .lock()
+                .map_err(|_| "Not deposu kilitlenemedi".to_string())
+                .and_then(|mut store| store.delete(id));
+            match res {
+                Ok(removed) => {
+                    if removed {
+                        let _ = cmd_tx.send(DashboardCommand::NotesUpdated);
+                    }
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &serde_json::json!({ "ok": true, "removed": removed }).to_string(),
+                    )
+                }
+                Err(msg) => write_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json; charset=utf-8",
+                    &serde_json::json!({ "error": msg }).to_string(),
+                ),
+            }
+        }
+        ("GET", "/api/profile/export") => {
+            let (tx, rx) = bounded(1);
+            let _ = cmd_tx.send(DashboardCommand::ExportProfile { reply: tx });
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(json)) => write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    &json,
+                ),
+                Ok(Err(err)) => write_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json; charset=utf-8",
+                    &serde_json::json!({ "error": err }).to_string(),
+                ),
+                Err(_) => write_response(
+                    &mut stream,
+                    "504 Gateway Timeout",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Profil dışa aktarma zaman aşımına uğradı"}"#,
+                ),
+            }
+        }
+        ("POST", "/api/profile/reset") => {
+            let _ = cmd_tx.send(DashboardCommand::ResetProfile);
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                r#"{"ok":true}"#,
+            )
+        }
+        _ => write_response(
+            &mut stream,
+            "404 Not Found",
+            "application/json; charset=utf-8",
+            r#"{"error":"Bulunamadı"}"#,
+        ),
+    }
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
+}
+
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http_request(port: u16, raw: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(raw.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        resp
+    }
+
+    #[test]
+    fn dashboard_serves_html_state_settings_and_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = Arc::new(Mutex::new(PersonalNotesStore::open(
+            dir.path().join("notes.json"),
+        )));
+        let (server, cmd_rx) =
+            DashboardServer::start(DashboardStateSnapshot::default(), Arc::clone(&notes)).unwrap();
+        let port = server.port();
+
+        // 1. HTML dashboard
+        let html = http_request(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(html.starts_with("HTTP/1.1 200 OK"));
+        assert!(html.contains("TR Flow"));
+
+        // 2. Live state JSON
+        let state_resp = http_request(port, "GET /api/state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(state_resp.starts_with("HTTP/1.1 200 OK"));
+        assert!(state_resp.contains("\"accept_key_id\":\"right\""));
+
+        // 3. Settings command forwarding
+        let patch = r#"{"paused":true,"dock_visible":false,"settle_delay_ms":200}"#;
+        let post_settings = format!(
+            "POST /api/settings HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            patch.len(),
+            patch
+        );
+        let res = http_request(port, &post_settings);
+        assert!(res.starts_with("HTTP/1.1 200 OK"));
+
+        let mut cmds = Vec::new();
+        while let Ok(c) = cmd_rx.try_recv() {
+            cmds.push(format!("{c:?}"));
+        }
+        assert!(cmds.iter().any(|c| c.contains("SetPaused(true)")));
+        assert!(cmds.iter().any(|c| c.contains("SetDockVisible(false)")));
+        assert!(cmds.iter().any(|c| c.contains("SetSettleDelayMs(200)")));
+
+        // 4. Personal Notes CRUD
+        let note_json = r#"{"title":"İstanbul Planı","category":"Teknik","content":"Bilge RAG testi"}"#;
+        let post_note = format!(
+            "POST /api/notes HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            note_json.len(),
+            note_json
+        );
+        let created = http_request(port, &post_note);
+        assert!(created.starts_with("HTTP/1.1 201 Created"));
+
+        let list = http_request(
+            port,
+            "GET /api/notes?q=istanbul HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(list.contains("Bilge RAG testi"));
+    }
+}

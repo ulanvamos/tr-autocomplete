@@ -1,0 +1,1249 @@
+//! Two-stage fail-closed focus gate and UIA / Win32 caret coordinate chain.
+//!
+//! Stage 1 (pure Win32, zero COM/UIA) runs FIRST on every focus or caret check so denylisted
+//! processes (e.g. VS Code, Cursor, terminals, password managers) and fullscreen games NEVER
+//! trigger Chromium's lazy accessibility tree.
+//!
+//! Stage 2 runs asynchronously on a dedicated MTA COM worker thread (`COINIT_MULTITHREADED`)
+//! and only flips `focus_verified = true` after confirming non-password, non-sensitive-title,
+//! enabled, non-read-only editable focus.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use core_types::{AppCategory, CaretContext, CoreError, FocusState, Rect};
+use crossbeam_channel::{bounded, Sender};
+use tracing::{debug, warn};
+use windows::core::{w, BSTR};
+use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    SAFEARRAY,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    REG_VALUE_TYPE,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTextPattern2, IUIAutomationTextRange, IUIAutomationValuePattern,
+    TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_FontNameAttributeId,
+    UIA_FontSizeAttributeId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_ValuePatternId,
+};
+use windows::Win32::UI::HiDpi::{
+    GetAwarenessFromDpiAwarenessContext, GetDpiForMonitor, GetWindowDpiAwarenessContext,
+    LogicalToPhysicalPointForPerMonitorDPI, DPI_AWARENESS_PER_MONITOR_AWARE, MDT_EFFECTIVE_DPI,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GUITHREADINFO, GWL_STYLE,
+};
+
+use crate::policy::{
+    classify_app_category, is_chromium_or_electron, is_fullscreen_game, is_process_denylisted,
+    is_sensitive_window_title, normalize_process_basename,
+};
+
+/// Standard Win32 `ES_PASSWORD` Edit control window style bit (`0x0020`).
+pub const ES_PASSWORD_STYLE: i32 = 0x0020;
+
+/// Maximum time `query_caret` waits for the MTA UIA worker before falling back to Win32.
+const CARET_QUERY_TIMEOUT: Duration = Duration::from_millis(45);
+
+/// Pure probe snapshot collected by Stage 1 + Stage 2, fed into [`evaluate_focus_gate`].
+///
+/// Extracted as a plain struct so all fail-closed password, readonly, incognito, denylist,
+/// menu, and fullscreen gating rules can be unit-tested deterministically.
+#[derive(Debug, Clone, Default)]
+pub struct UiaFocusProbe {
+    pub hwnd: isize,
+    pub process_name: String,
+    pub window_title: String,
+    pub is_menu_open: bool,
+    pub is_fullscreen_game: bool,
+    pub has_es_password_style: bool,
+    /// `None` when UIA has not yet verified the focused element (fail-closed!).
+    pub uia_verified: Option<UiaElementInfo>,
+}
+
+/// Verified UIA element attributes returned by Stage 2 inspection.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UiaElementInfo {
+    pub is_password_property: bool,
+    pub is_enabled: bool,
+    pub is_editable_control: bool,
+    pub is_read_only: bool,
+}
+
+/// Evaluates the strict 2-stage fail-closed focus gate from a [`UiaFocusProbe`].
+///
+/// Guarantees:
+/// - `focus_verified` is `false` whenever `uia_verified` is `None`, the process is denylisted,
+///   a fullscreen game is active, the window title is incognito/login/OTP, `ES_PASSWORD` is
+///   set, `UIA_IsPasswordPropertyId` is `true`, the control is disabled, or `IsReadOnly` is `true`.
+pub fn evaluate_focus_gate(probe: &UiaFocusProbe) -> FocusState {
+    let app_category = classify_app_category(&probe.process_name, &probe.window_title);
+    let is_denylisted = is_process_denylisted(&probe.process_name);
+    let sensitive_title = is_sensitive_window_title(&probe.window_title);
+
+    let mut is_password = probe.has_es_password_style || sensitive_title;
+    let mut is_editable = false;
+    let mut focus_verified = false;
+
+    if probe.hwnd != 0 && !is_denylisted && !probe.is_fullscreen_game && !is_password {
+        if let Some(el) = probe.uia_verified {
+            if el.is_password_property {
+                is_password = true;
+            } else if el.is_enabled && el.is_editable_control && !el.is_read_only {
+                is_editable = true;
+                focus_verified = true;
+            }
+        }
+    }
+
+    FocusState {
+        hwnd: probe.hwnd,
+        process_name: probe.process_name.clone(),
+        window_title: probe.window_title.clone(),
+        app_category,
+        focus_verified,
+        is_password,
+        is_editable,
+        is_menu_open: probe.is_menu_open,
+        is_denylisted,
+        is_fullscreen_game: probe.is_fullscreen_game,
+    }
+}
+
+/// Stage-1 pure-Win32 metadata gathered without touching COM or UIA.
+#[derive(Debug, Clone, Default)]
+struct Stage1Info {
+    hwnd: isize,
+    thread_id: u32,
+    process_name: String,
+    window_title: String,
+    app_category: AppCategory,
+    is_denylisted: bool,
+    is_fullscreen_game: bool,
+    is_sensitive_title: bool,
+    has_es_password: bool,
+    is_chromium_or_electron: bool,
+}
+
+impl Stage1Info {
+    fn blocks_uia(&self) -> bool {
+        self.hwnd == 0
+            || self.is_denylisted
+            || self.is_fullscreen_game
+            || self.is_sensitive_title
+            || self.has_es_password
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CachedFocus {
+    hwnd: isize,
+    generation: u64,
+    state: FocusState,
+}
+
+enum UiaRequest {
+    VerifyFocus {
+        hwnd: isize,
+        generation: u64,
+    },
+    QueryCaret {
+        hwnd: isize,
+        reply: Sender<CaretContext>,
+    },
+    Shutdown,
+}
+
+/// Shared fail-closed focus coordinator and dedicated MTA COM worker for UIA queries.
+pub struct UiaWorker {
+    tx: Sender<UiaRequest>,
+    generation: Arc<AtomicU64>,
+    is_menu_open: Arc<AtomicBool>,
+    cache: Arc<RwLock<CachedFocus>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl UiaWorker {
+    /// Spawns the dedicated MTA COM UIA worker thread.
+    pub fn start(is_menu_open: Arc<AtomicBool>) -> Result<Self, CoreError> {
+        let (tx, rx) = bounded::<UiaRequest>(64);
+        let generation = Arc::new(AtomicU64::new(1));
+        let cache = Arc::new(RwLock::new(CachedFocus::default()));
+
+        let worker_gen = Arc::clone(&generation);
+        let worker_menu = Arc::clone(&is_menu_open);
+        let worker_cache = Arc::clone(&cache);
+
+        let handle = thread::Builder::new()
+            .name("win-platform-uia".into())
+            .spawn(move || {
+                uia_worker_loop(rx, worker_gen, worker_menu, worker_cache);
+            })
+            .map_err(|e| CoreError::Platform(format!("failed to spawn UIA MTA worker: {e}")))?;
+
+        Ok(Self {
+            tx,
+            generation,
+            is_menu_open,
+            cache,
+            handle: Some(handle),
+        })
+    }
+
+    /// Returns a lightweight non-blocking handle for the event hook thread to invalidate
+    /// focus immediately (fail-closed) and trigger async Stage-2 verification.
+    pub fn focus_notifier(&self) -> FocusNotifier {
+        FocusNotifier {
+            tx: self.tx.clone(),
+            generation: Arc::clone(&self.generation),
+        }
+    }
+
+    /// Queries the current focus state with strict fail-closed semantics.
+    ///
+    /// If the foreground HWND has changed or async UIA verification has not yet completed,
+    /// returns `focus_verified = false` immediately and dispatches an async verification job.
+    pub fn query_focus(&self) -> Result<FocusState, CoreError> {
+        let fg_hwnd = foreground_hwnd_isize();
+        let menu_open = self.is_menu_open.load(Ordering::Acquire);
+        let cur_gen = self.generation.load(Ordering::Acquire);
+
+        if fg_hwnd == 0 {
+            return Ok(FocusState {
+                is_menu_open: menu_open,
+                ..FocusState::default()
+            });
+        }
+
+        if let Ok(guard) = self.cache.read() {
+            if guard.hwnd == fg_hwnd && guard.generation == cur_gen {
+                let mut state = guard.state.clone();
+                state.is_menu_open = menu_open;
+                // Keep fullscreen state fresh without touching COM.
+                if is_fullscreen_game() {
+                    state.is_fullscreen_game = true;
+                    state.focus_verified = false;
+                }
+                return Ok(state);
+            }
+        }
+
+        // Not yet verified for this (hwnd, generation): run Stage 1 immediately and trigger
+        // async Stage 2 UIA verification if Stage 1 did not already block.
+        let stage1 = collect_stage1_info(fg_hwnd);
+        if !stage1.blocks_uia() {
+            let _ = self.tx.try_send(UiaRequest::VerifyFocus {
+                hwnd: fg_hwnd,
+                generation: cur_gen,
+            });
+        }
+
+        let probe = UiaFocusProbe {
+            hwnd: stage1.hwnd,
+            process_name: stage1.process_name,
+            window_title: stage1.window_title,
+            is_menu_open: menu_open,
+            is_fullscreen_game: stage1.is_fullscreen_game,
+            has_es_password_style: stage1.has_es_password,
+            uia_verified: None,
+        };
+        Ok(evaluate_focus_gate(&probe))
+    }
+
+    /// Queries the active caret bounding box, control bounds, font metrics, and dark theme.
+    ///
+    /// Runs Stage 1 first so denylisted apps and fullscreen games never touch UIA.
+    pub fn query_caret(&self) -> Result<CaretContext, CoreError> {
+        let fg_hwnd = foreground_hwnd_isize();
+        if fg_hwnd == 0 {
+            return Ok(CaretContext::default());
+        }
+
+        let stage1 = collect_stage1_info(fg_hwnd);
+        if stage1.blocks_uia() {
+            return Ok(CaretContext {
+                rect: None,
+                control_bounds: None,
+                font_height_px: None,
+                font_family: None,
+                is_end_of_line: false,
+                is_dark_theme: detect_dark_theme(HWND(fg_hwnd as *mut c_void)),
+                app_category: stage1.app_category,
+                process_name: stage1.process_name,
+                window_title: stage1.window_title,
+                is_chromium_or_electron: stage1.is_chromium_or_electron,
+            });
+        }
+
+        let (reply_tx, reply_rx) = bounded(1);
+        if self
+            .tx
+            .try_send(UiaRequest::QueryCaret {
+                hwnd: fg_hwnd,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            if let Ok(ctx) = reply_rx.recv_timeout(CARET_QUERY_TIMEOUT) {
+                return Ok(ctx);
+            }
+        }
+
+        // Bounded fallback to pure Win32 Tier-2 caret query if UIA MTA worker timed out.
+        Ok(query_caret_win32_fallback(&stage1))
+    }
+}
+
+impl Drop for UiaWorker {
+    fn drop(&mut self) {
+        let _ = self.tx.try_send(UiaRequest::Shutdown);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Lock-free handle used by the WinEvent callback to fail-closed immediately on focus change
+/// and schedule async Stage-2 UIA verification.
+#[derive(Clone)]
+pub struct FocusNotifier {
+    tx: Sender<UiaRequest>,
+    generation: Arc<AtomicU64>,
+}
+
+impl FocusNotifier {
+    /// Immediately invalidates any previously verified focus (fail-closed) and queues async
+    /// Stage-2 verification for `hwnd`.
+    pub fn notify_focus_changed(&self, hwnd: isize) {
+        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let target_hwnd = if hwnd != 0 {
+            hwnd
+        } else {
+            foreground_hwnd_isize()
+        };
+        if target_hwnd != 0 {
+            let _ = self.tx.try_send(UiaRequest::VerifyFocus {
+                hwnd: target_hwnd,
+                generation: next_gen,
+            });
+        }
+    }
+}
+
+struct ComMtaGuard {
+    initialized: bool,
+}
+
+impl ComMtaGuard {
+    fn init() -> Self {
+        // SAFETY: Initializes COM in MTA mode for the dedicated UIA worker thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            initialized: hr.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: Balances `CoInitializeEx` on the same thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+fn uia_worker_loop(
+    rx: crossbeam_channel::Receiver<UiaRequest>,
+    generation: Arc<AtomicU64>,
+    is_menu_open: Arc<AtomicBool>,
+    cache: Arc<RwLock<CachedFocus>>,
+) {
+    let _com = ComMtaGuard::init();
+    // SAFETY: COM is initialized in MTA mode on this thread; `CUIAutomation` is MTA-safe.
+    let automation: Option<IUIAutomation> =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok() };
+
+    if automation.is_none() {
+        warn!("CUIAutomation initialization failed; focus gate will remain fail-closed");
+    }
+
+    while let Ok(req) = rx.recv() {
+        match req {
+            UiaRequest::Shutdown => break,
+            UiaRequest::VerifyFocus {
+                mut hwnd,
+                generation: mut generation_id,
+            } => {
+                // Coalesce bursty focus events to verify only the latest pending focus target.
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        UiaRequest::VerifyFocus {
+                            hwnd: next_hwnd,
+                            generation: next_gen,
+                        } => {
+                            hwnd = next_hwnd;
+                            generation_id = next_gen;
+                        }
+                        UiaRequest::QueryCaret {
+                            hwnd: caret_hwnd,
+                            reply,
+                        } => {
+                            let ctx = query_caret_on_worker(automation.as_ref(), caret_hwnd);
+                            let _ = reply.send(ctx);
+                        }
+                        UiaRequest::Shutdown => return,
+                    }
+                }
+
+                // Skip stale request if a newer focus change already invalidated it.
+                if generation.load(Ordering::Acquire) != generation_id {
+                    continue;
+                }
+
+                let stage1 = collect_stage1_info(hwnd);
+                let menu_open = is_menu_open.load(Ordering::Acquire);
+
+                // Stage 1 gate: NEVER touch COM/UIA when denylisted, fullscreen, sensitive, or ES_PASSWORD!
+                let uia_verified = if stage1.blocks_uia() {
+                    None
+                } else {
+                    automation.as_ref().and_then(inspect_focused_element_uia)
+                };
+
+                let probe = UiaFocusProbe {
+                    hwnd: stage1.hwnd,
+                    process_name: stage1.process_name,
+                    window_title: stage1.window_title,
+                    is_menu_open: menu_open,
+                    is_fullscreen_game: stage1.is_fullscreen_game,
+                    has_es_password_style: stage1.has_es_password,
+                    uia_verified,
+                };
+                let state = evaluate_focus_gate(&probe);
+
+                // Commit only if generation is still current (prevents stale focus races).
+                if generation.load(Ordering::Acquire) == generation_id {
+                    if let Ok(mut guard) = cache.write() {
+                        *guard = CachedFocus {
+                            hwnd,
+                            generation: generation_id,
+                            state,
+                        };
+                    }
+                }
+            }
+            UiaRequest::QueryCaret { hwnd, reply } => {
+                let ctx = query_caret_on_worker(automation.as_ref(), hwnd);
+                let _ = reply.send(ctx);
+            }
+        }
+    }
+}
+
+fn inspect_focused_element_uia(uia: &IUIAutomation) -> Option<UiaElementInfo> {
+    // SAFETY: Called exclusively on the MTA COM UIA worker thread.
+    let element: IUIAutomationElement = unsafe { uia.GetFocusedElement().ok()? };
+
+    let is_password_prop = unsafe { element.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) };
+    if is_password_prop {
+        return Some(UiaElementInfo {
+            is_password_property: true,
+            is_enabled: false,
+            is_editable_control: false,
+            is_read_only: true,
+        });
+    }
+
+    // Secondary native HWND ES_PASSWORD check on the focused element itself.
+    if let Ok(native_hwnd) = unsafe { element.CurrentNativeWindowHandle() } {
+        if !native_hwnd.0.is_null() && has_es_password_style(native_hwnd) {
+            return Some(UiaElementInfo {
+                is_password_property: true,
+                is_enabled: false,
+                is_editable_control: false,
+                is_read_only: true,
+            });
+        }
+    }
+
+    let is_enabled = unsafe { element.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false) };
+    if !is_enabled {
+        return Some(UiaElementInfo {
+            is_password_property: false,
+            is_enabled: false,
+            is_editable_control: false,
+            is_read_only: true,
+        });
+    }
+
+    let control_type = unsafe { element.CurrentControlType().ok() };
+    let is_edit_or_doc = control_type == Some(UIA_EditControlTypeId)
+        || control_type == Some(UIA_DocumentControlTypeId);
+
+    let has_text_pattern = unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id)
+            .is_ok()
+            || element
+                .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .is_ok()
+    };
+
+    let value_pattern = unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .ok()
+    };
+
+    let is_read_only = value_pattern
+        .as_ref()
+        .and_then(|vp| unsafe { vp.CurrentIsReadOnly().ok() })
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+
+    let is_editable_control = is_edit_or_doc || has_text_pattern || value_pattern.is_some();
+
+    Some(UiaElementInfo {
+        is_password_property: false,
+        is_enabled,
+        is_editable_control,
+        is_read_only,
+    })
+}
+
+fn query_caret_on_worker(automation: Option<&IUIAutomation>, hwnd_raw: isize) -> CaretContext {
+    let stage1 = collect_stage1_info(hwnd_raw);
+    let fg_hwnd = HWND(stage1.hwnd as *mut c_void);
+
+    if stage1.blocks_uia() {
+        return CaretContext {
+            rect: None,
+            control_bounds: None,
+            font_height_px: None,
+            font_family: None,
+            is_end_of_line: false,
+            is_dark_theme: detect_dark_theme(fg_hwnd),
+            app_category: stage1.app_category,
+            process_name: stage1.process_name,
+            window_title: stage1.window_title,
+            is_chromium_or_electron: stage1.is_chromium_or_electron,
+        };
+    }
+
+    let mut ctx = CaretContext {
+        rect: None,
+        control_bounds: None,
+        font_height_px: None,
+        font_family: None,
+        is_end_of_line: true,
+        is_dark_theme: detect_dark_theme(fg_hwnd),
+        app_category: stage1.app_category,
+        process_name: stage1.process_name.clone(),
+        window_title: stage1.window_title.clone(),
+        is_chromium_or_electron: stage1.is_chromium_or_electron,
+    };
+
+    // Tier 1: UIA TextPattern2::GetCaretRange -> TextPattern::GetSelection
+    if let Some(uia) = automation {
+        if let Some(tier1) = query_caret_tier1_uia(uia, fg_hwnd) {
+            ctx.rect = tier1.caret_rect;
+            ctx.control_bounds = tier1.control_bounds;
+            ctx.font_height_px = tier1.font_height_px;
+            ctx.font_family = tier1.font_family;
+            ctx.is_end_of_line = tier1.is_end_of_line;
+        }
+    }
+
+    // Tier 2: Win32 GetGUIThreadInfo + ClientToScreen fallback
+    if ctx.rect.is_none() || ctx.control_bounds.is_none() {
+        let fallback = query_caret_win32_fallback(&stage1);
+        if ctx.rect.is_none() {
+            ctx.rect = fallback.rect;
+        }
+        if ctx.control_bounds.is_none() {
+            ctx.control_bounds = fallback.control_bounds;
+        }
+    }
+
+    ctx
+}
+
+struct Tier1CaretResult {
+    caret_rect: Option<Rect>,
+    control_bounds: Option<Rect>,
+    font_height_px: Option<f32>,
+    font_family: Option<String>,
+    is_end_of_line: bool,
+}
+
+fn query_caret_tier1_uia(uia: &IUIAutomation, fg_hwnd: HWND) -> Option<Tier1CaretResult> {
+    let element: IUIAutomationElement = unsafe { uia.GetFocusedElement().ok()? };
+
+    let control_bounds = unsafe { element.CurrentBoundingRectangle().ok() }
+        .map(win32_rect_to_core_rect)
+        .filter(|r| !r.is_empty());
+
+    let range = get_caret_text_range(&element);
+    let Some(range) = range else {
+        return Some(Tier1CaretResult {
+            caret_rect: None,
+            control_bounds,
+            font_height_px: None,
+            font_family: None,
+            is_end_of_line: true,
+        });
+    };
+
+    // Primary bounding rect directly from caret range.
+    let mut caret_rect = extract_first_rect_from_range(&range);
+
+    // Chromium 0-length collapsed range fallback: clone range, step back 1 character
+    // via MoveEndpointByUnit (or ExpandToEnclosingUnit(Character)) and take its right edge.
+    if caret_rect.is_none() || caret_rect.is_some_and(|r| r.height <= 0) {
+        if let Some(prev_char_rect) = chromium_collapsed_range_fallback(&range) {
+            caret_rect = Some(prev_char_rect);
+        }
+    }
+
+    // Normalize coordinates to PerMonitorV2 physical pixels if needed.
+    let target_hwnd = unsafe { element.CurrentNativeWindowHandle().ok() }
+        .filter(|h| !h.0.is_null())
+        .unwrap_or(fg_hwnd);
+    if let Some(r) = caret_rect {
+        caret_rect = Some(normalize_rect_to_physical_pixels(target_hwnd, r));
+    }
+
+    let is_end_of_line = detect_end_of_line(&range);
+
+    let dpi = monitor_dpi_for_rect_or_hwnd(caret_rect, target_hwnd);
+    let (font_height_px, font_family) = extract_font_attributes(&range, dpi);
+
+    Some(Tier1CaretResult {
+        caret_rect,
+        control_bounds,
+        font_height_px,
+        font_family,
+        is_end_of_line,
+    })
+}
+
+fn get_caret_text_range(element: &IUIAutomationElement) -> Option<IUIAutomationTextRange> {
+    // 1. Prefer TextPattern2::GetCaretRange
+    if let Ok(tp2) =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id) }
+    {
+        let mut is_active = BOOL(0);
+        if let Ok(range) = unsafe { tp2.GetCaretRange(&mut is_active) } {
+            return Some(range);
+        }
+    }
+
+    // 2. Fallback to TextPattern::GetSelection()[0]
+    if let Ok(tp) =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) }
+    {
+        if let Ok(selection) = unsafe { tp.GetSelection() } {
+            let count = unsafe { selection.Length().unwrap_or(0) };
+            if count > 0 {
+                if let Ok(range) = unsafe { selection.GetElement(0) } {
+                    return Some(range);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn chromium_collapsed_range_fallback(range: &IUIAutomationTextRange) -> Option<Rect> {
+    let cloned = unsafe { range.Clone().ok()? };
+
+    // Try moving the start endpoint backward by 1 character to measure the preceding glyph.
+    let moved = unsafe {
+        cloned
+            .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
+            .unwrap_or(0)
+    };
+
+    if moved != 0 {
+        if let Some(char_rect) = extract_first_rect_from_range(&cloned) {
+            if char_rect.height > 0 {
+                return Some(Rect::new(
+                    char_rect.right(),
+                    char_rect.y,
+                    2,
+                    char_rect.height,
+                ));
+            }
+        }
+    }
+
+    // Fallback: ExpandToEnclosingUnit(TextUnit_Character) on a fresh clone.
+    let expanded = unsafe { range.Clone().ok()? };
+    if unsafe { expanded.ExpandToEnclosingUnit(TextUnit_Character).is_ok() } {
+        if let Some(char_rect) = extract_first_rect_from_range(&expanded) {
+            if char_rect.height > 0 {
+                return Some(Rect::new(
+                    char_rect.right(),
+                    char_rect.y,
+                    2,
+                    char_rect.height,
+                ));
+            }
+        }
+    }
+
+    None
+}
+
+fn detect_end_of_line(range: &IUIAutomationTextRange) -> bool {
+    let Ok(probe) = (unsafe { range.Clone() }) else {
+        return true;
+    };
+    let moved = unsafe {
+        probe
+            .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 1)
+            .unwrap_or(0)
+    };
+    if moved <= 0 {
+        return true;
+    }
+    match unsafe { probe.GetText(1) } {
+        Ok(bstr) => {
+            let s = bstr.to_string();
+            s.is_empty() || s.starts_with('\r') || s.starts_with('\n')
+        }
+        Err(_) => true,
+    }
+}
+
+fn extract_font_attributes(
+    range: &IUIAutomationTextRange,
+    dpi: u32,
+) -> (Option<f32>, Option<String>) {
+    let font_height_px = unsafe { range.GetAttributeValue(UIA_FontSizeAttributeId).ok() }
+        .and_then(|var| f64::try_from(&var).ok())
+        .filter(|&pt| pt > 1.0 && pt < 400.0)
+        .map(|pt| (pt as f32) * (dpi as f32) / 72.0);
+
+    let font_family = unsafe { range.GetAttributeValue(UIA_FontNameAttributeId).ok() }
+        .and_then(|var| BSTR::try_from(&var).ok())
+        .map(|b| b.to_string())
+        .filter(|s| !s.trim().is_empty());
+
+    (font_height_px, font_family)
+}
+
+fn extract_first_rect_from_range(range: &IUIAutomationTextRange) -> Option<Rect> {
+    let psa: *mut SAFEARRAY = unsafe { range.GetBoundingRectangles().ok()? };
+    if psa.is_null() {
+        return None;
+    }
+
+    let result = read_first_rect_from_safearray(psa);
+
+    // SAFETY: Release the SAFEARRAY allocated by UIA COM server.
+    unsafe {
+        let _ = SafeArrayDestroy(psa);
+    }
+
+    result
+}
+
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SafeArrayDestroy(psa: *mut SAFEARRAY) -> i32;
+}
+
+fn read_first_rect_from_safearray(psa: *const SAFEARRAY) -> Option<Rect> {
+    // SAFETY: `psa` is a non-null SAFEARRAY returned by `GetBoundingRectangles` containing
+    // contiguous `f64` values `[left, top, width, height, ...]`.
+    let sa = unsafe { &*psa };
+    if sa.cDims == 0 || sa.pvData.is_null() || sa.cbElements as usize != size_of::<f64>() {
+        return None;
+    }
+    let count = sa.rgsabound[0].cElements as usize;
+    if count < 4 {
+        return None;
+    }
+
+    let doubles = unsafe { std::slice::from_raw_parts(sa.pvData as *const f64, count) };
+    let left = doubles[0];
+    let top = doubles[1];
+    let width = doubles[2];
+    let height = doubles[3];
+
+    if !left.is_finite() || !top.is_finite() || !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+
+    let w = width.round() as i32;
+    let h = height.round() as i32;
+    if h <= 0 && w <= 0 {
+        return None;
+    }
+
+    Some(Rect::new(
+        left.round() as i32,
+        top.round() as i32,
+        w.max(1),
+        h.max(1),
+    ))
+}
+
+/// Tier 2 Win32 caret fallback (`GetGUIThreadInfo` + `ClientToScreen` + physical DPI).
+fn query_caret_win32_fallback(stage1: &Stage1Info) -> CaretContext {
+    let fg_hwnd = HWND(stage1.hwnd as *mut c_void);
+    let mut caret_rect = None;
+    let mut control_bounds = None;
+
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+
+    // SAFETY: `cbSize` is initialized; `GetGUIThreadInfo` writes into stack-owned `gui`.
+    if unsafe { GetGUIThreadInfo(stage1.thread_id, &mut gui).is_ok() } {
+        if !gui.hwndCaret.0.is_null() {
+            let rc = gui.rcCaret;
+            if rc.right > rc.left || rc.bottom > rc.top {
+                let mut tl = POINT {
+                    x: rc.left,
+                    y: rc.top,
+                };
+                let mut br = POINT {
+                    x: rc.right,
+                    y: rc.bottom,
+                };
+                // SAFETY: `gui.hwndCaret` is a valid HWND reported by `GetGUIThreadInfo`.
+                let ok1 = unsafe { ClientToScreen(gui.hwndCaret, &mut tl).as_bool() };
+                let ok2 = unsafe { ClientToScreen(gui.hwndCaret, &mut br).as_bool() };
+                if ok1 && ok2 {
+                    let raw = Rect::new(
+                        tl.x,
+                        tl.y,
+                        (br.x - tl.x).max(1),
+                        (br.y - tl.y).max(1),
+                    );
+                    caret_rect = Some(normalize_rect_to_physical_pixels(gui.hwndCaret, raw));
+                }
+            }
+        }
+
+        let bounds_hwnd = if !gui.hwndFocus.0.is_null() {
+            gui.hwndFocus
+        } else {
+            fg_hwnd
+        };
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(bounds_hwnd, &mut wr).is_ok() } {
+            let r = win32_rect_to_core_rect(wr);
+            if !r.is_empty() {
+                control_bounds = Some(normalize_rect_to_physical_pixels(bounds_hwnd, r));
+            }
+        }
+    }
+
+    CaretContext {
+        rect: caret_rect,
+        control_bounds,
+        font_height_px: caret_rect.map(|r| r.height as f32),
+        font_family: None,
+        is_end_of_line: true,
+        is_dark_theme: detect_dark_theme(fg_hwnd),
+        app_category: stage1.app_category,
+        process_name: stage1.process_name.clone(),
+        window_title: stage1.window_title.clone(),
+        is_chromium_or_electron: stage1.is_chromium_or_electron,
+    }
+}
+
+/// Converts a logical screen-space `Rect` to PerMonitorV2 physical pixels when the target
+/// window is not itself Per-Monitor DPI aware.
+fn normalize_rect_to_physical_pixels(hwnd: HWND, rect: Rect) -> Rect {
+    if hwnd.0.is_null() {
+        return rect;
+    }
+
+    // SAFETY: Standard Win32 DPI awareness inspection for `hwnd`.
+    let awareness = unsafe {
+        let ctx = GetWindowDpiAwarenessContext(hwnd);
+        GetAwarenessFromDpiAwarenessContext(ctx)
+    };
+    if awareness == DPI_AWARENESS_PER_MONITOR_AWARE {
+        return rect;
+    }
+
+    let mut tl = POINT {
+        x: rect.x,
+        y: rect.y,
+    };
+    let mut br = POINT {
+        x: rect.right(),
+        y: rect.bottom(),
+    };
+
+    // SAFETY: `LogicalToPhysicalPointForPerMonitorDPI` converts in-place without side effects.
+    let ok1 = unsafe { LogicalToPhysicalPointForPerMonitorDPI(hwnd, &mut tl).as_bool() };
+    let ok2 = unsafe { LogicalToPhysicalPointForPerMonitorDPI(hwnd, &mut br).as_bool() };
+    if ok1 && ok2 {
+        Rect::new(tl.x, tl.y, (br.x - tl.x).max(1), (br.y - tl.y).max(1))
+    } else {
+        rect
+    }
+}
+
+fn monitor_dpi_for_rect_or_hwnd(rect: Option<Rect>, hwnd: HWND) -> u32 {
+    let hmon = if let Some(r) = rect {
+        let pt = POINT { x: r.x, y: r.y };
+        unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) }
+    } else {
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+    };
+
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() }
+        && dpi_y > 0
+    {
+        dpi_y
+    } else {
+        96
+    }
+}
+
+fn win32_rect_to_core_rect(rc: RECT) -> Rect {
+    Rect::new(
+        rc.left,
+        rc.top,
+        rc.right.saturating_sub(rc.left),
+        rc.bottom.saturating_sub(rc.top),
+    )
+}
+
+/// Collects Stage-1 Win32 metadata for `hwnd_raw` without touching COM or UIA.
+fn collect_stage1_info(hwnd_raw: isize) -> Stage1Info {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    if hwnd.0.is_null() {
+        return Stage1Info::default();
+    }
+
+    let mut pid: u32 = 0;
+    // SAFETY: `GetWindowThreadProcessId` writes the process ID into `pid`.
+    let thread_id = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+
+    let process_name = query_process_basename(pid);
+    let window_title = query_window_title(hwnd);
+    let is_denylisted = is_process_denylisted(&process_name);
+    let fullscreen = is_fullscreen_game();
+    let sensitive = is_sensitive_window_title(&window_title);
+    let has_es_password = check_focused_hwnd_es_password(thread_id, hwnd);
+    let app_category = classify_app_category(&process_name, &window_title);
+    let chromium = is_chromium_or_electron(&process_name);
+
+    debug!(
+        hwnd = hwnd_raw,
+        process = %process_name,
+        denylisted = is_denylisted,
+        fullscreen = fullscreen,
+        sensitive = sensitive,
+        es_password = has_es_password,
+        "stage-1 focus probe"
+    );
+
+    Stage1Info {
+        hwnd: hwnd_raw,
+        thread_id,
+        process_name,
+        window_title,
+        app_category,
+        is_denylisted,
+        is_fullscreen_game: fullscreen,
+        is_sensitive_title: sensitive,
+        has_es_password,
+        is_chromium_or_electron: chromium,
+    }
+}
+
+/// Returns the current foreground window handle as `isize` (0 if none).
+pub fn foreground_hwnd_isize() -> isize {
+    // SAFETY: `GetForegroundWindow` is thread-safe and returns a handle or null.
+    unsafe { GetForegroundWindow().0 as isize }
+}
+
+/// Returns the Win32 thread ID owning the current foreground window (0 if none).
+pub fn foreground_thread_id() -> u32 {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return 0;
+    }
+    unsafe { GetWindowThreadProcessId(hwnd, None) }
+}
+
+fn query_process_basename(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    // SAFETY: Least-privilege `PROCESS_QUERY_LIMITED_INFORMATION` open + close.
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return String::new();
+    };
+
+    let mut buf = [0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok()
+    };
+    let _ = unsafe { CloseHandle(handle) };
+
+    if !ok || len == 0 {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    normalize_process_basename(&full)
+}
+
+fn query_window_title(hwnd: HWND) -> String {
+    // SAFETY: `GetWindowTextLengthW` / `GetWindowTextW` safely handle cross-process windows.
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..copied as usize])
+}
+
+fn check_focused_hwnd_es_password(thread_id: u32, fg_hwnd: HWND) -> bool {
+    if has_es_password_style(fg_hwnd) {
+        return true;
+    }
+    if thread_id == 0 {
+        return false;
+    }
+    let mut gui = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetGUIThreadInfo(thread_id, &mut gui).is_ok() } && !gui.hwndFocus.0.is_null() {
+        return has_es_password_style(gui.hwndFocus);
+    }
+    false
+}
+
+/// Checks whether a classic Win32 Edit/RichEdit control has the `ES_PASSWORD` (`0x0020`) style bit.
+fn has_es_password_style(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut cls) };
+    if len <= 0 {
+        return false;
+    }
+    let class_name = String::from_utf16_lossy(&cls[..len as usize]).to_ascii_lowercase();
+    let is_edit_class = class_name == "edit" || class_name.contains("richedit");
+    if !is_edit_class {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+    (style & ES_PASSWORD_STYLE) != 0
+}
+
+fn detect_dark_theme(hwnd: HWND) -> Option<bool> {
+    if !hwnd.0.is_null() {
+        let mut dark: BOOL = BOOL(0);
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                (&mut dark as *mut BOOL).cast::<c_void>(),
+                size_of::<BOOL>() as u32,
+            )
+        };
+        if hr.is_ok() {
+            return Some(dark.as_bool());
+        }
+    }
+
+    // Fallback to Windows global AppsUseLightTheme registry setting.
+    let mut hkey = HKEY::default();
+    let open = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open.is_err() {
+        return None;
+    }
+
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut light_theme: u32 = 1;
+    let mut len = size_of::<u32>() as u32;
+    let query = unsafe {
+        RegQueryValueExW(
+            hkey,
+            w!("AppsUseLightTheme"),
+            None,
+            Some(&mut value_type),
+            Some((&mut light_theme as *mut u32).cast::<u8>()),
+            Some(&mut len),
+        )
+    };
+    let _ = unsafe { RegCloseKey(hkey) };
+
+    if query.is_ok() && value_type == REG_DWORD {
+        Some(light_theme == 0)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_probe() -> UiaFocusProbe {
+        UiaFocusProbe {
+            hwnd: 0x2002,
+            process_name: "notepad.exe".into(),
+            window_title: "notlar.txt - Not Defteri".into(),
+            is_menu_open: false,
+            is_fullscreen_game: false,
+            has_es_password_style: false,
+            uia_verified: Some(UiaElementInfo {
+                is_password_property: false,
+                is_enabled: true,
+                is_editable_control: true,
+                is_read_only: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn fail_closed_until_uia_verification_completes() {
+        let mut probe = valid_probe();
+        probe.uia_verified = None;
+
+        let state = evaluate_focus_gate(&probe);
+        assert!(!state.focus_verified);
+        assert!(!state.can_suggest());
+    }
+
+    #[test]
+    fn fail_closed_on_uia_password_and_es_password_and_readonly() {
+        // Valid baseline passes
+        let ok = evaluate_focus_gate(&valid_probe());
+        assert!(ok.focus_verified);
+        assert!(ok.can_suggest());
+
+        // UIA IsPasswordPropertyId == true -> blocked
+        let mut p = valid_probe();
+        p.uia_verified.as_mut().unwrap().is_password_property = true;
+        let state = evaluate_focus_gate(&p);
+        assert!(state.is_password);
+        assert!(!state.focus_verified);
+        assert!(!state.can_suggest());
+
+        // Win32 ES_PASSWORD style -> blocked
+        let mut p = valid_probe();
+        p.has_es_password_style = true;
+        let state = evaluate_focus_gate(&p);
+        assert!(state.is_password);
+        assert!(!state.focus_verified);
+        assert!(!state.can_suggest());
+
+        // Read-only ValuePattern -> blocked
+        let mut p = valid_probe();
+        p.uia_verified.as_mut().unwrap().is_read_only = true;
+        let state = evaluate_focus_gate(&p);
+        assert!(!state.is_editable);
+        assert!(!state.focus_verified);
+        assert!(!state.can_suggest());
+
+        // Non-editable control (e.g. button) -> blocked
+        let mut p = valid_probe();
+        p.uia_verified.as_mut().unwrap().is_editable_control = false;
+        let state = evaluate_focus_gate(&p);
+        assert!(!state.is_editable);
+        assert!(!state.can_suggest());
+
+        // Disabled control -> blocked
+        let mut p = valid_probe();
+        p.uia_verified.as_mut().unwrap().is_enabled = false;
+        let state = evaluate_focus_gate(&p);
+        assert!(!state.can_suggest());
+    }
+
+    #[test]
+    fn fail_closed_on_sensitive_titles_denylist_menu_and_fullscreen() {
+        // Turkish incognito / password / OTP titles
+        for title in [
+            "Yeni Gizli Sekme - Chrome",
+            "InPrivate - Edge",
+            "Şifre Girişi - Banka",
+            "Enter Password",
+            "OTP Doğrulama",
+        ] {
+            let mut p = valid_probe();
+            p.window_title = title.into();
+            let s = evaluate_focus_gate(&p);
+            assert!(s.is_password, "title `{title}` must be gated as password");
+            assert!(!s.can_suggest());
+        }
+
+        // Denylisted IDE / password manager
+        let mut p = valid_probe();
+        p.process_name = "1password.exe".into();
+        let s = evaluate_focus_gate(&p);
+        assert!(s.is_denylisted);
+        assert!(!s.focus_verified);
+        assert!(!s.can_suggest());
+
+        // Menu open
+        let mut p = valid_probe();
+        p.is_menu_open = true;
+        let s = evaluate_focus_gate(&p);
+        assert!(s.is_menu_open);
+        assert!(!s.can_suggest());
+
+        // Fullscreen DirectX/Vulkan game
+        let mut p = valid_probe();
+        p.is_fullscreen_game = true;
+        let s = evaluate_focus_gate(&p);
+        assert!(s.is_fullscreen_game);
+        assert!(!s.focus_verified);
+        assert!(!s.can_suggest());
+    }
+}

@@ -1,0 +1,10 @@
+/target/
+/target-tier1/
+/data/
+/artifacts/
+/graphify-out/
+*.redb
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

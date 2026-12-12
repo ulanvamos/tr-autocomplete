@@ -1,0 +1,25 @@
+[package]
+name = "semantic-llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kumru-bench"
+path = "src/bin/kumru_bench.rs"
+
+[dependencies]
+core-types.workspace = true
+nlp-engine.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+windows = { workspace = true, features = ["Win32_Networking_WinHttp"] }
+
+[dev-dependencies]
+tempfile.workspace = true

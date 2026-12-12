@@ -1,0 +1,1159 @@
+//! 3-Session Promotion Gate and adaptive per-app Turkish style profile store.
+//!
+//! - Every token passes [`crate::pii::is_sensitive_or_pii`] before entering volatile staging.
+//! - New unigrams, bigrams `(app, w1 -> w2)`, and trigrams `(app, w1, w2 -> w3)` stay in
+//!   volatile in-memory staging until observed in **at least 3 distinct sessions**.
+//! - Only promoted entries are serialized with `bincode`, encrypted with Windows DPAPI
+//!   ([`crate::dpapi`]), and persisted into `redb` so zero plaintext user words exist on disk.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use core_types::{normalize_apostrophes, tr_to_lowercase, AppCategory, CoreError, StyleProfileStore};
+use redb::{Database, TableDefinition, TableError};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tracing::{debug, warn};
+
+use crate::{dpapi, pii};
+
+/// Minimum number of distinct sessions a token or n-gram must appear in before promotion.
+pub const MIN_SESSIONS_FOR_PROMOTION: usize = 3;
+
+const PROFILE_SCHEMA_VERSION: u32 = 1;
+const PROFILE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("style_profile_v1");
+const KEY_PROFILE_BLOB: &str = "encrypted_profile_blob";
+
+/// Weight multipliers applied per n-gram order in [`LocalStyleProfile::score_boost`].
+const UNIGRAM_ORDER_WEIGHT: f32 = 1.0;
+const BIGRAM_ORDER_WEIGHT: f32 = 1.5;
+const TRIGRAM_ORDER_WEIGHT: f32 = 2.0;
+
+const MIN_SCORE_BOOST: f32 = -3.0;
+const MAX_SCORE_BOOST: f32 = 5.0;
+
+/// Internal error type for style profile persistence operations.
+#[derive(Debug, Error)]
+pub enum StyleProfileError {
+    #[error("redb storage error: {0}")]
+    Database(String),
+
+    #[error("profile serialization error: {0}")]
+    Serialization(String),
+
+    #[error("profile I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl From<StyleProfileError> for CoreError {
+    fn from(err: StyleProfileError) -> Self {
+        match err {
+            StyleProfileError::Database(msg) => CoreError::Storage(msg),
+            StyleProfileError::Serialization(msg) => CoreError::Serialization(msg),
+            StyleProfileError::Io(io_err) => CoreError::Io(io_err),
+        }
+    }
+}
+
+/// Volatile in-memory staging state for entries that have not yet met the 3-session gate.
+///
+/// Never persisted to disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StagingEntry {
+    pub seen_sessions: HashSet<u64>,
+    pub count: u32,
+}
+
+/// Persistent promoted entry stored in memory and encrypted on disk inside `redb`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromotedEntry {
+    pub count: u32,
+    pub accepted: u32,
+    pub rejected: u32,
+    pub last_session: u64,
+}
+
+type UnigramKey = (AppCategory, String);
+type BigramKey = (AppCategory, String, String);
+type TrigramKey = (AppCategory, String, String, String);
+
+#[derive(Debug, Default)]
+struct VolatileStaging {
+    unigrams: HashMap<UnigramKey, StagingEntry>,
+    bigrams: HashMap<BigramKey, StagingEntry>,
+    trigrams: HashMap<TrigramKey, StagingEntry>,
+    /// In-memory rejection counts for non-promoted (e.g. base-lexicon) suggestions.
+    /// Never persisted to disk so the 3-session persistence rule is strictly preserved.
+    unpromoted_unigram_rejects: HashMap<UnigramKey, u32>,
+    unpromoted_bigram_rejects: HashMap<BigramKey, u32>,
+    unpromoted_trigram_rejects: HashMap<TrigramKey, u32>,
+}
+
+impl VolatileStaging {
+    fn clear(&mut self) {
+        self.unigrams.clear();
+        self.bigrams.clear();
+        self.trigrams.clear();
+        self.unpromoted_unigram_rejects.clear();
+        self.unpromoted_bigram_rejects.clear();
+        self.unpromoted_trigram_rejects.clear();
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PromotedData {
+    unigrams: HashMap<UnigramKey, PromotedEntry>,
+    bigrams: HashMap<BigramKey, PromotedEntry>,
+    trigrams: HashMap<TrigramKey, PromotedEntry>,
+}
+
+impl PromotedData {
+    fn clear(&mut self) {
+        self.unigrams.clear();
+        self.bigrams.clear();
+        self.trigrams.clear();
+    }
+}
+
+/// Binary payload encrypted with DPAPI before writing to `redb`.
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedProfile {
+    schema_version: u32,
+    current_session: u64,
+    promoted: PromotedData,
+}
+
+/// Human-readable JSON export structure (promoted entries only; sorted deterministically).
+#[derive(Debug, Serialize)]
+struct ExportedProfile {
+    schema_version: u32,
+    current_session: u64,
+    unigrams: Vec<ExportedUnigram>,
+    bigrams: Vec<ExportedBigram>,
+    trigrams: Vec<ExportedTrigram>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportedUnigram {
+    app: AppCategory,
+    word: String,
+    count: u32,
+    accepted: u32,
+    rejected: u32,
+    last_session: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportedBigram {
+    app: AppCategory,
+    prev: String,
+    word: String,
+    count: u32,
+    accepted: u32,
+    rejected: u32,
+    last_session: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportedTrigram {
+    app: AppCategory,
+    prev2: String,
+    prev1: String,
+    word: String,
+    count: u32,
+    accepted: u32,
+    rejected: u32,
+    last_session: u64,
+}
+
+/// Local, privacy-hardened, per-application Turkish style profile store.
+///
+/// Uses fast in-memory `HashMap` lookups for sub-0.1ms `score_boost` reranking and
+/// DPAPI-encrypted `redb` storage for durable local persistence.
+pub struct LocalStyleProfile {
+    db: Option<Database>,
+    current_session: u64,
+    staging: VolatileStaging,
+    promoted: PromotedData,
+    dirty: AtomicBool,
+}
+
+impl LocalStyleProfile {
+    /// Opens (or creates) a DPAPI-encrypted `redb`-backed style profile at `db_path`.
+    ///
+    /// If an existing profile blob is present, it is decrypted via Windows DPAPI and loaded.
+    /// Opening an existing profile advances `current_session` by 1 so each process run
+    /// naturally starts a new session.
+    pub fn open(db_path: &Path) -> Result<Self, CoreError> {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(StyleProfileError::Io)?;
+            }
+        }
+
+        let db = Database::create(db_path)
+            .map_err(|e| StyleProfileError::Database(format!("open redb failed: {e}")))?;
+
+        // Ensure the profile table exists on disk.
+        {
+            let write_txn = db
+                .begin_write()
+                .map_err(|e| StyleProfileError::Database(format!("begin write failed: {e}")))?;
+            {
+                let _table = write_txn
+                    .open_table(PROFILE_TABLE)
+                    .map_err(|e| StyleProfileError::Database(format!("open table failed: {e}")))?;
+            }
+            write_txn
+                .commit()
+                .map_err(|e| StyleProfileError::Database(format!("commit init failed: {e}")))?;
+        }
+
+        let loaded = load_persisted_blob(&db)?;
+        let (current_session, promoted) = match loaded {
+            Some(persisted) => {
+                debug!(
+                    unigrams = persisted.promoted.unigrams.len(),
+                    bigrams = persisted.promoted.bigrams.len(),
+                    trigrams = persisted.promoted.trigrams.len(),
+                    session = persisted.current_session,
+                    "loaded encrypted style profile"
+                );
+                (
+                    persisted.current_session.saturating_add(1).max(1),
+                    persisted.promoted,
+                )
+            }
+            None => (1, PromotedData::default()),
+        };
+
+        Ok(Self {
+            db: Some(db),
+            current_session,
+            staging: VolatileStaging::default(),
+            promoted,
+            dirty: AtomicBool::new(false),
+        })
+    }
+
+    /// Creates an in-memory style profile with no disk backing (for tests and headless replay).
+    pub fn in_memory() -> Result<Self, CoreError> {
+        Ok(Self {
+            db: None,
+            current_session: 1,
+            staging: VolatileStaging::default(),
+            promoted: PromotedData::default(),
+            dirty: AtomicBool::new(false),
+        })
+    }
+
+    /// Serializes promoted entries, encrypts them with DPAPI, and commits the ciphertext
+    /// blob to `redb`. No-op for [`Self::in_memory`] profiles.
+    pub fn flush(&self) -> Result<(), CoreError> {
+        let Some(db) = self.db.as_ref() else {
+            self.dirty.store(false, Ordering::Relaxed);
+            return Ok(());
+        };
+
+        let persisted = PersistedProfile {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            current_session: self.current_session,
+            promoted: PromotedData {
+                unigrams: self.promoted.unigrams.clone(),
+                bigrams: self.promoted.bigrams.clone(),
+                trigrams: self.promoted.trigrams.clone(),
+            },
+        };
+
+        let serialized = bincode::serialize(&persisted)
+            .map_err(|e| StyleProfileError::Serialization(format!("bincode serialize failed: {e}")))?;
+        let encrypted = dpapi::protect(&serialized)?;
+
+        let write_txn = db
+            .begin_write()
+            .map_err(|e| StyleProfileError::Database(format!("begin write failed: {e}")))?;
+        {
+            let mut table = write_txn
+                .open_table(PROFILE_TABLE)
+                .map_err(|e| StyleProfileError::Database(format!("open table failed: {e}")))?;
+            table
+                .insert(KEY_PROFILE_BLOB, encrypted.as_slice())
+                .map_err(|e| StyleProfileError::Database(format!("insert blob failed: {e}")))?;
+        }
+        write_txn
+            .commit()
+            .map_err(|e| StyleProfileError::Database(format!("commit flush failed: {e}")))?;
+
+        self.dirty.store(false, Ordering::Relaxed);
+        debug!(
+            unigrams = self.promoted.unigrams.len(),
+            bigrams = self.promoted.bigrams.len(),
+            trigrams = self.promoted.trigrams.len(),
+            "flushed encrypted style profile to redb"
+        );
+        Ok(())
+    }
+
+    /// Returns `true` if `word` has passed the 3-session gate and is persisted for `app`.
+    pub fn is_persisted_word(&self, app: AppCategory, word: &str) -> bool {
+        let raw = word.trim();
+        if raw.is_empty() || pii::is_sensitive_or_pii(raw) {
+            return false;
+        }
+        let norm = normalize_token(raw);
+        if norm.is_empty() {
+            return false;
+        }
+        self.promoted.unigrams.contains_key(&(app, norm))
+    }
+
+    /// Returns `true` if bigram `(app, prev -> word)` has passed the 3-session gate.
+    pub fn is_persisted_bigram(&self, app: AppCategory, prev: &str, word: &str) -> bool {
+        let Some(p) = sanitize_and_normalize(prev) else {
+            return false;
+        };
+        let Some(w) = sanitize_and_normalize(word) else {
+            return false;
+        };
+        self.promoted.bigrams.contains_key(&(app, p, w))
+    }
+
+    /// Returns `true` if trigram `(app, prev2, prev1 -> word)` has passed the 3-session gate.
+    pub fn is_persisted_trigram(
+        &self,
+        app: AppCategory,
+        prev2: &str,
+        prev1: &str,
+        word: &str,
+    ) -> bool {
+        let Some(p2) = sanitize_and_normalize(prev2) else {
+            return false;
+        };
+        let Some(p1) = sanitize_and_normalize(prev1) else {
+            return false;
+        };
+        let Some(w) = sanitize_and_normalize(word) else {
+            return false;
+        };
+        self.promoted.trigrams.contains_key(&(app, p2, p1, w))
+    }
+
+    /// Returns `true` if `word` is currently sitting in volatile staging for `app`.
+    pub fn is_staged_word(&self, app: AppCategory, word: &str) -> bool {
+        let Some(norm) = sanitize_and_normalize(word) else {
+            return false;
+        };
+        self.staging.unigrams.contains_key(&(app, norm))
+    }
+
+    /// Returns the active monotonic session counter.
+    #[inline]
+    pub fn current_session(&self) -> u64 {
+        self.current_session
+    }
+
+    /// Returns `(unigrams, bigrams, trigrams)` counts currently promoted.
+    pub fn promoted_counts(&self) -> (usize, usize, usize) {
+        (
+            self.promoted.unigrams.len(),
+            self.promoted.bigrams.len(),
+            self.promoted.trigrams.len(),
+        )
+    }
+
+    /// Returns `(unigrams, bigrams, trigrams)` counts currently in volatile staging.
+    pub fn staging_counts(&self) -> (usize, usize, usize) {
+        (
+            self.staging.unigrams.len(),
+            self.staging.bigrams.len(),
+            self.staging.trigrams.len(),
+        )
+    }
+
+    /// Observes a single key against promoted/staging maps, enforcing the 3-session gate.
+    /// Returns `true` if the key is now promoted (either previously or newly promoted).
+    fn observe_key<K>(
+        promoted: &mut HashMap<K, PromotedEntry>,
+        staging: &mut HashMap<K, StagingEntry>,
+        unpromoted_rejects: &mut HashMap<K, u32>,
+        key: K,
+        current_session: u64,
+        dirty: &AtomicBool,
+    ) -> bool
+    where
+        K: Eq + std::hash::Hash + Clone,
+    {
+        if let Some(entry) = promoted.get_mut(&key) {
+            entry.count = entry.count.saturating_add(1);
+            entry.last_session = current_session;
+            dirty.store(true, Ordering::Relaxed);
+            return true;
+        }
+
+        let should_promote = {
+            let staged = staging.entry(key.clone()).or_default();
+            staged.seen_sessions.insert(current_session);
+            staged.count = staged.count.saturating_add(1);
+            staged.seen_sessions.len() >= MIN_SESSIONS_FOR_PROMOTION
+        };
+
+        if should_promote {
+            if let Some(staged) = staging.remove(&key) {
+                let prior_rejects = unpromoted_rejects.remove(&key).unwrap_or(0);
+                promoted.insert(
+                    key,
+                    PromotedEntry {
+                        count: staged.count,
+                        accepted: 0,
+                        rejected: prior_rejects,
+                        last_session: current_session,
+                    },
+                );
+                dirty.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+
+        false
+    }
+}
+
+impl Drop for LocalStyleProfile {
+    fn drop(&mut self) {
+        if self.db.is_some() && self.dirty.load(Ordering::Relaxed) {
+            if let Err(err) = self.flush() {
+                warn!(error = %err, "failed to flush style profile on drop");
+            }
+        }
+    }
+}
+
+impl StyleProfileStore for LocalStyleProfile {
+    fn record_word(&mut self, app: AppCategory, prev_words: &[String], word: &str) {
+        let Some(norm_word) = sanitize_and_normalize(word) else {
+            return;
+        };
+
+        let session = self.current_session;
+
+        // 1. Unigram
+        Self::observe_key(
+            &mut self.promoted.unigrams,
+            &mut self.staging.unigrams,
+            &mut self.staging.unpromoted_unigram_rejects,
+            (app, norm_word.clone()),
+            session,
+            &self.dirty,
+        );
+
+        // 2. Bigram & Trigram (prev_words is chronological: [..., prev2, prev1])
+        let Some(prev1_raw) = prev_words.last() else {
+            return;
+        };
+        let Some(prev1) = sanitize_and_normalize(prev1_raw) else {
+            return;
+        };
+
+        Self::observe_key(
+            &mut self.promoted.bigrams,
+            &mut self.staging.bigrams,
+            &mut self.staging.unpromoted_bigram_rejects,
+            (app, prev1.clone(), norm_word.clone()),
+            session,
+            &self.dirty,
+        );
+
+        if prev_words.len() >= 2 {
+            let prev2_raw = &prev_words[prev_words.len() - 2];
+            if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
+                Self::observe_key(
+                    &mut self.promoted.trigrams,
+                    &mut self.staging.trigrams,
+                    &mut self.staging.unpromoted_trigram_rejects,
+                    (app, prev2, prev1, norm_word),
+                    session,
+                    &self.dirty,
+                );
+            }
+        }
+    }
+
+    fn record_accepted(&mut self, app: AppCategory, prev_words: &[String], word: &str) {
+        let Some(norm_word) = sanitize_and_normalize(word) else {
+            return;
+        };
+
+        let session = self.current_session;
+
+        // Unigram: enforce 3-session promotion gate; boost accepted counter if promoted.
+        let uni_key = (app, norm_word.clone());
+        if Self::observe_key(
+            &mut self.promoted.unigrams,
+            &mut self.staging.unigrams,
+            &mut self.staging.unpromoted_unigram_rejects,
+            uni_key.clone(),
+            session,
+            &self.dirty,
+        ) {
+            if let Some(entry) = self.promoted.unigrams.get_mut(&uni_key) {
+                entry.accepted = entry.accepted.saturating_add(1);
+                entry.last_session = session;
+                self.dirty.store(true, Ordering::Relaxed);
+            }
+        }
+
+        // Bigram & Trigram
+        let Some(prev1_raw) = prev_words.last() else {
+            return;
+        };
+        let Some(prev1) = sanitize_and_normalize(prev1_raw) else {
+            return;
+        };
+
+        let bi_key = (app, prev1.clone(), norm_word.clone());
+        if Self::observe_key(
+            &mut self.promoted.bigrams,
+            &mut self.staging.bigrams,
+            &mut self.staging.unpromoted_bigram_rejects,
+            bi_key.clone(),
+            session,
+            &self.dirty,
+        ) {
+            if let Some(entry) = self.promoted.bigrams.get_mut(&bi_key) {
+                entry.accepted = entry.accepted.saturating_add(1);
+                entry.last_session = session;
+                self.dirty.store(true, Ordering::Relaxed);
+            }
+        }
+
+        if prev_words.len() >= 2 {
+            let prev2_raw = &prev_words[prev_words.len() - 2];
+            if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
+                let tri_key = (app, prev2, prev1, norm_word);
+                if Self::observe_key(
+                    &mut self.promoted.trigrams,
+                    &mut self.staging.trigrams,
+                    &mut self.staging.unpromoted_trigram_rejects,
+                    tri_key.clone(),
+                    session,
+                    &self.dirty,
+                ) {
+                    if let Some(entry) = self.promoted.trigrams.get_mut(&tri_key) {
+                        entry.accepted = entry.accepted.saturating_add(1);
+                        entry.last_session = session;
+                        self.dirty.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_rejected(&mut self, app: AppCategory, prev_words: &[String], word: &str) {
+        let Some(norm_word) = sanitize_and_normalize(word) else {
+            return;
+        };
+
+        let session = self.current_session;
+
+        // Unigram
+        let uni_key = (app, norm_word.clone());
+        if let Some(entry) = self.promoted.unigrams.get_mut(&uni_key) {
+            entry.rejected = entry.rejected.saturating_add(1);
+            entry.last_session = session;
+            self.dirty.store(true, Ordering::Relaxed);
+        } else {
+            let counter = self
+                .staging
+                .unpromoted_unigram_rejects
+                .entry(uni_key)
+                .or_insert(0);
+            *counter = counter.saturating_add(1);
+        }
+
+        // Bigram & Trigram
+        let Some(prev1_raw) = prev_words.last() else {
+            return;
+        };
+        let Some(prev1) = sanitize_and_normalize(prev1_raw) else {
+            return;
+        };
+
+        let bi_key = (app, prev1.clone(), norm_word.clone());
+        if let Some(entry) = self.promoted.bigrams.get_mut(&bi_key) {
+            entry.rejected = entry.rejected.saturating_add(1);
+            entry.last_session = session;
+            self.dirty.store(true, Ordering::Relaxed);
+        } else {
+            let counter = self
+                .staging
+                .unpromoted_bigram_rejects
+                .entry(bi_key)
+                .or_insert(0);
+            *counter = counter.saturating_add(1);
+        }
+
+        if prev_words.len() >= 2 {
+            let prev2_raw = &prev_words[prev_words.len() - 2];
+            if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
+                let tri_key = (app, prev2, prev1, norm_word);
+                if let Some(entry) = self.promoted.trigrams.get_mut(&tri_key) {
+                    entry.rejected = entry.rejected.saturating_add(1);
+                    entry.last_session = session;
+                    self.dirty.store(true, Ordering::Relaxed);
+                } else {
+                    let counter = self
+                        .staging
+                        .unpromoted_trigram_rejects
+                        .entry(tri_key)
+                        .or_insert(0);
+                    *counter = counter.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn score_boost(&self, app: AppCategory, prev_words: &[String], candidate: &str) -> f32 {
+        let Some(norm_cand) = sanitize_and_normalize(candidate) else {
+            return 0.0;
+        };
+
+        let mut total = 0.0f32;
+
+        // 1. Unigram contribution
+        let uni_key = (app, norm_cand.clone());
+        if let Some(entry) = self.promoted.unigrams.get(&uni_key) {
+            total += compute_entry_boost(entry, UNIGRAM_ORDER_WEIGHT);
+        } else if let Some(&rejects) = self.staging.unpromoted_unigram_rejects.get(&uni_key) {
+            total -= unpromoted_reject_penalty(rejects, UNIGRAM_ORDER_WEIGHT);
+        }
+
+        // 2. Bigram & Trigram contribution
+        if let Some(prev1_raw) = prev_words.last() {
+            if let Some(prev1) = sanitize_and_normalize(prev1_raw) {
+                let bi_key = (app, prev1.clone(), norm_cand.clone());
+                if let Some(entry) = self.promoted.bigrams.get(&bi_key) {
+                    total += compute_entry_boost(entry, BIGRAM_ORDER_WEIGHT);
+                } else if let Some(&rejects) = self.staging.unpromoted_bigram_rejects.get(&bi_key) {
+                    total -= unpromoted_reject_penalty(rejects, BIGRAM_ORDER_WEIGHT);
+                }
+
+                if prev_words.len() >= 2 {
+                    let prev2_raw = &prev_words[prev_words.len() - 2];
+                    if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
+                        let tri_key = (app, prev2, prev1, norm_cand);
+                        if let Some(entry) = self.promoted.trigrams.get(&tri_key) {
+                            total += compute_entry_boost(entry, TRIGRAM_ORDER_WEIGHT);
+                        } else if let Some(&rejects) =
+                            self.staging.unpromoted_trigram_rejects.get(&tri_key)
+                        {
+                            total -= unpromoted_reject_penalty(rejects, TRIGRAM_ORDER_WEIGHT);
+                        }
+                    }
+                }
+            }
+        }
+
+        total.clamp(MIN_SCORE_BOOST, MAX_SCORE_BOOST)
+    }
+
+    fn start_new_session(&mut self) {
+        self.current_session = self.current_session.saturating_add(1);
+    }
+
+    fn reset(&mut self) -> Result<(), CoreError> {
+        self.staging.clear();
+        self.promoted.clear();
+        self.current_session = 1;
+
+        if let Some(db) = self.db.as_ref() {
+            let write_txn = db
+                .begin_write()
+                .map_err(|e| StyleProfileError::Database(format!("begin reset write failed: {e}")))?;
+            {
+                let mut table = write_txn
+                    .open_table(PROFILE_TABLE)
+                    .map_err(|e| StyleProfileError::Database(format!("open table failed: {e}")))?;
+                table
+                    .remove(KEY_PROFILE_BLOB)
+                    .map_err(|e| StyleProfileError::Database(format!("remove blob failed: {e}")))?;
+            }
+            write_txn
+                .commit()
+                .map_err(|e| StyleProfileError::Database(format!("commit reset failed: {e}")))?;
+        }
+
+        self.dirty.store(false, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn export_json(&self) -> Result<String, CoreError> {
+        let mut unigrams: Vec<ExportedUnigram> = self
+            .promoted
+            .unigrams
+            .iter()
+            .map(|((app, word), e)| ExportedUnigram {
+                app: *app,
+                word: word.clone(),
+                count: e.count,
+                accepted: e.accepted,
+                rejected: e.rejected,
+                last_session: e.last_session,
+            })
+            .collect();
+        unigrams.sort_by(|a, b| (app_sort_key(a.app), &a.word).cmp(&(app_sort_key(b.app), &b.word)));
+
+        let mut bigrams: Vec<ExportedBigram> = self
+            .promoted
+            .bigrams
+            .iter()
+            .map(|((app, prev, word), e)| ExportedBigram {
+                app: *app,
+                prev: prev.clone(),
+                word: word.clone(),
+                count: e.count,
+                accepted: e.accepted,
+                rejected: e.rejected,
+                last_session: e.last_session,
+            })
+            .collect();
+        bigrams.sort_by(|a, b| {
+            (app_sort_key(a.app), &a.prev, &a.word).cmp(&(app_sort_key(b.app), &b.prev, &b.word))
+        });
+
+        let mut trigrams: Vec<ExportedTrigram> = self
+            .promoted
+            .trigrams
+            .iter()
+            .map(|((app, prev2, prev1, word), e)| ExportedTrigram {
+                app: *app,
+                prev2: prev2.clone(),
+                prev1: prev1.clone(),
+                word: word.clone(),
+                count: e.count,
+                accepted: e.accepted,
+                rejected: e.rejected,
+                last_session: e.last_session,
+            })
+            .collect();
+        trigrams.sort_by(|a, b| {
+            (app_sort_key(a.app), &a.prev2, &a.prev1, &a.word).cmp(&(
+                app_sort_key(b.app),
+                &b.prev2,
+                &b.prev1,
+                &b.word,
+            ))
+        });
+
+        let exported = ExportedProfile {
+            schema_version: PROFILE_SCHEMA_VERSION,
+            current_session: self.current_session,
+            unigrams,
+            bigrams,
+            trigrams,
+        };
+
+        serde_json::to_string_pretty(&exported)
+            .map_err(|e| StyleProfileError::Serialization(format!("json export failed: {e}")).into())
+    }
+}
+
+/// Filters raw token via PII/secret detector BEFORE Turkish normalization.
+#[inline]
+fn sanitize_and_normalize(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || pii::is_sensitive_or_pii(trimmed) {
+        return None;
+    }
+    let normalized = normalize_token(trimmed);
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// Turkish-safe normalization: apostrophe unification + strict Turkish lowercase (`I -> ı`, `İ -> i`).
+#[inline]
+fn normalize_token(token: &str) -> String {
+    let unified = normalize_apostrophes(token);
+    tr_to_lowercase(&unified)
+}
+
+/// Computes smooth, acceptance/rejection-weighted reranking boost for a promoted entry.
+#[inline]
+fn compute_entry_boost(entry: &PromotedEntry, order_weight: f32) -> f32 {
+    let freq_term = (entry.count as f32).ln_1p() * 0.25;
+    let accept_term = (entry.accepted as f32).ln_1p() * 0.40;
+    let positive_base = freq_term + accept_term;
+
+    if entry.rejected == 0 {
+        return positive_base * order_weight;
+    }
+
+    let a = entry.accepted as f32;
+    let r = entry.rejected as f32;
+    // Smooth acceptance ratio in (0, 1]: approaches 1 when accepted >> rejected, 0 when rejected >> accepted.
+    let accept_ratio = (a + 1.0) / (a + r + 1.0);
+    let dampened_positive = positive_base * accept_ratio;
+    let reject_penalty = r.ln_1p() * 0.55 * (1.0 - accept_ratio);
+
+    (dampened_positive - reject_penalty) * order_weight
+}
+
+#[inline]
+fn unpromoted_reject_penalty(rejects: u32, order_weight: f32) -> f32 {
+    (rejects as f32).ln_1p() * 0.35 * order_weight
+}
+
+#[inline]
+fn app_sort_key(app: AppCategory) -> u8 {
+    match app {
+        AppCategory::General => 0,
+        AppCategory::Chat => 1,
+        AppCategory::Email => 2,
+        AppCategory::Docs => 3,
+        AppCategory::Tech => 4,
+    }
+}
+
+fn load_persisted_blob(db: &Database) -> Result<Option<PersistedProfile>, CoreError> {
+    let read_txn = db
+        .begin_read()
+        .map_err(|e| StyleProfileError::Database(format!("begin read failed: {e}")))?;
+    let table = match read_txn.open_table(PROFILE_TABLE) {
+        Ok(table) => table,
+        Err(TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => {
+            return Err(StyleProfileError::Database(format!("open read table failed: {e}")).into())
+        }
+    };
+
+    let Some(guard) = table
+        .get(KEY_PROFILE_BLOB)
+        .map_err(|e| StyleProfileError::Database(format!("read blob failed: {e}")))?
+    else {
+        return Ok(None);
+    };
+
+    let decrypted = dpapi::unprotect(guard.value())?;
+    let persisted: PersistedProfile = bincode::deserialize(&decrypted).map_err(|e| {
+        StyleProfileError::Serialization(format!("bincode deserialize failed: {e}"))
+    })?;
+
+    if persisted.schema_version != PROFILE_SCHEMA_VERSION {
+        return Err(CoreError::InvalidFormat(format!(
+            "unsupported style profile schema version: {}",
+            persisted.schema_version
+        )));
+    }
+
+    Ok(Some(persisted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn promote_word(
+        profile: &mut LocalStyleProfile,
+        app: AppCategory,
+        prev: &[String],
+        word: &str,
+    ) {
+        profile.record_word(app, prev, word);
+        profile.start_new_session();
+        profile.record_word(app, prev, word);
+        profile.start_new_session();
+        profile.record_word(app, prev, word);
+    }
+
+    #[test]
+    fn three_session_promotion_gate_and_encrypted_persistence() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("profile.redb");
+
+        let word = "görüşürüz";
+        let prev = vec!["yarın".to_string(), "İstanbul'da".to_string()];
+
+        {
+            let mut profile = LocalStyleProfile::open(&db_path).expect("open new profile");
+
+            // Session 1 (even repeated multiple times in same session -> NOT promoted)
+            profile.record_word(AppCategory::Chat, &prev, word);
+            profile.record_word(AppCategory::Chat, &prev, word);
+            assert!(profile.is_staged_word(AppCategory::Chat, word));
+            assert!(!profile.is_persisted_word(AppCategory::Chat, word));
+            assert_eq!(profile.score_boost(AppCategory::Chat, &prev, word), 0.0);
+
+            // Session 2 -> still NOT promoted
+            profile.start_new_session();
+            profile.record_word(AppCategory::Chat, &prev, word);
+            assert!(profile.is_staged_word(AppCategory::Chat, word));
+            assert!(!profile.is_persisted_word(AppCategory::Chat, word));
+            assert_eq!(profile.score_boost(AppCategory::Chat, &prev, word), 0.0);
+
+            // Flush before session 3: volatile staging must NOT be persisted
+            profile.flush().expect("flush before promotion");
+
+            // Session 3 -> PROMOTED!
+            profile.start_new_session();
+            profile.record_word(AppCategory::Chat, &prev, word);
+            assert!(!profile.is_staged_word(AppCategory::Chat, word));
+            assert!(profile.is_persisted_word(AppCategory::Chat, word));
+            assert!(profile.is_persisted_bigram(AppCategory::Chat, "İstanbul'da", word));
+            assert!(profile.is_persisted_trigram(
+                AppCategory::Chat,
+                "yarın",
+                "İstanbul'da",
+                word
+            ));
+
+            let boost = profile.score_boost(AppCategory::Chat, &prev, word);
+            assert!(boost > 0.0, "expected positive boost after promotion, got {boost}");
+
+            // Trigram + bigram + unigram context boost must beat bare unigram boost
+            let unigram_only_boost = profile.score_boost(AppCategory::Chat, &[], word);
+            assert!(boost > unigram_only_boost);
+
+            profile.flush().expect("flush after promotion");
+        }
+
+        // Verify raw redb bytes on disk contain ZERO plaintext Turkish words
+        let raw_bytes = std::fs::read(&db_path).expect("read raw redb file");
+        for needle in ["görüşürüz", "istanbul'da", "İstanbul", "yarın"] {
+            let needle_bytes = needle.as_bytes();
+            assert!(
+                !raw_bytes.windows(needle_bytes.len()).any(|w| w == needle_bytes),
+                "raw redb file leaked plaintext token '{needle}' on disk!"
+            );
+        }
+
+        // Reload from encrypted redb and verify promoted entries & score_boost survive
+        {
+            let reloaded = LocalStyleProfile::open(&db_path).expect("reopen profile");
+            assert!(reloaded.is_persisted_word(AppCategory::Chat, "GÖRÜŞÜRÜZ"));
+            assert!(reloaded.is_persisted_bigram(AppCategory::Chat, "istanbul'da", word));
+            assert!(reloaded.is_persisted_trigram(
+                AppCategory::Chat,
+                "YARIN",
+                "İSTANBUL'DA",
+                word
+            ));
+            assert!(reloaded.score_boost(AppCategory::Chat, &prev, word) > 0.0);
+        }
+    }
+
+    #[test]
+    fn pii_never_enters_staging_or_persistent_store() {
+        let mut profile = LocalStyleProfile::in_memory().expect("in-memory profile");
+        let sensitive_tokens = [
+            "10000000146",                      // valid TCKN
+            "12345678901",                      // 11-digit numeric
+            "TR330006100519786457841326",       // valid TR IBAN
+            "4532-0151-1283-0366",              // Luhn card
+            "sk-proj-secret1234567890",         // API key
+            "k9J2mP4qR7sT1vW5xY8zB3cD6fG0hL9n", // high-entropy 32-char token
+            "849201",                           // OTP
+            "https://gizli.example.com/token",  // URL
+            "user@example.com",                 // email
+            "P@ssw0rd!",                        // mixed password
+        ];
+
+        for token in sensitive_tokens {
+            promote_word(&mut profile, AppCategory::General, &[], token);
+            assert!(
+                !profile.is_staged_word(AppCategory::General, token),
+                "PII token '{token}' leaked into staging"
+            );
+            assert!(
+                !profile.is_persisted_word(AppCategory::General, token),
+                "PII token '{token}' leaked into promoted store"
+            );
+            assert_eq!(profile.score_boost(AppCategory::General, &[], token), 0.0);
+        }
+
+        // Also ensure sensitive prev_words do not leak into bigram/trigram keys
+        let sensitive_prev = vec!["10000000146".to_string()];
+        promote_word(&mut profile, AppCategory::General, &sensitive_prev, "numaram");
+        assert!(profile.is_persisted_word(AppCategory::General, "numaram"));
+        let (_, bigrams, trigrams) = profile.promoted_counts();
+        assert_eq!(bigrams, 0);
+        assert_eq!(trigrams, 0);
+
+        let exported = profile.export_json().expect("export json");
+        assert!(!exported.contains("10000000146"));
+        assert!(!exported.contains("TR330006100519786457841326"));
+        assert!(!exported.contains("sk-proj-"));
+    }
+
+    #[test]
+    fn app_category_isolation_and_turkish_case_folding() {
+        let mut profile = LocalStyleProfile::in_memory().expect("in-memory");
+
+        // Promote Turkish dotted/dotless-I words in Chat only
+        promote_word(&mut profile, AppCategory::Chat, &[], "IŞIK");
+        promote_word(&mut profile, AppCategory::Chat, &[], "İSTANBUL");
+
+        // Turkish casing must match ışık (not isik) and istanbul (not ıstanbul)
+        assert!(profile.is_persisted_word(AppCategory::Chat, "ışık"));
+        assert!(!profile.is_persisted_word(AppCategory::Chat, "isik"));
+        assert!(profile.is_persisted_word(AppCategory::Chat, "istanbul"));
+
+        // Chat entries must NOT bleed into Email, Docs, General, or Tech
+        assert!(profile.score_boost(AppCategory::Chat, &[], "ışık") > 0.0);
+        assert_eq!(profile.score_boost(AppCategory::Email, &[], "ışık"), 0.0);
+        assert_eq!(profile.score_boost(AppCategory::Docs, &[], "ışık"), 0.0);
+        assert_eq!(profile.score_boost(AppCategory::General, &[], "ışık"), 0.0);
+        assert_eq!(profile.score_boost(AppCategory::Tech, &[], "ışık"), 0.0);
+
+        assert!(!profile.is_persisted_word(AppCategory::Email, "ışık"));
+
+        // Promote formal closing in Email only
+        promote_word(&mut profile, AppCategory::Email, &[], "saygılarımla");
+        assert!(profile.score_boost(AppCategory::Email, &[], "saygılarımla") > 0.0);
+        assert_eq!(profile.score_boost(AppCategory::Chat, &[], "saygılarımla"), 0.0);
+    }
+
+    #[test]
+    fn accept_and_reject_weight_adaptation() {
+        let mut profile = LocalStyleProfile::in_memory().expect("in-memory");
+        let prev = vec!["teşekkür".to_string()];
+        promote_word(&mut profile, AppCategory::Email, &prev, "ederim");
+
+        let base = profile.score_boost(AppCategory::Email, &prev, "ederim");
+        assert!(base > 0.0);
+
+        // Accepting increases boost smoothly
+        profile.record_accepted(AppCategory::Email, &prev, "ederim");
+        let after_one_accept = profile.score_boost(AppCategory::Email, &prev, "ederim");
+        assert!(after_one_accept > base);
+
+        profile.record_accepted(AppCategory::Email, &prev, "ederim");
+        let after_two_accepts = profile.score_boost(AppCategory::Email, &prev, "ederim");
+        assert!(after_two_accepts > after_one_accept);
+
+        // Repeated rejections dampen smoothly and eventually turn negative
+        profile.record_rejected(AppCategory::Email, &prev, "ederim");
+        let after_one_reject = profile.score_boost(AppCategory::Email, &prev, "ederim");
+        assert!(after_one_reject < after_two_accepts);
+
+        for _ in 0..8 {
+            profile.record_rejected(AppCategory::Email, &prev, "ederim");
+        }
+        let after_many_rejects = profile.score_boost(AppCategory::Email, &prev, "ederim");
+        assert!(
+            after_many_rejects < 0.0,
+            "expected negative boost after repeated rejections, got {after_many_rejects}"
+        );
+
+        // Rejecting an unpromoted base-lexicon word dampens it without persisting it
+        profile.record_rejected(AppCategory::Chat, &[], "selamlar");
+        assert!(!profile.is_persisted_word(AppCategory::Chat, "selamlar"));
+        assert!(profile.score_boost(AppCategory::Chat, &[], "selamlar") < 0.0);
+    }
+
+    #[test]
+    fn reset_and_export_json() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("reset_test.redb");
+
+        {
+            let mut profile = LocalStyleProfile::open(&db_path).expect("open");
+            promote_word(&mut profile, AppCategory::Tech, &["rust".into()], "derleyici");
+            profile.record_word(AppCategory::Tech, &[], "gecici"); // session 3 only -> staged
+
+            let json = profile.export_json().expect("export json");
+            let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+            assert_eq!(parsed["unigrams"].as_array().unwrap().len(), 1);
+            assert_eq!(parsed["unigrams"][0]["word"], "derleyici");
+            assert_eq!(parsed["bigrams"].as_array().unwrap().len(), 1);
+            // Staged word must not appear in export_json
+            assert!(!json.contains("gecici"));
+
+            profile.flush().expect("flush");
+            profile.reset().expect("reset");
+
+            assert!(!profile.is_persisted_word(AppCategory::Tech, "derleyici"));
+            assert_eq!(profile.promoted_counts(), (0, 0, 0));
+            assert_eq!(profile.staging_counts(), (0, 0, 0));
+            assert_eq!(profile.score_boost(AppCategory::Tech, &[], "derleyici"), 0.0);
+
+            let empty_json = profile.export_json().expect("export after reset");
+            let parsed_empty: serde_json::Value =
+                serde_json::from_str(&empty_json).expect("valid json");
+            assert!(parsed_empty["unigrams"].as_array().unwrap().is_empty());
+        }
+
+        // Reopen after reset: disk blob must also be cleared
+        let reopened = LocalStyleProfile::open(&db_path).expect("reopen after reset");
+        assert_eq!(reopened.promoted_counts(), (0, 0, 0));
+        assert!(!reopened.is_persisted_word(AppCategory::Tech, "derleyici"));
+    }
+
+    #[test]
+    fn staging_is_volatile_and_drop_auto_flushes_promoted_entries() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("auto_flush.redb");
+
+        {
+            let mut profile = LocalStyleProfile::open(&db_path).expect("open");
+
+            // Seen only in sessions 1 & 2 -> remains volatile staging
+            profile.record_word(AppCategory::Docs, &[], "taslak");
+            profile.start_new_session();
+            profile.record_word(AppCategory::Docs, &[], "taslak");
+            assert!(profile.is_staged_word(AppCategory::Docs, "taslak"));
+            assert!(!profile.is_persisted_word(AppCategory::Docs, "taslak"));
+
+            // Promoted across 3 sessions, then dropped WITHOUT explicit flush()
+            promote_word(&mut profile, AppCategory::Docs, &[], "belge");
+            assert!(profile.is_persisted_word(AppCategory::Docs, "belge"));
+        }
+
+        let reopened = LocalStyleProfile::open(&db_path).expect("reopen");
+        assert!(reopened.is_persisted_word(AppCategory::Docs, "belge"));
+        assert!(!reopened.is_persisted_word(AppCategory::Docs, "taslak"));
+        assert!(!reopened.is_staged_word(AppCategory::Docs, "taslak"));
+    }
+
+    #[test]
+    fn record_accepted_respects_three_session_gate() {
+        let mut profile = LocalStyleProfile::in_memory().expect("in-memory");
+
+        profile.record_accepted(AppCategory::Chat, &[], "eyvallah");
+        assert!(!profile.is_persisted_word(AppCategory::Chat, "eyvallah"));
+        assert_eq!(profile.score_boost(AppCategory::Chat, &[], "eyvallah"), 0.0);
+
+        profile.start_new_session();
+        profile.record_accepted(AppCategory::Chat, &[], "eyvallah");
+        assert!(!profile.is_persisted_word(AppCategory::Chat, "eyvallah"));
+        assert_eq!(profile.score_boost(AppCategory::Chat, &[], "eyvallah"), 0.0);
+
+        profile.start_new_session();
+        profile.record_accepted(AppCategory::Chat, &[], "eyvallah");
+        assert!(profile.is_persisted_word(AppCategory::Chat, "eyvallah"));
+        assert!(profile.score_boost(AppCategory::Chat, &[], "eyvallah") > 0.0);
+    }
+
+    #[test]
+    fn score_boost_lookup_is_fast() {
+        let mut profile = LocalStyleProfile::in_memory().expect("in-memory");
+        let prev = vec!["yarın".to_string(), "sabah".to_string()];
+        promote_word(&mut profile, AppCategory::General, &prev, "toplantı");
+
+        let start = std::time::Instant::now();
+        let mut acc = 0.0f32;
+        for _ in 0..1_000 {
+            acc += profile.score_boost(AppCategory::General, &prev, "toplantı");
+        }
+        let elapsed = start.elapsed();
+        assert!(acc > 0.0);
+        // 1,000 lookups should comfortably finish well under 100ms (<0.1ms per lookup)
+        assert!(
+            elapsed.as_millis() < 100,
+            "1000 score_boost calls took {:?} (expected <100ms)",
+            elapsed
+        );
+    }
+}

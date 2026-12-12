@@ -1,0 +1,863 @@
+//! Pure-Rust local Turkish Embedding RAG engine powered by TÜBİTAK BİLGEM `Bilge-embedding-1B`
+//! running out-of-process via `llama-server.exe --embedding`.
+//!
+//! Zero C++/Python/ONNX dependencies: communicates over localhost HTTP/1.1 (`std::net::TcpStream`),
+//! caches L2-normalized note vectors on disk, and injects the top matching personal note snippets
+//! into `Kumru-2B-Base`'s prompt context.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use core_types::{tr_to_lowercase, CoreError};
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info, warn};
+
+use crate::server::{allocate_free_local_port, CREATE_NO_WINDOW_FLAG, DEFAULT_LLAMA_SERVER_PATH};
+
+/// Default path to the quantized TÜBİTAK BİLGEM `Bilge-embedding-1B` GGUF model.
+pub const DEFAULT_EMBEDDING_MODEL_PATH: &str = "./artifacts/llm/bilge-embedding-1b-Q4_K_M.gguf";
+
+/// Minimum cosine similarity required for a personal note to be injected into Kumru's prompt.
+pub const DEFAULT_RAG_MIN_SIMILARITY: f32 = 0.38;
+
+/// Maximum time budget (ms) for a single live query embedding call before gracefully skipping RAG.
+pub const DEFAULT_RAG_QUERY_TIMEOUT_MS: u64 = 90;
+
+/// A personal memory document to be indexed by the Turkish Embedding RAG engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RagDocument {
+    pub id: u64,
+    pub title: String,
+    pub category: String,
+    pub content: String,
+}
+
+impl RagDocument {
+    /// Canonical text representation fed into `Bilge-embedding-1B`.
+    #[must_use]
+    pub fn embedding_text(&self) -> String {
+        format!("{}: {}", self.title.trim(), self.content.trim())
+    }
+
+    /// Lightweight content fingerprint to avoid re-embedding unchanged notes.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        // Deterministic 64-bit FNV-1a hash
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in self
+            .title
+            .as_bytes()
+            .iter()
+            .chain(b"\0")
+            .chain(self.category.as_bytes())
+            .chain(b"\0")
+            .chain(self.content.as_bytes())
+        {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+}
+
+/// Ranked RAG retrieval hit returned by [`TurkishRagEngine`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RagMatch {
+    pub id: u64,
+    pub title: String,
+    pub snippet: String,
+    pub score: f32,
+}
+
+/// Live status snapshot exposed to the management dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RagStatusSnapshot {
+    pub enabled: bool,
+    pub healthy: bool,
+    pub model_label: String,
+    pub indexed_count: usize,
+    pub total_count: usize,
+}
+
+/// Configuration for the out-of-process `llama-server.exe --embedding` daemon.
+#[derive(Debug, Clone)]
+pub struct EmbeddingServerConfig {
+    pub server_path: PathBuf,
+    pub model_path: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub n_gpu_layers: i32,
+    pub ctx_size: u32,
+    pub startup_timeout: Duration,
+    pub vector_cache_path: PathBuf,
+}
+
+impl Default for EmbeddingServerConfig {
+    fn default() -> Self {
+        let vector_cache_path = if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let mut p = PathBuf::from(local);
+            p.push("TrAutocomplete");
+            p.push("bilge_note_vectors.json");
+            p
+        } else {
+            PathBuf::from("./artifacts/bilge_note_vectors.json")
+        };
+
+        Self {
+            server_path: PathBuf::from(DEFAULT_LLAMA_SERVER_PATH),
+            model_path: PathBuf::from(DEFAULT_EMBEDDING_MODEL_PATH),
+            host: "127.0.0.1".to_string(),
+            port: allocate_free_local_port().unwrap_or(18089),
+            n_gpu_layers: 99,
+            ctx_size: 512,
+            startup_timeout: Duration::from_secs(20),
+            vector_cache_path,
+        }
+    }
+}
+
+/// Pure-Rust localhost HTTP/1.1 client for `llama-server --embedding`.
+#[derive(Debug, Clone)]
+pub struct LlamaEmbeddingClient {
+    host: String,
+    port: u16,
+}
+
+impl LlamaEmbeddingClient {
+    #[must_use]
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+        }
+    }
+
+    #[must_use]
+    pub fn check_health(&self, timeout: Duration) -> bool {
+        let Ok((status, _)) = self.http_request("GET", "/health", "", timeout) else {
+            return false;
+        };
+        status == 200
+    }
+
+    /// Computes an L2-normalized embedding vector for `text` via `POST /embedding`.
+    pub fn embed(&self, text: &str, timeout: Duration) -> Result<Vec<f32>, CoreError> {
+        let body = serde_json::json!({ "content": text }).to_string();
+        let (status, resp_body) = self.http_request("POST", "/embedding", &body, timeout)?;
+        if status != 200 {
+            return Err(CoreError::InvalidFormat(format!(
+                "Bilge /embedding HTTP {status}: {}",
+                resp_body.chars().take(160).collect::<String>()
+            )));
+        }
+        let mut vec = parse_embedding_response(&resp_body)?;
+        l2_normalize(&mut vec);
+        Ok(vec)
+    }
+
+    fn http_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+        timeout: Duration,
+    ) -> Result<(u16, String), CoreError> {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.port);
+        let mut stream = TcpStream::connect_timeout(&addr, timeout)
+            .map_err(|e| CoreError::InvalidFormat(format!("Bilge connect error: {e}")))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+
+        let req = if body.is_empty() {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
+                self.host, self.port
+            )
+        } else {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                self.host,
+                self.port,
+                body.len()
+            )
+        };
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| CoreError::InvalidFormat(format!("Bilge write error: {e}")))?;
+
+        let mut raw = Vec::with_capacity(8192);
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| CoreError::InvalidFormat(format!("Bilge read error: {e}")))?;
+        let raw_str = String::from_utf8_lossy(&raw);
+        let Some((head, resp_body)) = raw_str.split_once("\r\n\r\n") else {
+            return Err(CoreError::InvalidFormat("Malformed HTTP response from Bilge".into()));
+        };
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(500);
+        Ok((status, resp_body.to_string()))
+    }
+}
+
+/// Parses both modern `llama.cpp` (`[{"index":0,"embedding":[[...]]}]`) and legacy
+/// (`{"embedding":[...]}`) JSON responses from `POST /embedding`.
+pub fn parse_embedding_response(json_str: &str) -> Result<Vec<f32>, CoreError> {
+    let val: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| CoreError::InvalidFormat(format!("Invalid Bilge embedding JSON: {e}")))?;
+
+    // Format 1: [{"index": 0, "embedding": [[f32, ...]]}] or [{"embedding": [f32, ...]}]
+    if let Some(arr) = val.as_array() {
+        if let Some(first) = arr.first() {
+            if let Some(emb) = first.get("embedding") {
+                if let Some(vec) = extract_f32_vec(emb) {
+                    return Ok(vec);
+                }
+            }
+        }
+    }
+
+    // Format 2: {"embedding": [f32, ...]} or {"embedding": [[f32, ...]]}
+    if let Some(emb) = val.get("embedding") {
+        if let Some(vec) = extract_f32_vec(emb) {
+            return Ok(vec);
+        }
+    }
+
+    // Format 3: OpenAI-compatible {"data": [{"embedding": [f32, ...]}]}
+    if let Some(emb) = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .and_then(|a| a.first())
+        .and_then(|item| item.get("embedding"))
+    {
+        if let Some(vec) = extract_f32_vec(emb) {
+            return Ok(vec);
+        }
+    }
+
+    Err(CoreError::InvalidFormat(
+        "Unrecognized embedding vector format from llama-server".into(),
+    ))
+}
+
+fn extract_f32_vec(val: &serde_json::Value) -> Option<Vec<f32>> {
+    let arr = val.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    if let Some(inner) = arr.first().and_then(|v| v.as_array()) {
+        let out: Vec<f32> = inner
+            .iter()
+            .filter_map(|x| x.as_f64().map(|f| f as f32))
+            .collect();
+        return (!out.is_empty()).then_some(out);
+    }
+    let out: Vec<f32> = arr
+        .iter()
+        .filter_map(|x| x.as_f64().map(|f| f as f32))
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Normalizes `v` in-place to unit L2 norm.
+pub fn l2_normalize(v: &mut [f32]) {
+    let norm_sq: f32 = v.iter().map(|x| x * x).sum();
+    if norm_sq > 1e-12 {
+        let inv = norm_sq.sqrt().recip();
+        for x in v.iter_mut() {
+            *x *= inv;
+        }
+    }
+}
+
+/// Computes cosine similarity between two equal-length vectors (assuming L2-normalized or raw).
+#[must_use]
+pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    let mut dot = 0.0f32;
+    let mut na = 0.0f32;
+    let mut nb = 0.0f32;
+    for (x, y) in a.iter().zip(b.iter()) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    let denom = (na * nb).sqrt();
+    if denom <= 1e-12 {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
+}
+
+struct EmbeddingServerProcess {
+    config: EmbeddingServerConfig,
+    child: Option<Child>,
+    client: LlamaEmbeddingClient,
+    last_spawn_attempt: Option<Instant>,
+}
+
+impl EmbeddingServerProcess {
+    fn new(config: EmbeddingServerConfig) -> Self {
+        let client = LlamaEmbeddingClient::new(config.host.clone(), config.port);
+        Self {
+            config,
+            child: None,
+            client,
+            last_spawn_attempt: None,
+        }
+    }
+
+    fn is_available_on_disk(&self) -> bool {
+        self.config.server_path.is_file() && self.config.model_path.is_file()
+    }
+
+    fn ensure_healthy(&mut self) -> bool {
+        if !self.is_available_on_disk() {
+            return false;
+        }
+        if let Some(ref mut child) = self.child {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                self.child = None;
+            } else if self.client.check_health(Duration::from_millis(120)) {
+                return true;
+            }
+        }
+
+        if let Some(last) = self.last_spawn_attempt {
+            if last.elapsed() < Duration::from_secs(5) {
+                return self.client.check_health(Duration::from_millis(120));
+            }
+        }
+        self.last_spawn_attempt = Some(Instant::now());
+
+        let mut cmd = Command::new(&self.config.server_path);
+        cmd.arg("-m")
+            .arg(&self.config.model_path)
+            .arg("--embedding")
+            .arg("--pooling")
+            .arg("mean")
+            .arg("-c")
+            .arg(self.config.ctx_size.to_string())
+            .arg("-ngl")
+            .arg(self.config.n_gpu_layers.to_string())
+            .arg("--host")
+            .arg(&self.config.host)
+            .arg("--port")
+            .arg(self.config.port.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+        }
+
+        match cmd.spawn() {
+            Ok(child) => {
+                info!(
+                    model = %self.config.model_path.display(),
+                    port = self.config.port,
+                    "Spawned Bilge-embedding-1B llama-server (--embedding)"
+                );
+                self.child = Some(child);
+                let deadline = Instant::now() + self.config.startup_timeout;
+                while Instant::now() < deadline {
+                    if self.client.check_health(Duration::from_millis(200)) {
+                        info!(port = self.config.port, "Bilge-embedding-1B server is healthy");
+                        return true;
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+                warn!("Bilge-embedding-1B server did not become healthy before timeout");
+                false
+            }
+            Err(err) => {
+                warn!(error = %err, "Failed to spawn Bilge-embedding-1B llama-server");
+                false
+            }
+        }
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for EmbeddingServerProcess {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedVectorEntry {
+    fingerprint: u64,
+    vector: Vec<f32>,
+}
+
+#[derive(Debug, Default)]
+struct RagStoreInner {
+    docs: Vec<RagDocument>,
+    vectors: HashMap<u64, CachedVectorEntry>,
+}
+
+enum RagCmd {
+    SyncDocs,
+    Shutdown,
+}
+
+/// Thread-safe Turkish Embedding RAG engine combining TÜBİTAK BİLGEM `Bilge-embedding-1B`
+/// with disk-cached personal note vectors and a Turkish lexical fallback.
+pub struct TurkishRagEngine {
+    enabled: bool,
+    model_label: String,
+    healthy: Arc<AtomicBool>,
+    client: LlamaEmbeddingClient,
+    inner: Arc<Mutex<RagStoreInner>>,
+    cmd_tx: Sender<RagCmd>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl TurkishRagEngine {
+    /// Spawns the managed `Bilge-embedding-1B` background indexing worker (non-blocking startup).
+    pub fn start(config: EmbeddingServerConfig, initial_docs: Vec<RagDocument>) -> Arc<Self> {
+        let client = LlamaEmbeddingClient::new(config.host.clone(), config.port);
+        let healthy = Arc::new(AtomicBool::new(false));
+
+        let cached_vectors = load_vector_cache(&config.vector_cache_path);
+        let inner = Arc::new(Mutex::new(RagStoreInner {
+            docs: initial_docs.clone(),
+            vectors: cached_vectors,
+        }));
+
+        let (cmd_tx, cmd_rx) = unbounded::<RagCmd>();
+        let worker_healthy = Arc::clone(&healthy);
+        let worker_inner = Arc::clone(&inner);
+        let cache_path = config.vector_cache_path.clone();
+
+        let handle = thread::Builder::new()
+            .name("tr-autocomplete-bilge-rag".to_string())
+            .spawn(move || {
+                run_rag_worker(config, cache_path, worker_healthy, worker_inner, cmd_rx);
+            })
+            .ok();
+
+        if !initial_docs.is_empty() {
+            let _ = cmd_tx.send(RagCmd::SyncDocs);
+        }
+
+        Arc::new(Self {
+            enabled: true,
+            model_label: "Bilge-embedding-1B".to_string(),
+            healthy,
+            client,
+            inner,
+            cmd_tx,
+            worker: Mutex::new(handle),
+        })
+    }
+
+    /// Creates an in-memory RAG engine with precomputed vectors (for deterministic unit tests).
+    #[cfg(test)]
+    pub fn from_in_memory_for_test(
+        docs: Vec<RagDocument>,
+        vectors: HashMap<u64, Vec<f32>>,
+    ) -> Arc<Self> {
+        let mut map = HashMap::new();
+        for d in &docs {
+            if let Some(v) = vectors.get(&d.id) {
+                let mut norm = v.clone();
+                l2_normalize(&mut norm);
+                map.insert(
+                    d.id,
+                    CachedVectorEntry {
+                        fingerprint: d.fingerprint(),
+                        vector: norm,
+                    },
+                );
+            }
+        }
+        let (cmd_tx, _rx) = unbounded();
+        Arc::new(Self {
+            enabled: true,
+            model_label: "Bilge-embedding-1B".to_string(),
+            healthy: Arc::new(AtomicBool::new(false)),
+            client: LlamaEmbeddingClient::new("127.0.0.1", 0),
+            inner: Arc::new(Mutex::new(RagStoreInner { docs, vectors: map })),
+            cmd_tx,
+            worker: Mutex::new(None),
+        })
+    }
+
+    /// Updates the personal documents list and triggers background embedding indexing.
+    pub fn sync_documents(&self, docs: Vec<RagDocument>) {
+        if let Ok(mut g) = self.inner.lock() {
+            let valid_ids: HashSet<u64> = docs.iter().map(|d| d.id).collect();
+            g.vectors.retain(|id, _| valid_ids.contains(id));
+            g.docs = docs;
+        }
+        let _ = self.cmd_tx.send(RagCmd::SyncDocs);
+    }
+
+    /// Returns live RAG status for the dashboard UI.
+    #[must_use]
+    pub fn status(&self) -> RagStatusSnapshot {
+        let (total_count, indexed_count) = self
+            .inner
+            .lock()
+            .map(|g| {
+                let indexed = g
+                    .docs
+                    .iter()
+                    .filter(|d| {
+                        g.vectors
+                            .get(&d.id)
+                            .is_some_and(|v| v.fingerprint == d.fingerprint())
+                    })
+                    .count();
+                (g.docs.len(), indexed)
+            })
+            .unwrap_or((0, 0));
+
+        RagStatusSnapshot {
+            enabled: self.enabled,
+            healthy: self.healthy.load(Ordering::Acquire),
+            model_label: self.model_label.clone(),
+            indexed_count,
+            total_count,
+        }
+    }
+
+    /// Retrieves top-K matching personal note snippets for `query` and formats them as a compact
+    /// context prefix for `Kumru-2B-Base`.
+    #[must_use]
+    pub fn retrieve_context(&self, query: &str, top_k: usize, max_chars: usize) -> Option<String> {
+        let trimmed = query.trim();
+        if trimmed.chars().count() < 4 || top_k == 0 {
+            return None;
+        }
+
+        // Fast check: skip HTTP call if user has zero personal notes.
+        let has_docs = self
+            .inner
+            .lock()
+            .map(|g| !g.docs.is_empty())
+            .unwrap_or(false);
+        if !has_docs {
+            return None;
+        }
+
+        let query_vec = if self.healthy.load(Ordering::Acquire) {
+            self.client
+                .embed(trimmed, Duration::from_millis(DEFAULT_RAG_QUERY_TIMEOUT_MS))
+                .ok()
+        } else {
+            None
+        };
+
+        let matches = self.rank_documents(trimmed, query_vec.as_deref(), top_k);
+        if matches.is_empty() {
+            return None;
+        }
+
+        let mut out = String::new();
+        for m in matches {
+            let line = format!("{}: {}\n", m.title, m.snippet);
+            if out.chars().count() + line.chars().count() > max_chars && !out.is_empty() {
+                break;
+            }
+            out.push_str(&line);
+        }
+
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Ranks indexed notes by cosine similarity (when `query_vec` is available) or Turkish
+    /// lexical token overlap fallback.
+    #[must_use]
+    pub fn rank_documents(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        top_k: usize,
+    ) -> Vec<RagMatch> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+
+        let mut scored: Vec<RagMatch> = Vec::new();
+
+        if let Some(qvec) = query_vec {
+            for doc in &guard.docs {
+                if let Some(entry) = guard.vectors.get(&doc.id) {
+                    if entry.fingerprint == doc.fingerprint() {
+                        let sim = cosine_similarity(qvec, &entry.vector);
+                        if sim >= DEFAULT_RAG_MIN_SIMILARITY {
+                            scored.push(RagMatch {
+                                id: doc.id,
+                                title: doc.title.clone(),
+                                snippet: truncate_snippet(&doc.content, 160),
+                                score: sim,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback to Turkish-aware lexical overlap if neural embeddings aren't ready yet.
+        if scored.is_empty() {
+            let q_tokens = tokenize_turkish(query);
+            if !q_tokens.is_empty() {
+                for doc in &guard.docs {
+                    let d_tokens = tokenize_turkish(&doc.embedding_text());
+                    if d_tokens.is_empty() {
+                        continue;
+                    }
+                    let hits = q_tokens
+                        .iter()
+                        .filter(|qt| {
+                            d_tokens
+                                .iter()
+                                .any(|dt| dt == *qt || (qt.len() >= 4 && dt.starts_with(qt.as_str())))
+                        })
+                        .count();
+                    if hits > 0 {
+                        let score = (hits as f32) / (q_tokens.len().max(1) as f32);
+                        if score >= 0.34 {
+                            scored.push(RagMatch {
+                                id: doc.id,
+                                title: doc.title.clone(),
+                                snippet: truncate_snippet(&doc.content, 160),
+                                score,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        scored.sort_by(|a, b| b.score.total_cmp(&a.score));
+        scored.truncate(top_k);
+        scored
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.cmd_tx.send(RagCmd::Shutdown);
+        if let Ok(mut guard) = self.worker.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for TurkishRagEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn run_rag_worker(
+    config: EmbeddingServerConfig,
+    cache_path: PathBuf,
+    healthy: Arc<AtomicBool>,
+    inner: Arc<Mutex<RagStoreInner>>,
+    cmd_rx: Receiver<RagCmd>,
+) {
+    let mut server = EmbeddingServerProcess::new(config);
+
+    // Only spawn the embedding server if model file exists on disk.
+    let mut dirty = true;
+
+    loop {
+        match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(RagCmd::SyncDocs) => {
+                dirty = true;
+            }
+            Ok(RagCmd::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                server.kill();
+                healthy.store(false, Ordering::Release);
+                break;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+
+        let pending_docs: Vec<RagDocument> = inner
+            .lock()
+            .map(|g| {
+                g.docs
+                    .iter()
+                    .filter(|d| {
+                        !g.vectors
+                            .get(&d.id)
+                            .is_some_and(|v| v.fingerprint == d.fingerprint())
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Keep Bilge server warm if model exists and there are notes (or pending notes).
+        let total_docs = inner.lock().map(|g| g.docs.len()).unwrap_or(0);
+        if total_docs == 0 && !dirty {
+            continue;
+        }
+
+        let is_ok = server.ensure_healthy();
+        healthy.store(is_ok, Ordering::Release);
+        if !is_ok {
+            continue;
+        }
+
+        if pending_docs.is_empty() {
+            dirty = false;
+            continue;
+        }
+
+        let mut updated = false;
+        for doc in pending_docs {
+            match server
+                .client
+                .embed(&doc.embedding_text(), Duration::from_secs(5))
+            {
+                Ok(vec) => {
+                    if let Ok(mut g) = inner.lock() {
+                        g.vectors.insert(
+                            doc.id,
+                            CachedVectorEntry {
+                                fingerprint: doc.fingerprint(),
+                                vector: vec,
+                            },
+                        );
+                        updated = true;
+                    }
+                    debug!(note_id = doc.id, title = %doc.title, "Indexed personal note with Bilge-embedding-1B");
+                }
+                Err(err) => {
+                    warn!(note_id = doc.id, error = %err, "Failed to embed note with Bilge-embedding-1B");
+                }
+            }
+        }
+
+        if updated {
+            if let Ok(g) = inner.lock() {
+                save_vector_cache(&cache_path, &g.vectors);
+            }
+        }
+        dirty = false;
+    }
+}
+
+fn load_vector_cache(path: &Path) -> HashMap<u64, CachedVectorEntry> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_vector_cache(path: &Path, map: &HashMap<u64, CachedVectorEntry>) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    if let Ok(json) = serde_json::to_string(map) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn truncate_snippet(text: &str, max_chars: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single_line.chars().count() <= max_chars {
+        return single_line;
+    }
+    let mut out: String = single_line.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn tokenize_turkish(text: &str) -> Vec<String> {
+    tr_to_lowercase(text)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_modern_and_legacy_llama_embedding_formats() {
+        let modern = r#"[{"index":0,"embedding":[[0.6, 0.8]]}]"#;
+        let v1 = parse_embedding_response(modern).unwrap();
+        assert_eq!(v1, vec![0.6, 0.8]);
+
+        let legacy = r#"{"embedding":[3.0, 4.0]}"#;
+        let mut v2 = parse_embedding_response(legacy).unwrap();
+        l2_normalize(&mut v2);
+        assert!((v2[0] - 0.6).abs() < 1e-5);
+        assert!((v2[1] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn cosine_ranking_and_turkish_lexical_fallback_work() {
+        let docs = vec![
+            RagDocument {
+                id: 1,
+                title: "İstanbul Sprint Raporu".into(),
+                category: "İş / E-posta".into(),
+                content: "Bu hafta Bilge RAG entegrasyonu tamamlandı ve test edildi.".into(),
+            },
+            RagDocument {
+                id: 2,
+                title: "Alışveriş Listesi".into(),
+                category: "Kişisel".into(),
+                content: "Süt, ekmek, kahve çekirdeği alınacak.".into(),
+            },
+        ];
+
+        let mut vecs = HashMap::new();
+        vecs.insert(1, vec![0.95, 0.05]);
+        vecs.insert(2, vec![0.05, 0.95]);
+
+        let engine = TurkishRagEngine::from_in_memory_for_test(docs, vecs);
+
+        // 1. Neural cosine similarity ranking
+        let hits = engine.rank_documents("sprint raporu", Some(&[0.98, 0.02]), 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, 1);
+        assert!(hits[0].score > 0.95);
+
+        // 2. Turkish-aware lexical fallback (İ -> i)
+        let lex_hits = engine.rank_documents("istanbul sprint", None, 1);
+        assert_eq!(lex_hits.len(), 1);
+        assert_eq!(lex_hits[0].id, 1);
+    }
+}
