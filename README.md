@@ -79,5 +79,7 @@ cargo test --workspace
 cargo run --release -p replay_eval -- --model-dir ./artifacts/model
 ```
 
-## Lisans
-Apache-2.0.
+## Lisans ve Atıf
+- **TR Flow Uygulama Kodu:** Apache-2.0.
+- **Kumru-2B Taban Modeli:** Apache-2.0 (`vngrs/Kumru-2B-Base`).
+- **Bilge-embedding-1B (Auto-RAG):** **Bilge ile geliştirilmiştir / Built with Bilge** — [TÜBİTAK Bilge Community License (`bilge-community-1.0`)](https://www.bilge.gov.tr/license/). *(Resmi bir TÜBİTAK BİLGEM ürünü değildir.)*
