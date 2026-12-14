@@ -14,7 +14,7 @@
     - **Budanmış `Mini-15L WSP` (`1.05 GB`, `1,189 MiB` VRAM):** 3 orta katmanı budanmış + damıtılmış 15-katmanlı `2.03B` model; ham 18-katmanlı `2.38B` modelden daha küçük olmasına rağmen **daha yüksek skorlu** (Top-1 `47.0%`, TR+EN Tech Top-1 `48.0%`).
   - **Tam 8-bit `Q8_0` & LoRA Reposu:** [`ulanvamos/kumru-2b-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-2b-tr-autocomplete-gguf)
   - Prizde otomatik aktif, pilde otomatik Tier-1'e döner (`--semantic on` ile pilde de açılabilir). İsteğe bağlı Gemini API desteği (`--semantic gemini`) de mevcuttur.
-- **Kişisel Anlamsal Hafıza — Auto-RAG (`Bilge-Mini-13L-TR-RAG`):** TÜBİTAK BİLGEM'in `Bilge-embedding-1B` modelinden 3 katmanı budanıp (`16L → 13L`, `1.27B → 1.09B`) 8.000 Türkçe yarım-cümle → kişisel not çiftiyle InfoNCE + Öğretmen Damıtması uygulanmış **`Bilge-Mini-13L-TR-RAG`** ([`ulanvamos/bilge-mini-tr-rag-gguf`](https://huggingface.co/ulanvamos/bilge-mini-tr-rag-gguf), `720 MB` `Q4_K_M`) + **Hibrit RRF** (anlamsal + Türkçe kök/önek) + **0 ms RAM sorgu önbelleği** ile hem **Hafıza & Notlar** sekmesine eklediğin notları hem de günlük yazdığın anlamlı cümleleri (parola/PII hariç, kayan son 500 cümle) arka planda vektörleştirip `Kumru` bağlamına otomatik enjekte eder. (*Bilge ile geliştirilmiştir / Built with Bilge*)
+- **Kişisel Anlamsal Hafıza — Auto-RAG (`Ulanvamos-Bilge-Mini-13L-RAG`):** TÜBİTAK BİLGEM'in `Bilge-embedding-1B` modelinden 3 katmanı budanıp (`16L → 13L`, `1.27B → 1.09B`) 8.000 Türkçe yarım-cümle → kişisel not çiftiyle InfoNCE + Öğretmen Damıtması uygulanmış **`Ulanvamos-Bilge-Mini-13L-RAG`** ([`ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf), `720 MB` `Q4_K_M`, yerel `llama.cpp` `bilge` pre-tokenizer) + **Hibrit RRF** (anlamsal + Türkçe kök/önek) + **0 ms RAM sorgu önbelleği** ile hem **Hafıza & Notlar** sekmesine eklediğin notları hem de günlük yazdığın anlamlı cümleleri (parola/PII hariç, kayan son 500 cümle) arka planda vektörleştirip `Kumru` bağlamına otomatik enjekte eder. (*Bilge ile geliştirilmiştir / Built with Bilge*)
 
 ### 2. TR Flow Masaüstü Arayüzü & Yüzen Kapsül
 - **Wispr Flow Tarzı Masaüstü Panel (`--open-dashboard`):** Açık/koyu tema destekli, çerçevesiz native pencere olarak açılır (kapalıyken 0 MB RAM). Canlı deneme alanı, son tamamlamalar akışı, motor & kısayol seçimi, Hafıza & Notlar (Auto-RAG aç/kapa ve tek tıkla temizleme) ve gizlilik kontrollerini sunar.
@@ -54,8 +54,8 @@ cargo build --release -p daemon
 ### 3. Yerli Türkçe AI Modellerini İndir
 - **Kumru Optimize (1.36 GB) veya Ultra-Kompakt Mini-15L (1.05 GB):**
   [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) reposundan indirip `./artifacts/llm/` altına koyun.
-- **Bilge-Mini-13L-TR-RAG (Auto-RAG — Önerilen, 13 Katman Budanmış + Damıtılmış):**
-  [`ulanvamos/bilge-mini-tr-rag-gguf`](https://huggingface.co/ulanvamos/bilge-mini-tr-rag-gguf) reposundan `Q4_K_M` (**720 MB**, önerilen), `Q3_K_M` (626 MB) veya `Q8_0` (1.16 GB) dosyasını `./artifacts/llm/` altına ve `llama-server.exe`'yi `./artifacts/llm/llama/` altına koyun. *(Alternatif olarak ham 16 katmanlı GGUF için: [`ulanvamos/bilge-embedding-1b-tr-rag-gguf`](https://huggingface.co/ulanvamos/bilge-embedding-1b-tr-rag-gguf))*
+- **Ulanvamos-Bilge-Mini-13L-RAG (Auto-RAG — Önerilen, 13 Katman Budanmış + Damıtılmış):**
+  [`ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf) reposundan `Q4_K_M` (**720 MB**, önerilen), `Q3_K_M` (626 MB) veya `Q8_0` (1.16 GB) dosyasını `./artifacts/llm/` altına ve `llama-server.exe`'yi `./artifacts/llm/llama/` altına koyun. *(Tam 16 katmanlı yerel `bilge` pre-tokenizer GGUF için: [`ulanvamos/ulanvamos-bilge-1b-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf))*
 
 ### 4. Çalıştır
 ```powershell
