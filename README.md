@@ -1,6 +1,6 @@
 # TR Flow — Windows İçin %100 Saf Rust, Yerli Türkçe AI Otomatik Tamamlama
 
-**TR Flow** (`tr-autocomplete`), Windows 10/11'de tüm uygulamalarda (WhatsApp, Discord, Slack, tarayıcılar, e-posta istemcileri, Word, Notepad vb.) sistem genelinde çalışan, **<1 ms Tier-1 Türkçe motoru** ile **%100 yerli Türkçe yapay zeka yığınını** (`Kumru-2B` / `Kumru-Mini-15L` + TÜBİTAK BİLGEM `Bilge-embedding-1B` Auto-RAG) birleştiren, gizlilik odaklı masaüstü otomatik tamamlama uygulamasıdır.
+**TR Flow** (`tr-autocomplete`), Windows 10/11'de tüm uygulamalarda (WhatsApp, Discord, Slack, tarayıcılar, e-posta istemcileri, Word, Notepad vb.) sistem genelinde çalışan, **<1 ms Tier-1 Türkçe motoru** ile **%100 yerli Türkçe yapay zeka yığınını** (`Kumru-2B WSP` / `Kumru-Mini-15L` + TÜBİTAK BİLGEM `Bilge-embedding-1B` Auto-RAG) birleştiren, gizlilik odaklı masaüstü otomatik tamamlama uygulamasıdır.
 
 ---
 
@@ -8,10 +8,10 @@
 
 ### 1. Üç Katmanlı Hibrit Türkçe Zeka
 - **Tier-1 İstatistiksel & Morfoloji Motoru (<1 ms P95):** `memmap2` sıfır-kopya FST sözlük + CSR Modified Kneser-Ney 4-gram modeli + saf Rust Türkçe ses olayları (ünlü uyumu, ünsüz yumuşaması `kitap → kitabı`, ünlü düşmesi, kesme işaretli özel isim & teknik terim ekleri `İstanbul'da`, `Docker'ı`, `PR'ı`) + bağlamsal Deasciifier (`cok → çok`, `oldu / öldü`).
-- **Tier-2 Yerel Türkçe LLM (`Kumru-2B` & Budanmış `Kumru-Mini-15L`):**
+- **Tier-2 Yerel Türkçe LLM (`Kumru-2B WSP` & Budanmış `Kumru-Mini-15L`):**
   - **Kompakt Türkçe `imatrix` Reposu:** [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) (Apache-2.0)
-    - **18 Katmanlı Optimize Model (`1.36 GB`, `1,501 MiB` VRAM):** 100 görünmeyen Türkçe cümlede **Top-1 `44.0% → 50.0%` (+6 puan)**, **Top-3 `62.0% → 69.0%` (+7 puan)**.
-    - **Budanmış `Mini-15L` (`1.05 GB`, `1,189 MiB` VRAM):** 3 orta katmanı budanmış + damıtılmış 15-katmanlı `2.03B` model; ham 18-katmanlı `2.38B` modelden daha küçük olmasına rağmen **daha yüksek skorlu** (Top-1 `47.0%`, TR+EN Tech Top-1 `48.0%`).
+    - **18 Katmanlı WSP Model (`1.36 GB`, `1,501 MiB` VRAM):** Sıfır eğitimli Weight-Space Programming (MLP + Attention Head cerrahisi) ile 100 görünmeyen Türkçe cümlede **Top-1 `44.0% → 50.0%` (+6 puan)**, **Top-3 `62.0% → 69.0%` (+7 puan)**.
+    - **Budanmış `Mini-15L WSP` (`1.05 GB`, `1,189 MiB` VRAM):** 3 orta katmanı budanmış + damıtılmış 15-katmanlı `2.03B` model; ham 18-katmanlı `2.38B` modelden daha küçük olmasına rağmen **daha yüksek skorlu** (Top-1 `47.0%`, TR+EN Tech Top-1 `48.0%`).
   - **Tam 8-bit `Q8_0` & LoRA Reposu:** [`ulanvamos/kumru-2b-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-2b-tr-autocomplete-gguf)
   - Prizde otomatik aktif, pilde otomatik Tier-1'e döner (`--semantic on` ile pilde de açılabilir). İsteğe bağlı Gemini API desteği (`--semantic gemini`) de mevcuttur.
 - **Kişisel Anlamsal Hafıza — Auto-RAG (`Bilge-embedding-1B`):** TÜBİTAK BİLGEM'in `Bilge-embedding-1B` (2048 boyutlu Türkçe embedding) modeli + **Hibrit RRF** (anlamsal + Türkçe kök/önek) + **0 ms RAM sorgu önbelleği** ile hem **Hafıza & Notlar** sekmesine eklediğin notları hem de günlük yazdığın anlamlı cümleleri (parola/PII hariç, kayan son 500 cümle) arka planda vektörleştirip `Kumru` bağlamına otomatik enjekte eder.
@@ -33,8 +33,8 @@
 | Model | Katman / Param | Boyut | RTX 4050 VRAM | Top-1 | Top-3 | Top-5 | MRR |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `Kumru-2B-Base` (Ham) | 18L / 2.38B | 2.35 GB (`Q8_0`) | 2,465 MiB | 44.0% | 62.0% | 67.0% | 0.524 |
-| **Kumru-2B Optimize (18L)** | 18L / 2.38B | **1.36 GB** (`Q4_K_M`) | **1,501 MiB** | **50.0%** | **69.0%** | **75.0%** | **0.597** |
-| **Kumru-Mini-15L (Budanmış)** | **15L / 2.03B** | **1.05 GB** (`IQ4_XS`) | **1,189 MiB** | **47.0%** | **64.0%** | **73.0%** | **0.570** |
+| **Kumru-2B WSP (18L)** | 18L / 2.38B | **1.36 GB** (`Q4_K_M`) | **1,501 MiB** | **50.0%** | **69.0%** | **75.0%** | **0.597** |
+| **Kumru-Mini-15L WSP (Budanmış)** | **15L / 2.03B** | **1.05 GB** (`IQ4_XS`) | **1,189 MiB** | **47.0%** | **64.0%** | **73.0%** | **0.570** |
 
 ---
 
