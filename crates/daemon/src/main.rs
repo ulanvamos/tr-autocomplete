@@ -20,9 +20,9 @@ use overlay_ui::{
     app_category_short_tr, Direct2DOverlayRenderer, DockState, FloatingDockWindow,
 };
 use semantic_llm::{
-    resolve_default_kumru_model_path, EmbeddingServerConfig, GeminiConfig, GeminiSemanticProvider,
-    KumruConfig, KumruSemanticProvider, LlamaServerConfig, RagDocument, SemanticMode,
-    TurkishRagEngine, DEFAULT_BATTERY_HARD_TIMEOUT_MS, DEFAULT_EMBEDDING_MODEL_PATH,
+    resolve_default_embedding_model_path, resolve_default_kumru_model_path, EmbeddingServerConfig,
+    GeminiConfig, GeminiSemanticProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
+    RagDocument, SemanticMode, TurkishRagEngine, DEFAULT_BATTERY_HARD_TIMEOUT_MS,
     DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS, DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT_MS,
     DEFAULT_KUMRU_MINI_MODEL_PATH, DEFAULT_KUMRU_MODEL_PATH, DEFAULT_KUMRU_WSP_V3_MODEL_PATH,
     DEFAULT_LLAMA_SERVER_PATH,
@@ -165,9 +165,10 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     open_dashboard: bool,
 
-    /// Path to the quantized Turkish embedding GGUF model (`Bilge-embedding-1B`) for Personal Memory RAG.
-    #[arg(long, default_value = DEFAULT_EMBEDDING_MODEL_PATH)]
-    embedding_model: PathBuf,
+    /// Explicit path to a Turkish embedding GGUF model (`Bilge-Mini-TR-RAG` / `Bilge-embedding-1B`).
+    /// When omitted, automatically picks the best downloaded model.
+    #[arg(long)]
+    embedding_model: Option<PathBuf>,
 
     /// Disable the local Turkish Embedding RAG (`Bilge-embedding-1B`) engine.
     #[arg(long, default_value_t = false)]
@@ -401,9 +402,13 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
     };
 
     let rag_engine: Option<Arc<TurkishRagEngine>> = if !args.no_rag {
+        let resolved_emb = args
+            .embedding_model
+            .clone()
+            .unwrap_or_else(resolve_default_embedding_model_path);
         let emb_cfg = EmbeddingServerConfig {
             server_path: args.llm_server.clone(),
-            model_path: args.embedding_model.clone(),
+            model_path: resolved_emb,
             ..EmbeddingServerConfig::default()
         };
         let rag = TurkishRagEngine::start(emb_cfg, collect_rag_docs(&notes_store));

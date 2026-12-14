@@ -26,11 +26,43 @@ use crate::server::{allocate_free_local_port, CREATE_NO_WINDOW_FLAG, DEFAULT_LLA
 /// Default path to the quantized TÜBİTAK BİLGEM `Bilge-embedding-1B` GGUF model.
 pub const DEFAULT_EMBEDDING_MODEL_PATH: &str = "./artifacts/llm/bilge-embedding-1b-Q4_K_M.gguf";
 
+/// Preferred path to the llama.cpp-ready `Bilge-embedding-1B TR RAG` (`Q4_K_M`, 832 MB).
+pub const DEFAULT_BILGE_MINI_Q4_MODEL_PATH: &str =
+    "./artifacts/llm/bilge-embedding-1b-tr-rag-Q4_K_M.gguf";
+
+/// Compact path to `Bilge-embedding-1B TR RAG` (`Q3_K_M`, 715 MB).
+pub const DEFAULT_BILGE_MINI_IQ4_MODEL_PATH: &str =
+    "./artifacts/llm/bilge-embedding-1b-tr-rag-Q3_K_M.gguf";
+
+/// Resolves the best available local Turkish embedding GGUF in priority order:
+/// 1. `bilge-embedding-1b-tr-rag-Q4_K_M.gguf` (832 MB, llama.cpp-ready)
+/// 2. `bilge-embedding-1b-tr-rag-IQ4_XS.gguf` (773 MB)
+/// 3. `bilge-embedding-1b-tr-rag-Q3_K_M.gguf` (715 MB, lightest)
+/// 4. `bilge-embedding-1b-Q4_K_M.gguf` (legacy local name)
+#[must_use]
+pub fn resolve_default_embedding_model_path() -> PathBuf {
+    for candidate in [
+        DEFAULT_BILGE_MINI_Q4_MODEL_PATH,
+        "./artifacts/llm/bilge-embedding-1b-tr-rag-IQ4_XS.gguf",
+        DEFAULT_BILGE_MINI_IQ4_MODEL_PATH,
+        DEFAULT_EMBEDDING_MODEL_PATH,
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(DEFAULT_EMBEDDING_MODEL_PATH)
+}
+
 /// Minimum cosine similarity required for a personal note to be injected into Kumru's prompt.
-pub const DEFAULT_RAG_MIN_SIMILARITY: f32 = 0.38;
+pub const DEFAULT_RAG_MIN_SIMILARITY: f32 = 0.36;
 
 /// Maximum time budget (ms) for a single live query embedding call before gracefully skipping RAG.
 pub const DEFAULT_RAG_QUERY_TIMEOUT_MS: u64 = 90;
+
+/// Maximum cached query->context entries kept in RAM for 0 ms repeat lookups.
+const QUERY_CACHE_CAPACITY: usize = 32;
 
 /// A personal memory document to be indexed by the Turkish Embedding RAG engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +146,7 @@ impl Default for EmbeddingServerConfig {
 
         Self {
             server_path: PathBuf::from(DEFAULT_LLAMA_SERVER_PATH),
-            model_path: PathBuf::from(DEFAULT_EMBEDDING_MODEL_PATH),
+            model_path: resolve_default_embedding_model_path(),
             host: "127.0.0.1".to_string(),
             port: allocate_free_local_port().unwrap_or(18089),
             n_gpu_layers: 99,
@@ -420,6 +452,7 @@ struct CachedVectorEntry {
 struct RagStoreInner {
     docs: Vec<RagDocument>,
     vectors: HashMap<u64, CachedVectorEntry>,
+    query_cache: HashMap<String, Option<String>>,
 }
 
 enum RagCmd {
@@ -446,9 +479,19 @@ impl TurkishRagEngine {
         let healthy = Arc::new(AtomicBool::new(false));
 
         let cached_vectors = load_vector_cache(&config.vector_cache_path);
+        let model_label = config
+            .model_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| s.to_ascii_lowercase().contains("mini"))
+            .map_or_else(
+                || "Bilge-embedding-1B".to_string(),
+                |_| "Bilge-Mini-TR-RAG".to_string(),
+            );
         let inner = Arc::new(Mutex::new(RagStoreInner {
             docs: initial_docs.clone(),
             vectors: cached_vectors,
+            query_cache: HashMap::new(),
         }));
 
         let (cmd_tx, cmd_rx) = unbounded::<RagCmd>();
@@ -469,7 +512,7 @@ impl TurkishRagEngine {
 
         Arc::new(Self {
             enabled: true,
-            model_label: "Bilge-embedding-1B".to_string(),
+            model_label,
             healthy,
             client,
             inner,
@@ -504,7 +547,11 @@ impl TurkishRagEngine {
             model_label: "Bilge-embedding-1B".to_string(),
             healthy: Arc::new(AtomicBool::new(false)),
             client: LlamaEmbeddingClient::new("127.0.0.1", 0),
-            inner: Arc::new(Mutex::new(RagStoreInner { docs, vectors: map })),
+            inner: Arc::new(Mutex::new(RagStoreInner {
+                docs,
+                vectors: map,
+                query_cache: HashMap::new(),
+            })),
             cmd_tx,
             worker: Mutex::new(None),
         })
@@ -516,6 +563,7 @@ impl TurkishRagEngine {
             let valid_ids: HashSet<u64> = docs.iter().map(|d| d.id).collect();
             g.vectors.retain(|id, _| valid_ids.contains(id));
             g.docs = docs;
+            g.query_cache.clear();
         }
         let _ = self.cmd_tx.send(RagCmd::SyncDocs);
     }
@@ -558,14 +606,15 @@ impl TurkishRagEngine {
             return None;
         }
 
-        // Fast check: skip HTTP call if user has zero personal notes.
-        let has_docs = self
-            .inner
-            .lock()
-            .map(|g| !g.docs.is_empty())
-            .unwrap_or(false);
-        if !has_docs {
-            return None;
+        // Fast path: check in-RAM query cache (0 ms repeat lookups) & skip if zero notes.
+        let cache_key = tr_to_lowercase(trimmed);
+        if let Ok(g) = self.inner.lock() {
+            if g.docs.is_empty() {
+                return None;
+            }
+            if let Some(cached) = g.query_cache.get(&cache_key) {
+                return cached.clone();
+            }
         }
 
         let query_vec = if self.healthy.load(Ordering::Acquire) {
@@ -577,24 +626,32 @@ impl TurkishRagEngine {
         };
 
         let matches = self.rank_documents(trimmed, query_vec.as_deref(), top_k);
-        if matches.is_empty() {
-            return None;
-        }
-
-        let mut out = String::new();
-        for m in matches {
-            let line = format!("{}: {}\n", m.title, m.snippet);
-            if out.chars().count() + line.chars().count() > max_chars && !out.is_empty() {
-                break;
+        let result = if matches.is_empty() {
+            None
+        } else {
+            let mut out = String::new();
+            for m in matches {
+                let line = format!("{}: {}\n", m.title, m.snippet);
+                if out.chars().count() + line.chars().count() > max_chars && !out.is_empty() {
+                    break;
+                }
+                out.push_str(&line);
             }
-            out.push_str(&line);
-        }
+            (!out.is_empty()).then_some(out)
+        };
 
-        (!out.is_empty()).then_some(out)
+        if let Ok(mut g) = self.inner.lock() {
+            if g.query_cache.len() >= QUERY_CACHE_CAPACITY {
+                g.query_cache.clear();
+            }
+            g.query_cache.insert(cache_key, result.clone());
+        }
+        result
     }
 
-    /// Ranks indexed notes by cosine similarity (when `query_vec` is available) or Turkish
-    /// lexical token overlap fallback.
+    /// Hybrid ranking combining Bilge neural cosine similarity with Turkish prefix/stem
+    /// lexical overlap (Reciprocal-Rank + weighted fusion) so proper nouns, project names,
+    /// and suffixed Turkish words (`Anka'yı`, `Docker'da`) are never missed.
     #[must_use]
     pub fn rank_documents(
         &self,
@@ -606,7 +663,9 @@ impl TurkishRagEngine {
             return Vec::new();
         };
 
-        let mut scored: Vec<RagMatch> = Vec::new();
+        let q_tokens = tokenize_turkish(query);
+        let mut neural_scores: HashMap<u64, f32> = HashMap::new();
+        let mut lexical_scores: HashMap<u64, f32> = HashMap::new();
 
         if let Some(qvec) = query_vec {
             for doc in &guard.docs {
@@ -614,48 +673,83 @@ impl TurkishRagEngine {
                     if entry.fingerprint == doc.fingerprint() {
                         let sim = cosine_similarity(qvec, &entry.vector);
                         if sim >= DEFAULT_RAG_MIN_SIMILARITY {
-                            scored.push(RagMatch {
-                                id: doc.id,
-                                title: doc.title.clone(),
-                                snippet: truncate_snippet(&doc.content, 160),
-                                score: sim,
-                            });
+                            neural_scores.insert(doc.id, sim);
                         }
                     }
                 }
             }
         }
 
-        // Fallback to Turkish-aware lexical overlap if neural embeddings aren't ready yet.
-        if scored.is_empty() {
-            let q_tokens = tokenize_turkish(query);
-            if !q_tokens.is_empty() {
-                for doc in &guard.docs {
-                    let d_tokens = tokenize_turkish(&doc.embedding_text());
-                    if d_tokens.is_empty() {
-                        continue;
-                    }
-                    let hits = q_tokens
-                        .iter()
-                        .filter(|qt| {
-                            d_tokens
-                                .iter()
-                                .any(|dt| dt == *qt || (qt.len() >= 4 && dt.starts_with(qt.as_str())))
+        if !q_tokens.is_empty() {
+            for doc in &guard.docs {
+                let d_tokens = tokenize_turkish(&doc.embedding_text());
+                if d_tokens.is_empty() {
+                    continue;
+                }
+                let hits = q_tokens
+                    .iter()
+                    .filter(|qt| {
+                        d_tokens.iter().any(|dt| {
+                            dt == *qt
+                                || (qt.len() >= 4 && dt.starts_with(qt.as_str()))
+                                || (dt.len() >= 4 && qt.starts_with(dt.as_str()))
                         })
-                        .count();
-                    if hits > 0 {
-                        let score = (hits as f32) / (q_tokens.len().max(1) as f32);
-                        if score >= 0.34 {
-                            scored.push(RagMatch {
-                                id: doc.id,
-                                title: doc.title.clone(),
-                                snippet: truncate_snippet(&doc.content, 160),
-                                score,
-                            });
-                        }
+                    })
+                    .count();
+                if hits > 0 {
+                    let lex = (hits as f32) / (q_tokens.len().max(1) as f32);
+                    if lex >= 0.25 {
+                        lexical_scores.insert(doc.id, lex);
                     }
                 }
             }
+        }
+
+        // Compute RRF ranks for hybrid fusion
+        let mut neural_ranked: Vec<(u64, f32)> = neural_scores.iter().map(|(&id, &s)| (id, s)).collect();
+        neural_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let neural_rank_map: HashMap<u64, usize> = neural_ranked
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, _))| (*id, idx + 1))
+            .collect();
+
+        let mut lex_ranked: Vec<(u64, f32)> = lexical_scores.iter().map(|(&id, &s)| (id, s)).collect();
+        lex_ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let lex_rank_map: HashMap<u64, usize> = lex_ranked
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, _))| (*id, idx + 1))
+            .collect();
+
+        let mut scored: Vec<RagMatch> = Vec::new();
+        for doc in &guard.docs {
+            let n_score = neural_scores.get(&doc.id).copied();
+            let l_score = lexical_scores.get(&doc.id).copied();
+            if n_score.is_none() && l_score.is_none() {
+                continue;
+            }
+            // If neural embeddings are active, require either strong neural match or strong lexical match (>=0.40)
+            if query_vec.is_some() && n_score.is_none() && l_score.unwrap_or(0.0) < 0.40 {
+                continue;
+            }
+
+            let rrf_n = neural_rank_map
+                .get(&doc.id)
+                .map_or(0.0, |&r| 1.0 / (20.0 + r as f32));
+            let rrf_l = lex_rank_map
+                .get(&doc.id)
+                .map_or(0.0, |&r| 1.0 / (20.0 + r as f32));
+            let combined = 0.65 * n_score.unwrap_or(0.0)
+                + 0.25 * l_score.unwrap_or(0.0)
+                + 2.0 * (rrf_n + 0.5 * rrf_l);
+
+            scored.push(RagMatch {
+                id: doc.id,
+                title: doc.title.clone(),
+                snippet: truncate_snippet(&doc.content, 160),
+                score: combined,
+            });
         }
 
         scored.sort_by(|a, b| b.score.total_cmp(&a.score));

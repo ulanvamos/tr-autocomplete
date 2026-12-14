@@ -22,8 +22,9 @@ pub use client::{
     TokenLogprobItem, TokenProbItem, TokenProbabilityEntry, DEFAULT_PROMPT_WINDOW_WORDS,
 };
 pub use embedding::{
-    cosine_similarity, l2_normalize, parse_embedding_response, EmbeddingServerConfig,
-    LlamaEmbeddingClient, RagDocument, RagMatch, RagStatusSnapshot, TurkishRagEngine,
+    cosine_similarity, l2_normalize, parse_embedding_response, resolve_default_embedding_model_path,
+    EmbeddingServerConfig, LlamaEmbeddingClient, RagDocument, RagMatch, RagStatusSnapshot,
+    TurkishRagEngine, DEFAULT_BILGE_MINI_IQ4_MODEL_PATH, DEFAULT_BILGE_MINI_Q4_MODEL_PATH,
     DEFAULT_EMBEDDING_MODEL_PATH, DEFAULT_RAG_MIN_SIMILARITY, DEFAULT_RAG_QUERY_TIMEOUT_MS,
 };
 pub use gemini::{

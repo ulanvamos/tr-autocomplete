@@ -56,7 +56,7 @@ cargo build --release -p daemon
 ### 3. Yerli Türkçe AI Modellerini İndir
 - **Önerilen (1.36 GB — WSP v3) veya Ultra-Kompakt (1.05 GB — Mini-15L):**
   [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) reposundan indirip `./artifacts/llm/` altına koyun.
-- **Bilge-embedding-1B (Auto-RAG):** `./artifacts/llm/bilge-embedding-1b-Q4_K_M.gguf` ve `./artifacts/llm/llama/llama-server.exe`.
+- **Bilge-embedding-1B (Auto-RAG — Hibrit RRF + Sorgu Önbelleği):** [`ulanvamos/bilge-embedding-1b-tr-rag-gguf`](https://huggingface.co/ulanvamos/bilge-embedding-1b-tr-rag-gguf) reposundan `Q4_K_M` (832 MB), `IQ4_XS` (773 MB) veya `Q3_K_M` (715 MB) dosyasını `./artifacts/llm/` altına ve `llama-server.exe`'yi `./artifacts/llm/llama/` altına koyun.
 
 ### 4. Çalıştır
 ```powershell
