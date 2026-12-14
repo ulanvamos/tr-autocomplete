@@ -26,22 +26,36 @@ use crate::server::{allocate_free_local_port, CREATE_NO_WINDOW_FLAG, DEFAULT_LLA
 /// Default path to the quantized TÜBİTAK BİLGEM `Bilge-embedding-1B` GGUF model.
 pub const DEFAULT_EMBEDDING_MODEL_PATH: &str = "./artifacts/llm/bilge-embedding-1b-Q4_K_M.gguf";
 
-/// Preferred path to the llama.cpp-ready `Bilge-embedding-1B TR RAG` (`Q4_K_M`, 832 MB).
+/// Preferred path to the pruned & distilled 13-layer `Bilge-Mini-13L TR RAG` (`Q4_K_M`, 720 MB).
+pub const DEFAULT_BILGE_MINI_13L_Q4_MODEL_PATH: &str =
+    "./artifacts/llm/bilge-mini-13l-tr-rag-Q4_K_M.gguf";
+
+/// Ultra-compact path to `Bilge-Mini-13L TR RAG` (`Q3_K_M`, 626 MB).
+pub const DEFAULT_BILGE_MINI_13L_Q3_MODEL_PATH: &str =
+    "./artifacts/llm/bilge-mini-13l-tr-rag-Q3_K_M.gguf";
+
+/// Preferred path to the 16-layer `Bilge-embedding-1B TR RAG` (`Q4_K_M`, 832 MB).
 pub const DEFAULT_BILGE_MINI_Q4_MODEL_PATH: &str =
     "./artifacts/llm/bilge-embedding-1b-tr-rag-Q4_K_M.gguf";
 
-/// Compact path to `Bilge-embedding-1B TR RAG` (`Q3_K_M`, 715 MB).
+/// Compact path to 16-layer `Bilge-embedding-1B TR RAG` (`Q3_K_M`, 715 MB).
 pub const DEFAULT_BILGE_MINI_IQ4_MODEL_PATH: &str =
     "./artifacts/llm/bilge-embedding-1b-tr-rag-Q3_K_M.gguf";
 
 /// Resolves the best available local Turkish embedding GGUF in priority order:
-/// 1. `bilge-embedding-1b-tr-rag-Q4_K_M.gguf` (832 MB, llama.cpp-ready)
-/// 2. `bilge-embedding-1b-tr-rag-IQ4_XS.gguf` (773 MB)
-/// 3. `bilge-embedding-1b-tr-rag-Q3_K_M.gguf` (715 MB, lightest)
-/// 4. `bilge-embedding-1b-Q4_K_M.gguf` (legacy local name)
+/// 1. `bilge-mini-13l-tr-rag-Q4_K_M.gguf` (720 MB, 13L pruned + InfoNCE distilled, recommended)
+/// 2. `bilge-mini-13l-tr-rag-Q3_K_M.gguf` (626 MB, 13L ultra-compact)
+/// 3. `bilge-mini-13l-tr-rag-Q8_0.gguf` (1.16 GB, 13L full 8-bit)
+/// 4. `bilge-embedding-1b-tr-rag-Q4_K_M.gguf` (832 MB, 16L base GGUF)
+/// 5. `bilge-embedding-1b-tr-rag-IQ4_XS.gguf` (773 MB)
+/// 6. `bilge-embedding-1b-tr-rag-Q3_K_M.gguf` (715 MB)
+/// 7. `bilge-embedding-1b-Q4_K_M.gguf` (legacy local name)
 #[must_use]
 pub fn resolve_default_embedding_model_path() -> PathBuf {
     for candidate in [
+        DEFAULT_BILGE_MINI_13L_Q4_MODEL_PATH,
+        DEFAULT_BILGE_MINI_13L_Q3_MODEL_PATH,
+        "./artifacts/llm/bilge-mini-13l-tr-rag-Q8_0.gguf",
         DEFAULT_BILGE_MINI_Q4_MODEL_PATH,
         "./artifacts/llm/bilge-embedding-1b-tr-rag-IQ4_XS.gguf",
         DEFAULT_BILGE_MINI_IQ4_MODEL_PATH,
