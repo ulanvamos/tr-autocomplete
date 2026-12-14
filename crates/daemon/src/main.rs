@@ -20,11 +20,12 @@ use overlay_ui::{
     app_category_short_tr, Direct2DOverlayRenderer, DockState, FloatingDockWindow,
 };
 use semantic_llm::{
-    EmbeddingServerConfig, GeminiConfig, GeminiSemanticProvider, KumruConfig,
-    KumruSemanticProvider, LlamaServerConfig, RagDocument, SemanticMode, TurkishRagEngine,
-    DEFAULT_BATTERY_HARD_TIMEOUT_MS, DEFAULT_EMBEDDING_MODEL_PATH,
+    resolve_default_kumru_model_path, EmbeddingServerConfig, GeminiConfig, GeminiSemanticProvider,
+    KumruConfig, KumruSemanticProvider, LlamaServerConfig, RagDocument, SemanticMode,
+    TurkishRagEngine, DEFAULT_BATTERY_HARD_TIMEOUT_MS, DEFAULT_EMBEDDING_MODEL_PATH,
     DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS, DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT_MS,
-    DEFAULT_KUMRU_MODEL_PATH, DEFAULT_LLAMA_SERVER_PATH,
+    DEFAULT_KUMRU_MINI_MODEL_PATH, DEFAULT_KUMRU_MODEL_PATH, DEFAULT_KUMRU_WSP_V3_MODEL_PATH,
+    DEFAULT_LLAMA_SERVER_PATH,
 };
 
 /// Default AC-power `/completion` timeout (ms) used by the daemon when `--semantic-timeout-ms` is omitted.
@@ -56,6 +57,20 @@ impl From<AcceptKeyArg> for AcceptKey {
             AcceptKeyArg::TabOrRight => AcceptKey::TabOrRight,
         }
     }
+}
+
+/// Preset selector for local Kumru GGUF models (`--llm-preset <auto|wsp-v3|mini-15l|q8>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum LlmPresetArg {
+    /// Automatically pick the best downloaded model (`wsp-v3` -> `mini-15l` -> `q8`).
+    Auto,
+    /// WSP v3 (18L, Turkish imatrix Q4_K_M, 1.36 GB, 50% Top-1).
+    WspV3,
+    /// Structurally pruned Mini-15L (15L, Turkish imatrix IQ4_XS, 1.05 GB, fastest).
+    #[value(name = "mini-15l")]
+    Mini15l,
+    /// Full 8-bit Q8_0 GGUF (2.35 GB).
+    Q8,
 }
 
 /// CLI value selector for the Phase-2 semantic LLM layer (`--semantic <auto|on|off|gemini>`).
@@ -112,9 +127,14 @@ struct CliArgs {
     #[arg(long, value_enum, default_value_t = SemanticModeArg::Auto)]
     semantic: SemanticModeArg,
 
-    /// Path to the quantized Kumru-2B GGUF model file (`-m`).
-    #[arg(long, default_value = DEFAULT_KUMRU_MODEL_PATH)]
-    llm_model: PathBuf,
+    /// Preset selector for local Kumru GGUF model (`auto`, `wsp-v3`, `mini-15l`, `q8`).
+    /// Ignored when `--llm-model` is explicitly passed.
+    #[arg(long, value_enum, default_value_t = LlmPresetArg::Auto)]
+    llm_preset: LlmPresetArg,
+
+    /// Explicit path to a quantized Kumru-2B GGUF model file (`-m`). Overrides `--llm-preset`.
+    #[arg(long)]
+    llm_model: Option<PathBuf>,
 
     /// Path to the prebuilt CUDA `llama-server.exe` binary.
     #[arg(long, default_value = DEFAULT_LLAMA_SERVER_PATH)]
@@ -314,10 +334,16 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         }
         (gemini_timeout_ms, gemini_timeout_ms)
     } else {
+        let resolved_llm_model = args.llm_model.clone().unwrap_or_else(|| match args.llm_preset {
+            LlmPresetArg::Auto => resolve_default_kumru_model_path(),
+            LlmPresetArg::WspV3 => PathBuf::from(DEFAULT_KUMRU_WSP_V3_MODEL_PATH),
+            LlmPresetArg::Mini15l => PathBuf::from(DEFAULT_KUMRU_MINI_MODEL_PATH),
+            LlmPresetArg::Q8 => PathBuf::from(DEFAULT_KUMRU_MODEL_PATH),
+        });
         // Spawn out-of-process Kumru-2B supervision on a background thread so daemon startup is immediate.
         let llama_cfg = LlamaServerConfig {
             server_path: args.llm_server.clone(),
-            model_path: args.llm_model.clone(),
+            model_path: resolved_llm_model.clone(),
             ..LlamaServerConfig::default()
         };
         let (ac_ms, bat_ms) = match args.semantic_timeout_ms {
@@ -518,7 +544,8 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
         semantic_battery_timeout_ms = battery_timeout_ms,
         gemini_model = %args.gemini_model,
         gemini_min_interval_ms = args.gemini_min_interval_ms,
-        llm_model = %args.llm_model.display(),
+        llm_preset = ?args.llm_preset,
+        llm_model = %args.llm_model.as_ref().map_or_else(|| resolve_default_kumru_model_path().display().to_string(), |p| p.display().to_string()),
         llm_server = %args.llm_server.display(),
         settle_delay_ms = controller.config().settle_delay_ms,
         accept_key = active_accept_key.display_name_tr(),
@@ -803,10 +830,8 @@ mod tests {
             SemanticMode::from(default_args.semantic),
             SemanticMode::Auto
         );
-        assert_eq!(
-            default_args.llm_model,
-            PathBuf::from(DEFAULT_KUMRU_MODEL_PATH)
-        );
+        assert_eq!(default_args.llm_preset, LlmPresetArg::Auto);
+        assert_eq!(default_args.llm_model, None);
         assert_eq!(
             default_args.llm_server,
             PathBuf::from(DEFAULT_LLAMA_SERVER_PATH)
@@ -847,11 +872,19 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(SemanticMode::from(on_args.semantic), SemanticMode::On);
-        assert_eq!(on_args.llm_model, PathBuf::from("./custom/kumru.gguf"));
+        assert_eq!(on_args.llm_model, Some(PathBuf::from("./custom/kumru.gguf")));
         assert_eq!(
             on_args.llm_server,
             PathBuf::from("./custom/llama-server.exe")
         );
+
+        let mini_args = CliArgs::try_parse_from([
+            "tr-autocomplete-daemon",
+            "--llm-preset",
+            "mini-15l",
+        ])
+        .unwrap();
+        assert_eq!(mini_args.llm_preset, LlmPresetArg::Mini15l);
 
         let off_args =
             CliArgs::try_parse_from(["tr-autocomplete-daemon", "--semantic", "off"]).unwrap();

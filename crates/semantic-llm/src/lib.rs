@@ -41,8 +41,9 @@ pub use provider::{
     DEFAULT_HARD_TIMEOUT_MS, DEFAULT_N_PREDICT, DEFAULT_N_PROBS,
 };
 pub use server::{
-    allocate_free_local_port, LlamaServerConfig, LlamaServerProcess, CREATE_NO_WINDOW_FLAG,
-    DEFAULT_KUMRU_MODEL_PATH, DEFAULT_LLAMA_SERVER_PATH,
+    allocate_free_local_port, resolve_default_kumru_model_path, LlamaServerConfig,
+    LlamaServerProcess, CREATE_NO_WINDOW_FLAG, DEFAULT_KUMRU_MINI_MODEL_PATH,
+    DEFAULT_KUMRU_MODEL_PATH, DEFAULT_KUMRU_WSP_V3_MODEL_PATH, DEFAULT_LLAMA_SERVER_PATH,
 };
 
 /// Unified Phase-2 semantic autocomplete backend wrapping either local [`KumruSemanticProvider`]

@@ -23,6 +23,33 @@ pub const DEFAULT_LLAMA_SERVER_PATH: &str = "./artifacts/llm/llama/llama-server.
 /// Default relative path to the fine-tuned Kumru-2B Turkish autocomplete Q8_0 GGUF model file.
 pub const DEFAULT_KUMRU_MODEL_PATH: &str = "./artifacts/llm/kumru-2b-tr-autocomplete-Q8_0.gguf";
 
+/// Default relative path to the compact WSP v3 (`Q4_K_M` Turkish imatrix, 1.36 GB) GGUF model.
+pub const DEFAULT_KUMRU_WSP_V3_MODEL_PATH: &str =
+    "./artifacts/llm/kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf";
+
+/// Default relative path to the structurally pruned 15-layer Mini (`IQ4_XS` Turkish imatrix, 1.05 GB) GGUF model.
+pub const DEFAULT_KUMRU_MINI_MODEL_PATH: &str =
+    "./artifacts/llm/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf";
+
+/// Resolves the best available local Kumru GGUF model in priority order:
+/// 1. `kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf` (1.36 GB, 50% Top-1)
+/// 2. `kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf` (1.05 GB, 15L pruned)
+/// 3. `kumru-2b-tr-autocomplete-Q8_0.gguf` (2.35 GB, full Q8_0)
+#[must_use]
+pub fn resolve_default_kumru_model_path() -> PathBuf {
+    for candidate in [
+        DEFAULT_KUMRU_WSP_V3_MODEL_PATH,
+        DEFAULT_KUMRU_MINI_MODEL_PATH,
+        DEFAULT_KUMRU_MODEL_PATH,
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return p;
+        }
+    }
+    PathBuf::from(DEFAULT_KUMRU_MODEL_PATH)
+}
+
 /// Configuration for spawning and supervising `llama-server.exe`.
 #[derive(Debug, Clone)]
 pub struct LlamaServerConfig {
