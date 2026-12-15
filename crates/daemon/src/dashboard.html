@@ -1139,6 +1139,48 @@
       backdrop-filter: blur(8px);
       -webkit-backdrop-filter: blur(8px);
     }
+    #legal-modal { z-index: 110; }
+    .consent-box {
+      width: 100%;
+      max-width: 540px;
+      text-align: left;
+      padding: 11px 14px;
+      border-radius: 12px;
+      background: var(--bg-surface);
+      border: 1px solid var(--hairline);
+      font-size: 12px;
+      color: var(--ink-secondary);
+      line-height: 1.5;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .consent-check {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      color: var(--ink);
+      font-weight: 560;
+      user-select: none;
+    }
+    .consent-check input { width: 15px; height: 15px; accent-color: var(--ink); cursor: pointer; flex-shrink: 0; }
+    .link-inline {
+      background: none;
+      border: none;
+      padding: 0;
+      color: var(--ink);
+      font-size: inherit;
+      font-weight: 600;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      cursor: pointer;
+    }
+    .btn-primary:disabled, .btn-secondary:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+      transform: none !important;
+    }
     .modal-backdrop.open {
       display: flex;
       animation: fadeIn 180ms var(--ease-out);
@@ -1856,11 +1898,21 @@
           <rect x="29.5" y="29" width="15.5" height="6.8" rx="3.4" fill="#B2AFA8"/>
           <circle cx="43.5" cy="43.5" r="5.2" fill="#E85D3F"/>
         </svg>
-        <h2 id="hw-modal-title">Bilgisayarına özel Türkçe AI kurulumu</h2>
+        <h2 id="hw-modal-title">TR Flow'a hoş geldin</h2>
         <p>
           İstersen ekran kartını (VRAM), işlemcini ve RAM miktarını cihazında anlık tarayıp
-          sana özel <strong>3 seçenek</strong> çıkaralım: <em>Sınırları Zorla</em>, <em>Önerilen + RAG</em> ve <em>Ultra Hafif</em>.
+          sana özel <strong>3 model seçeneği</strong> çıkaralım, ya da atlayıp elle seçebilirsin.
         </p>
+        <div id="first-run-consent" class="consent-box">
+          <div>
+            <strong>Sıfır Veri Toplama (KVKK):</strong> TR Flow %100 cihaz içi çalışır; tuş vuruşların, metinlerin veya telemetri asla sunucuya gönderilmez.
+            <button type="button" id="btn-intro-read-legal" class="link-inline">KVKK, Gizlilik ve Kullanım Koşulları'nı oku</button>
+          </div>
+          <label class="consent-check">
+            <input type="checkbox" id="chk-accept-legal" />
+            <span>KVKK, Gizlilik Beyanı ve Kullanım Koşulları'nı okudum, kabul ediyorum.</span>
+          </label>
+        </div>
         <div class="modal-intro-actions">
           <button id="btn-run-hw-scan" class="btn-primary" style="height:38px;padding:0 20px;font-size:13px;">Sistemimi Tara &amp; 3 Seçenek Göster</button>
           <button id="btn-skip-hw-scan" class="btn-secondary" style="height:38px;padding:0 16px;">Şimdi Atla (Elle Seç)</button>
@@ -2161,10 +2213,30 @@
     const hwModal = document.getElementById("hw-modal");
     const hwIntro = document.getElementById("hw-stage-intro");
     const hwCardsStage = document.getElementById("hw-stage-cards");
+    const consentBox = document.getElementById("first-run-consent");
+    const chkLegal = document.getElementById("chk-accept-legal");
+    const btnRunScan = document.getElementById("btn-run-hw-scan");
+    const btnSkipScan = document.getElementById("btn-skip-hw-scan");
+    let requireFirstRunConsent = false;
 
-    function openScannerModal(autoScan) {
+    function syncConsentButtons() {
+      const locked = requireFirstRunConsent && !chkLegal.checked;
+      btnRunScan.disabled = locked;
+      btnSkipScan.disabled = locked;
+    }
+
+    chkLegal.addEventListener("change", syncConsentButtons);
+    document.getElementById("btn-intro-read-legal").addEventListener("click", () => {
+      legalModal.classList.add("open");
+    });
+
+    function openScannerModal(autoScan, isFirstRun) {
+      requireFirstRunConsent = !!isFirstRun;
+      consentBox.style.display = requireFirstRunConsent ? "flex" : "none";
+      if (!requireFirstRunConsent) chkLegal.checked = true;
+      syncConsentButtons();
       hwModal.classList.add("open");
-      if (autoScan) {
+      if (autoScan && !requireFirstRunConsent) {
         runHardwareScan();
       } else {
         hwIntro.style.display = "flex";
@@ -2173,6 +2245,11 @@
     }
 
     function closeScannerModal(dismissPermanent) {
+      if (requireFirstRunConsent && !chkLegal.checked) {
+        toast("Devam etmek için KVKK ve Kullanım Koşulları'nı onaylayın");
+        return;
+      }
+      requireFirstRunConsent = false;
       hwModal.classList.remove("open");
       if (dismissPermanent && state && !state.onboarding_dismissed) {
         patchSettings({ onboarding_dismissed: true }).catch(() => {});
@@ -2699,7 +2776,7 @@
       if (onboardingChecked || !state || !modelsSnap) return;
       onboardingChecked = true;
       if (!state.onboarding_dismissed) {
-        openScannerModal(false);
+        openScannerModal(false, true);
       }
     }
 
