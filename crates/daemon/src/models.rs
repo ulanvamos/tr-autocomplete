@@ -1,15 +1,16 @@
-//! Local Turkish AI Model Hub & 1-click resumable Hugging Face downloader.
+//! Dynamic Turkish AI Model Hub, remote `catalog/models.json` sync, 1-click resumable
+//! Hugging Face downloader, and native Windows local `.gguf` file picker.
 //!
-//! Exposes every verified GGUF quantization across both Completion LLMs (shown in the
-//! **Modeller** tab) and Turkish Auto-RAG Embedding models (shown in the **Hafıza & Notlar** tab),
-//! using Windows' built-in `curl.exe` (`CREATE_NO_WINDOW`) for zero-C++/OpenSSL resumable downloads.
+//! Catalog updates (new models, renamed GGUFs, new quantizations) are pulled live from
+//! `https://raw.githubusercontent.com/ulanvamos/tr-autocomplete/main/catalog/models.json`
+//! and cached at `%LOCALAPPDATA%\TrAutocomplete\models_catalog.json` — zero `.exe` rebuild required.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,13 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Compile-time embedded fallback catalog (`catalog/models.json`) for 100% offline first runs.
+pub const EMBEDDED_CATALOG_JSON: &str = include_str!("../../../catalog/models.json");
+
+/// Live GitHub raw catalog URL fetched in the background so model updates never require an `.exe` rebuild.
+pub const REMOTE_CATALOG_URL: &str =
+    "https://raw.githubusercontent.com/ulanvamos/tr-autocomplete/main/catalog/models.json";
+
 /// Kind of local Turkish AI model in the TR Flow catalog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -32,297 +40,42 @@ pub enum ModelRole {
     Rag,
 }
 
-/// Static catalog entry describing one verified GGUF quantization on Hugging Face.
-#[derive(Debug, Clone)]
+/// Dynamic catalog entry describing one verified GGUF quantization.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCatalogSpec {
-    pub id: &'static str,
-    pub family_id: &'static str,
-    pub family_name: &'static str,
-    pub name: &'static str,
-    pub subtitle: &'static str,
-    pub badge: &'static str,
-    pub quant: &'static str,
-    pub quant_note: &'static str,
+    pub id: String,
+    pub family_id: String,
+    pub family_name: String,
+    pub name: String,
+    pub subtitle: String,
+    pub badge: String,
+    pub quant: String,
+    pub quant_note: String,
+    #[serde(default)]
     pub recommended: bool,
     pub role: ModelRole,
-    pub filename: &'static str,
-    pub alias_filename: Option<&'static str>,
+    pub filename: String,
+    #[serde(default)]
+    pub alias_filename: Option<String>,
     pub expected_bytes: u64,
-    pub vram_hint: &'static str,
-    pub license_note: &'static str,
-    pub url: &'static str,
+    pub vram_hint: String,
+    pub license_note: String,
+    pub url: String,
 }
 
-/// Complete verified catalog of TR Flow's 100% Turkish GGUF models & every quantization.
-pub const MODEL_CATALOG: &[ModelCatalogSpec] = &[
-    // =========================================================================
-    // LLM FAMILY 1: Ulanvamos-Bilge-5B WSP (3 quantizations)
-    // =========================================================================
-    ModelCatalogSpec {
-        id: "bilge-5b-q4km",
-        family_id: "bilge-5b",
-        family_name: "Ulanvamos-Bilge-5B WSP",
-        name: "Ulanvamos-Bilge-5B WSP · Q4_K_M",
-        subtitle: "144K Bilge sözlüğü · 24 katman + Woodbury MLP + Derin SVD WSP · 1.81× Kumru",
-        badge: "Pro · Amiral Gemisi",
-        quant: "Q4_K_M",
-        quant_note: "En yüksek 4-bit hassasiyet · 6–8 GB+ GPU",
-        recommended: false,
-        role: ModelRole::Llm,
-        filename: "ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
-        alias_filename: None,
-        expected_bytes: 3_229_721_120,
-        vram_hint: "~3.4 GB VRAM",
-        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
-        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf/resolve/main/ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
-    },
-    ModelCatalogSpec {
-        id: "bilge-5b-iq4xs",
-        family_id: "bilge-5b",
-        family_name: "Ulanvamos-Bilge-5B WSP",
-        name: "Ulanvamos-Bilge-5B WSP · IQ4_XS",
-        subtitle: "144K Bilge sözlüğü · 24 katman + Woodbury MLP + Derin SVD WSP · 1.81× Kumru",
-        badge: "Pro · Amiral Gemisi",
-        quant: "IQ4_XS",
-        quant_note: "Önerilen · 6 GB GPU + RAG dengesi",
-        recommended: true,
-        role: ModelRole::Llm,
-        filename: "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
-        alias_filename: None,
-        expected_bytes: 2_958_451_232,
-        vram_hint: "~3.0 GB VRAM",
-        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
-        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf/resolve/main/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
-    },
-    ModelCatalogSpec {
-        id: "bilge-5b-iq3m",
-        family_id: "bilge-5b",
-        family_name: "Ulanvamos-Bilge-5B WSP",
-        name: "Ulanvamos-Bilge-5B WSP · IQ3_M",
-        subtitle: "144K Bilge sözlüğü · 24 katman + Woodbury MLP + Derin SVD WSP · 1.81× Kumru",
-        badge: "Pro · Amiral Gemisi",
-        quant: "IQ3_M",
-        quant_note: "Kompakt 3-bit imatrix · 4–6 GB GPU",
-        recommended: false,
-        role: ModelRole::Llm,
-        filename: "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf",
-        alias_filename: None,
-        expected_bytes: 2_557_432_352,
-        vram_hint: "~2.7 GB VRAM",
-        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
-        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf/resolve/main/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf",
-    },
-    // =========================================================================
-    // LLM FAMILY 2: Kumru-2B WSP (4 quantizations)
-    // =========================================================================
-    ModelCatalogSpec {
-        id: "kumru-2b-q8",
-        family_id: "kumru-2b",
-        family_name: "Kumru-2B WSP",
-        name: "Kumru-2B WSP · Q8_0",
-        subtitle: "18 katman · Tam Türkçe WSP modeli · 4 GB+ GPU'larda hızlı yanıt",
-        badge: "Dengeli",
-        quant: "Q8_0",
-        quant_note: "Tam 8-bit kayıpsız hassasiyet",
-        recommended: false,
-        role: ModelRole::Llm,
-        filename: "kumru-2b-tr-autocomplete-wsp-Q8_0.gguf",
-        alias_filename: Some("kumru-2b-tr-autocomplete-Q8_0.gguf"),
-        expected_bytes: 2_526_041_344,
-        vram_hint: "~2.6 GB VRAM",
-        license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
-        url: "https://huggingface.co/ulanvamos/kumru-2b-tr-autocomplete-gguf/resolve/main/kumru-2b-tr-autocomplete-wsp-Q8_0.gguf",
-    },
-    ModelCatalogSpec {
-        id: "kumru-2b-q5km",
-        family_id: "kumru-2b",
-        family_name: "Kumru-2B WSP",
-        name: "Kumru-2B WSP · Q5_K_M",
-        subtitle: "18 katman · Tam Türkçe WSP modeli · 4 GB+ GPU'larda hızlı yanıt",
-        badge: "Dengeli",
-        quant: "Q5_K_M",
-        quant_note: "Yüksek 5-bit kalite · Dengeli boyut",
-        recommended: false,
-        role: ModelRole::Llm,
-        filename: "kumru-2b-tr-autocomplete-wsp-Q5_K_M.gguf",
-        alias_filename: Some("kumru-2b-tr-autocomplete-Q5_K_M.gguf"),
-        expected_bytes: 1_697_240_320,
-        vram_hint: "~1.8 GB VRAM",
-        license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
-        url: "https://huggingface.co/ulanvamos/kumru-2b-tr-autocomplete-gguf/resolve/main/kumru-2b-tr-autocomplete-wsp-Q5_K_M.gguf",
-    },
-    ModelCatalogSpec {
-        id: "kumru-2b-q4km",
-        family_id: "kumru-2b",
-        family_name: "Kumru-2B WSP",
-        name: "Kumru-2B WSP · Q4_K_M",
-        subtitle: "18 katman · Tam Türkçe WSP modeli · 4 GB+ GPU'larda hızlı yanıt",
-        badge: "Dengeli",
-        quant: "Q4_K_M",
-        quant_note: "Önerilen · İmatrix 4-bit en iyi hız/kalite",
-        recommended: true,
-        role: ModelRole::Llm,
-        filename: "kumru-2b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
-        alias_filename: Some("kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf"),
-        expected_bytes: 1_458_558_400,
-        vram_hint: "~1.5 GB VRAM",
-        license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
-        url: "https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf/resolve/main/kumru-2b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
-    },
-    ModelCatalogSpec {
-        id: "kumru-2b-iq4xs",
-        family_id: "kumru-2b",
-        family_name: "Kumru-2B WSP",
-        name: "Kumru-2B WSP · IQ4_XS",
-        subtitle: "18 katman · Tam Türkçe WSP modeli · 4 GB+ GPU'larda hızlı yanıt",
-        badge: "Dengeli",
-        quant: "IQ4_XS",
-        quant_note: "Daha hafif 4-bit imatrix",
-        recommended: false,
-        role: ModelRole::Llm,
-        filename: "kumru-2b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
-        alias_filename: Some("kumru-2b-tr-autocomplete-wsp-v3-IQ4_XS-imatrix.gguf"),
-        expected_bytes: 1_313_289_664,
-        vram_hint: "~1.4 GB VRAM",
-        license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
-        url: "https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf/resolve/main/kumru-2b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
-    },
-    // =========================================================================
-    // LLM FAMILY 3: Kumru-Mini-15L WSP (1 ultra-compact pruned quantization)
-    // =========================================================================
-    ModelCatalogSpec {
-        id: "kumru-mini-15l-iq4xs",
-        family_id: "kumru-mini-15l",
-        family_name: "Kumru-Mini-15L WSP",
-        name: "Kumru-Mini-15L WSP · IQ4_XS",
-        subtitle: "15 katman budanmış + damıtılmış · En düşük VRAM ve pil dostu",
-        badge: "Ultra Hafif",
-        quant: "IQ4_XS",
-        quant_note: "Önerilen · 1.18 GB VRAM · Pil dostu",
-        recommended: true,
-        role: ModelRole::Llm,
-        filename: "kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf",
-        alias_filename: None,
-        expected_bytes: 1_129_484_160,
-        vram_hint: "~1.18 GB VRAM",
-        license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
-        url: "https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf/resolve/main/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf",
-    },
-    // =========================================================================
-    // RAG FAMILY 1: Ulanvamos-Bilge-Mini-13L RAG (3 quantizations — Hafıza & Notlar sekmesinde!)
-    // =========================================================================
-    ModelCatalogSpec {
-        id: "bilge-13l-rag-q8",
-        family_id: "bilge-13l-rag",
-        family_name: "Ulanvamos-Bilge-Mini-13L RAG",
-        name: "Ulanvamos-Bilge-Mini-13L RAG · Q8_0",
-        subtitle: "13 katman budanmış + 8K Türkçe çiftle damıtılmış Auto-RAG (%100 Recall@3)",
-        badge: "Önerilen RAG",
-        quant: "Q8_0",
-        quant_note: "Kayıpsız 8-bit vektör hassasiyeti",
-        recommended: false,
-        role: ModelRole::Rag,
-        filename: "ulanvamos-bilge-mini-13l-rag-Q8_0.gguf",
-        alias_filename: None,
-        expected_bytes: 1_159_213_120,
-        vram_hint: "~1.3 GB VRAM",
-        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
-        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf/resolve/main/ulanvamos-bilge-mini-13l-rag-Q8_0.gguf",
-    },
-    ModelCatalogSpec {
-        id: "bilge-13l-rag-q4km",
-        family_id: "bilge-13l-rag",
-        family_name: "Ulanvamos-Bilge-Mini-13L RAG",
-        name: "Ulanvamos-Bilge-Mini-13L RAG · Q4_K_M",
-        subtitle: "13 katman budanmış + 8K Türkçe çiftle damıtılmış Auto-RAG (%100 Recall@3)",
-        badge: "Önerilen RAG",
-        quant: "Q4_K_M",
-        quant_note: "Önerilen · Hız & boyut dengesi",
-        recommended: true,
-        role: ModelRole::Rag,
-        filename: "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf",
-        alias_filename: None,
-        expected_bytes: 720_050_240,
-        vram_hint: "~0.85 GB VRAM",
-        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
-        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf/resolve/main/ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf",
-    },
-    ModelCatalogSpec {
-        id: "bilge-13l-rag-q3km",
-        family_id: "bilge-13l-rag",
-        family_name: "Ulanvamos-Bilge-Mini-13L RAG",
-        name: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M",
-        subtitle: "13 katman budanmış + 8K Türkçe çiftle damıtılmış Auto-RAG (%100 Recall@3)",
-        badge: "Önerilen RAG",
-        quant: "Q3_K_M",
-        quant_note: "En kompakt RAG · 4–6 GB GPU dostu",
-        recommended: false,
-        role: ModelRole::Rag,
-        filename: "ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf",
-        alias_filename: None,
-        expected_bytes: 625_752_128,
-        vram_hint: "~0.72 GB VRAM",
-        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
-        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf/resolve/main/ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf",
-    },
-    // =========================================================================
-    // RAG FAMILY 2: Ulanvamos-Bilge-1B RAG (Full 16L, 3 quantizations)
-    // =========================================================================
-    ModelCatalogSpec {
-        id: "bilge-1b-rag-q4km",
-        family_id: "bilge-1b-rag",
-        family_name: "Ulanvamos-Bilge-1B RAG (Tam 16L)",
-        name: "Ulanvamos-Bilge-1B RAG · Q4_K_M",
-        subtitle: "Tam 16 katman · Yerel llama.cpp bilge pre-tokenizer ile orijinal 2048-boyut",
-        badge: "Tam 16 Katman",
-        quant: "Q4_K_M",
-        quant_note: "Önerilen tam 16L sürüm",
-        recommended: true,
-        role: ModelRole::Rag,
-        filename: "ulanvamos-bilge-1b-rag-Q4_K_M.gguf",
-        alias_filename: Some("bilge-embedding-1b-Q4_K_M.gguf"),
-        expected_bytes: 831_921_792,
-        vram_hint: "~0.95 GB VRAM",
-        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
-        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf/resolve/main/ulanvamos-bilge-1b-rag-Q4_K_M.gguf",
-    },
-    ModelCatalogSpec {
-        id: "bilge-1b-rag-iq4xs",
-        family_id: "bilge-1b-rag",
-        family_name: "Ulanvamos-Bilge-1B RAG (Tam 16L)",
-        name: "Ulanvamos-Bilge-1B RAG · IQ4_XS",
-        subtitle: "Tam 16 katman · Yerel llama.cpp bilge pre-tokenizer ile orijinal 2048-boyut",
-        badge: "Tam 16 Katman",
-        quant: "IQ4_XS",
-        quant_note: "Kompakt 4-bit tam 16L",
-        recommended: false,
-        role: ModelRole::Rag,
-        filename: "ulanvamos-bilge-1b-rag-IQ4_XS.gguf",
-        alias_filename: None,
-        expected_bytes: 772_611_712,
-        vram_hint: "~0.88 GB VRAM",
-        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
-        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf/resolve/main/ulanvamos-bilge-1b-rag-IQ4_XS.gguf",
-    },
-    ModelCatalogSpec {
-        id: "bilge-1b-rag-q3km",
-        family_id: "bilge-1b-rag",
-        family_name: "Ulanvamos-Bilge-1B RAG (Tam 16L)",
-        name: "Ulanvamos-Bilge-1B RAG · Q3_K_M",
-        subtitle: "Tam 16 katman · Yerel llama.cpp bilge pre-tokenizer ile orijinal 2048-boyut",
-        badge: "Tam 16 Katman",
-        quant: "Q3_K_M",
-        quant_note: "En hafif tam 16L",
-        recommended: false,
-        role: ModelRole::Rag,
-        filename: "ulanvamos-bilge-1b-rag-Q3_K_M.gguf",
-        alias_filename: None,
-        expected_bytes: 715_071_104,
-        vram_hint: "~0.80 GB VRAM",
-        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
-        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf/resolve/main/ulanvamos-bilge-1b-rag-Q3_K_M.gguf",
-    },
-];
+/// Top-level JSON envelope stored in `catalog/models.json` and `%LOCALAPPDATA%\TrAutocomplete\models_catalog.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelCatalogFile {
+    #[serde(default = "default_catalog_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at: String,
+    pub models: Vec<ModelCatalogSpec>,
+}
+
+fn default_catalog_version() -> u32 {
+    1
+}
 
 /// Live status of an individual catalog quantization returned by `GET /api/models`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -355,8 +108,12 @@ pub struct ModelItemStatus {
 pub struct ModelsSnapshot {
     pub llm_dir: String,
     pub llama_server_present: bool,
+    pub catalog_source: String,
+    pub catalog_updated_at: String,
     pub active_llm_file: String,
     pub active_rag_file: String,
+    pub custom_llm_path: Option<String>,
+    pub custom_rag_path: Option<String>,
     pub models: Vec<ModelItemStatus>,
 }
 
@@ -370,17 +127,28 @@ struct DownloadState {
     cancel_flag: Arc<AtomicBool>,
 }
 
-/// Thread-safe manager tracking installed GGUFs and background Hugging Face downloads.
+#[derive(Debug, Clone)]
+struct LoadedCatalog {
+    source: String,
+    updated_at: String,
+    models: Vec<ModelCatalogSpec>,
+}
+
+/// Thread-safe manager tracking dynamic catalog entries, custom local `.gguf` files,
+/// disk presence, and background Hugging Face downloads.
 pub struct ModelManager {
     llm_dir: PathBuf,
     llama_server_path: PathBuf,
+    catalog_cache_path: PathBuf,
+    catalog: Arc<RwLock<LoadedCatalog>>,
     active_llm_file: Arc<Mutex<String>>,
     active_rag_file: Arc<Mutex<String>>,
     downloads: Arc<Mutex<HashMap<String, DownloadState>>>,
 }
 
 impl ModelManager {
-    /// Creates a new manager targeting `llm_dir` and `llama_server_path`.
+    /// Creates a new manager targeting `llm_dir` and `llama_server_path`, loading the best
+    /// available local/cached/embedded catalog and triggering a non-blocking remote refresh.
     #[must_use]
     pub fn new(
         llm_dir: PathBuf,
@@ -388,58 +156,114 @@ impl ModelManager {
         active_llm_path: &Path,
         active_rag_path: &Path,
     ) -> Self {
-        let active_llm = active_llm_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        let active_rag = active_rag_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_string();
-        Self {
+        let catalog_cache_path = crate::settings::app_data_dir().join("models_catalog.json");
+        let loaded = load_initial_catalog(&catalog_cache_path);
+
+        let active_llm = active_llm_path.to_string_lossy().into_owned();
+        let active_rag = active_rag_path.to_string_lossy().into_owned();
+
+        let mgr = Self {
             llm_dir,
             llama_server_path,
+            catalog_cache_path,
+            catalog: Arc::new(RwLock::new(loaded)),
             active_llm_file: Arc::new(Mutex::new(active_llm)),
             active_rag_file: Arc::new(Mutex::new(active_rag)),
+            downloads: Arc::new(Mutex::new(HashMap::new())),
+        };
+        mgr.spawn_background_catalog_refresh();
+        mgr
+    }
+
+    /// Creates a manager for unit tests without touching remote network or `%LOCALAPPDATA%`.
+    #[cfg(test)]
+    #[must_use]
+    pub fn new_offline_for_test(
+        llm_dir: PathBuf,
+        llama_server_path: PathBuf,
+        active_llm_path: &Path,
+        active_rag_path: &Path,
+    ) -> Self {
+        let parsed = parse_catalog_json(EMBEDDED_CATALOG_JSON).expect("embedded catalog valid");
+        Self {
+            llm_dir: llm_dir.clone(),
+            llama_server_path,
+            catalog_cache_path: llm_dir.join("models_catalog.json"),
+            catalog: Arc::new(RwLock::new(LoadedCatalog {
+                source: "embedded".to_string(),
+                updated_at: parsed.updated_at,
+                models: parsed.models,
+            })),
+            active_llm_file: Arc::new(Mutex::new(active_llm_path.to_string_lossy().into_owned())),
+            active_rag_file: Arc::new(Mutex::new(active_rag_path.to_string_lossy().into_owned())),
             downloads: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Looks up a catalog spec by `id`.
-    #[must_use]
-    pub fn find_spec(id: &str) -> Option<&'static ModelCatalogSpec> {
-        MODEL_CATALOG.iter().find(|m| m.id == id)
+    /// Spawns a non-blocking startup refresh from GitHub `catalog/models.json`.
+    fn spawn_background_catalog_refresh(&self) {
+        let catalog = Arc::clone(&self.catalog);
+        let cache_path = self.catalog_cache_path.clone();
+        let _ = thread::Builder::new()
+            .name("trflow-catalog-sync".to_string())
+            .spawn(move || {
+                if let Ok(updated) = fetch_and_cache_remote_catalog(&cache_path) {
+                    if let Ok(mut guard) = catalog.write() {
+                        *guard = updated;
+                    }
+                }
+            });
     }
 
-    /// Updates the displayed active LLM filename (after user switches model).
-    pub fn set_active_llm_file(&self, filename: String) {
+    /// Synchronously refreshes the model catalog from GitHub `catalog/models.json` on user request.
+    pub fn refresh_remote_catalog(&self) -> Result<usize, String> {
+        let updated = fetch_and_cache_remote_catalog(&self.catalog_cache_path)?;
+        let count = updated.models.len();
+        if let Ok(mut guard) = self.catalog.write() {
+            *guard = updated;
+        }
+        Ok(count)
+    }
+
+    /// Looks up a catalog spec by `id` in the live catalog.
+    #[must_use]
+    pub fn find_spec(&self, id: &str) -> Option<ModelCatalogSpec> {
+        self.catalog
+            .read()
+            .ok()?
+            .models
+            .iter()
+            .find(|m| m.id == id)
+            .cloned()
+    }
+
+    /// Updates the displayed active LLM path/filename (after user switches model or picks local `.gguf`).
+    pub fn set_active_llm_file(&self, path_or_filename: String) {
         if let Ok(mut g) = self.active_llm_file.lock() {
-            *g = filename;
+            *g = path_or_filename;
         }
     }
 
-    /// Updates the displayed active RAG filename (after user switches RAG model).
-    pub fn set_active_rag_file(&self, filename: String) {
+    /// Updates the displayed active RAG path/filename (after user switches RAG model or picks local `.gguf`).
+    pub fn set_active_rag_file(&self, path_or_filename: String) {
         if let Ok(mut g) = self.active_rag_file.lock() {
-            *g = filename;
+            *g = path_or_filename;
         }
     }
 
     /// Resolves the on-disk path (checking canonical filename first, then optional legacy alias).
     fn resolve_installed_file(&self, spec: &ModelCatalogSpec) -> Option<(PathBuf, String, u64)> {
-        let primary = self.llm_dir.join(spec.filename);
+        let primary = self.llm_dir.join(&spec.filename);
         if let Ok(meta) = fs::metadata(&primary) {
             if primary.is_file() && meta.len() > 10 * 1024 * 1024 {
-                return Some((primary, spec.filename.to_string(), meta.len()));
+                return Some((primary, spec.filename.clone(), meta.len()));
             }
         }
-        if let Some(alias) = spec.alias_filename {
+        if let Some(ref alias) = spec.alias_filename {
             let alt = self.llm_dir.join(alias);
             if let Ok(meta) = fs::metadata(&alt) {
                 if alt.is_file() && meta.len() > 10 * 1024 * 1024 {
-                    return Some((alt, alias.to_string(), meta.len()));
+                    return Some((alt, alias.clone(), meta.len()));
                 }
             }
         }
@@ -449,71 +273,94 @@ impl ModelManager {
     /// Returns the actual filename to persist when selecting a catalog ID (alias-aware).
     #[must_use]
     pub fn effective_filename_for(&self, id: &str) -> Option<String> {
-        let spec = Self::find_spec(id)?;
-        if let Some((_, fname, _)) = self.resolve_installed_file(spec) {
+        let spec = self.find_spec(id)?;
+        if let Some((_, fname, _)) = self.resolve_installed_file(&spec) {
             Some(fname)
         } else {
-            Some(spec.filename.to_string())
+            Some(spec.filename)
         }
     }
 
     /// Returns whether a catalog ID is already present on disk.
     #[must_use]
     pub fn is_installed(&self, id: &str) -> bool {
-        Self::find_spec(id)
-            .and_then(|spec| self.resolve_installed_file(spec))
+        self.find_spec(id)
+            .and_then(|spec| self.resolve_installed_file(&spec))
             .is_some()
     }
 
-    /// Returns the full path inside `llm_dir` for a catalog model ID.
-    #[must_use]
-    pub fn model_path_for(&self, id: &str) -> Option<PathBuf> {
-        let spec = Self::find_spec(id)?;
-        if let Some((path, _, _)) = self.resolve_installed_file(spec) {
-            Some(path)
-        } else {
-            Some(self.llm_dir.join(spec.filename))
-        }
-    }
-
-    /// Builds a fresh snapshot of all catalog models, disk presence, and active downloads.
+    /// Builds a fresh snapshot of all catalog models, custom local paths, disk presence, and downloads.
     #[must_use]
     pub fn snapshot(&self) -> ModelsSnapshot {
-        let active_llm = self
+        let active_llm_raw = self
             .active_llm_file
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let active_rag = self
+        let active_rag_raw = self
             .active_rag_file
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let active_llm_name = Path::new(&active_llm_raw)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&active_llm_raw)
+            .to_string();
+        let active_rag_name = Path::new(&active_rag_raw)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&active_rag_raw)
+            .to_string();
+
         let dl_map = self
             .downloads
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
 
-        let models = MODEL_CATALOG
+        let cat = self
+            .catalog
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| load_embedded_catalog());
+
+        let mut any_catalog_llm_active = false;
+        let mut any_catalog_rag_active = false;
+
+        let models: Vec<ModelItemStatus> = cat
+            .models
             .iter()
             .map(|spec| {
                 let installed_hit = self.resolve_installed_file(spec);
                 let installed = installed_hit.is_some();
                 let installed_bytes = installed_hit.as_ref().map_or(0, |(_, _, b)| *b);
                 let matches_active = |active_name: &str| -> bool {
-                    active_name.eq_ignore_ascii_case(spec.filename)
+                    active_name.eq_ignore_ascii_case(&spec.filename)
                         || spec
                             .alias_filename
+                            .as_deref()
                             .is_some_and(|a| active_name.eq_ignore_ascii_case(a))
                 };
                 let active = match spec.role {
-                    ModelRole::Llm => installed && matches_active(&active_llm),
-                    ModelRole::Rag => installed && matches_active(&active_rag),
+                    ModelRole::Llm => {
+                        let a = installed && matches_active(&active_llm_name);
+                        if a {
+                            any_catalog_llm_active = true;
+                        }
+                        a
+                    }
+                    ModelRole::Rag => {
+                        let a = installed && matches_active(&active_rag_name);
+                        if a {
+                            any_catalog_rag_active = true;
+                        }
+                        a
+                    }
                 };
 
                 let (downloading, progress_pct, speed_mb_s, error) =
-                    if let Some(dl) = dl_map.get(spec.id) {
+                    if let Some(dl) = dl_map.get(&spec.id) {
                         let pct = if dl.expected_bytes > 0 {
                             ((dl.downloaded_bytes as f64 / dl.expected_bytes as f64) * 100.0)
                                 .clamp(0.0, 99.9) as f32
@@ -531,19 +378,19 @@ impl ModelManager {
                     };
 
                 ModelItemStatus {
-                    id: spec.id.to_string(),
-                    family_id: spec.family_id.to_string(),
-                    family_name: spec.family_name.to_string(),
-                    name: spec.name.to_string(),
-                    subtitle: spec.subtitle.to_string(),
-                    badge: spec.badge.to_string(),
-                    quant: spec.quant.to_string(),
-                    quant_note: spec.quant_note.to_string(),
+                    id: spec.id.clone(),
+                    family_id: spec.family_id.clone(),
+                    family_name: spec.family_name.clone(),
+                    name: spec.name.clone(),
+                    subtitle: spec.subtitle.clone(),
+                    badge: spec.badge.clone(),
+                    quant: spec.quant.clone(),
+                    quant_note: spec.quant_note.clone(),
                     recommended: spec.recommended,
                     role: spec.role,
-                    filename: spec.filename.to_string(),
-                    vram_hint: spec.vram_hint.to_string(),
-                    license_note: spec.license_note.to_string(),
+                    filename: spec.filename.clone(),
+                    vram_hint: spec.vram_hint.clone(),
+                    license_note: spec.license_note.clone(),
                     expected_mb: spec.expected_bytes / (1024 * 1024),
                     installed,
                     installed_mb: installed_bytes / (1024 * 1024),
@@ -556,23 +403,41 @@ impl ModelManager {
             })
             .collect();
 
+        let custom_llm_path =
+            if !any_catalog_llm_active && !active_llm_raw.trim().is_empty() && Path::new(&active_llm_raw).is_file() {
+                Some(active_llm_raw.clone())
+            } else {
+                None
+            };
+        let custom_rag_path =
+            if !any_catalog_rag_active && !active_rag_raw.trim().is_empty() && Path::new(&active_rag_raw).is_file() {
+                Some(active_rag_raw.clone())
+            } else {
+                None
+            };
+
         ModelsSnapshot {
             llm_dir: self.llm_dir.display().to_string(),
             llama_server_present: self.llama_server_path.is_file(),
-            active_llm_file: active_llm,
-            active_rag_file: active_rag,
+            catalog_source: cat.source,
+            catalog_updated_at: cat.updated_at,
+            active_llm_file: active_llm_name,
+            active_rag_file: active_rag_name,
+            custom_llm_path,
+            custom_rag_path,
             models,
         }
     }
 
     /// Starts a resumable background Hugging Face download via Windows built-in `curl.exe`.
     pub fn start_download(&self, id: &str) -> Result<(), String> {
-        let spec = Self::find_spec(id)
+        let spec = self
+            .find_spec(id)
             .ok_or_else(|| format!("Bilinmeyen model kimliği: {id}"))?;
-        if self.resolve_installed_file(spec).is_some() {
+        if self.resolve_installed_file(&spec).is_some() {
             return Ok(());
         }
-        let final_path = self.llm_dir.join(spec.filename);
+        let final_path = self.llm_dir.join(&spec.filename);
         fs::create_dir_all(&self.llm_dir)
             .map_err(|e| format!("Model klasörü oluşturulamadı: {e}"))?;
 
@@ -601,8 +466,8 @@ impl ModelManager {
         }
 
         let part_path = self.llm_dir.join(format!("{}.part", spec.filename));
-        let url = spec.url.to_string();
-        let model_id = spec.id.to_string();
+        let url = spec.url.clone();
+        let model_id = spec.id.clone();
         let expected_bytes = spec.expected_bytes;
         let downloads = Arc::clone(&self.downloads);
 
@@ -729,10 +594,11 @@ impl ModelManager {
 
     /// Deletes a downloaded GGUF (and any partial `.part` or alias file) from disk.
     pub fn delete_model(&self, id: &str) -> Result<(), String> {
-        let spec = Self::find_spec(id)
+        let spec = self
+            .find_spec(id)
             .ok_or_else(|| format!("Bilinmeyen model kimliği: {id}"))?;
         self.cancel_download(id);
-        let final_path = self.llm_dir.join(spec.filename);
+        let final_path = self.llm_dir.join(&spec.filename);
         let part_path = self.llm_dir.join(format!("{}.part", spec.filename));
         if part_path.exists() {
             let _ = fs::remove_file(&part_path);
@@ -741,7 +607,7 @@ impl ModelManager {
             fs::remove_file(&final_path)
                 .map_err(|e| format!("Model silinemedi (kullanımda olabilir): {e}"))?;
         }
-        if let Some(alias) = spec.alias_filename {
+        if let Some(ref alias) = spec.alias_filename {
             let alt = self.llm_dir.join(alias);
             if alt.exists() {
                 fs::remove_file(&alt)
@@ -750,6 +616,198 @@ impl ModelManager {
         }
         Ok(())
     }
+}
+
+fn parse_catalog_json(raw: &str) -> Result<ModelCatalogFile, String> {
+    let parsed: ModelCatalogFile =
+        serde_json::from_str(raw).map_err(|e| format!("Katalog JSON hatası: {e}"))?;
+    if parsed.models.is_empty() {
+        return Err("Katalog boş".to_string());
+    }
+    Ok(parsed)
+}
+
+fn load_embedded_catalog() -> LoadedCatalog {
+    let parsed = parse_catalog_json(EMBEDDED_CATALOG_JSON).expect("embedded catalog/models.json");
+    LoadedCatalog {
+        source: "yerleşik".to_string(),
+        updated_at: parsed.updated_at,
+        models: parsed.models,
+    }
+}
+
+fn load_initial_catalog(cache_path: &Path) -> LoadedCatalog {
+    // 1. Local editable `catalog/models.json` beside the app (if user/dev placed one)
+    let local_override = crate::settings::resolve_app_path("catalog/models.json");
+    if local_override.is_file() {
+        if let Ok(raw) = fs::read_to_string(&local_override) {
+            if let Ok(parsed) = parse_catalog_json(&raw) {
+                return LoadedCatalog {
+                    source: "yerel".to_string(),
+                    updated_at: parsed.updated_at,
+                    models: parsed.models,
+                };
+            }
+        }
+    }
+
+    // 2. Cached remote catalog in %LOCALAPPDATA%\TrAutocomplete\models_catalog.json
+    if cache_path.is_file() {
+        if let Ok(raw) = fs::read_to_string(cache_path) {
+            if let Ok(parsed) = parse_catalog_json(&raw) {
+                return LoadedCatalog {
+                    source: "önbellek".to_string(),
+                    updated_at: parsed.updated_at,
+                    models: parsed.models,
+                };
+            }
+        }
+    }
+
+    // 3. Embedded compile-time fallback
+    load_embedded_catalog()
+}
+
+fn fetch_and_cache_remote_catalog(cache_path: &Path) -> Result<LoadedCatalog, String> {
+    let mut cmd = Command::new("curl.exe");
+    cmd.args(["-fsSL", "--max-time", "8", REMOTE_CATALOG_URL])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Katalog indirilemedi: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "Uzak katalog erişilemedi (kod {:?})",
+            output.status.code()
+        ));
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    let parsed = parse_catalog_json(&raw)?;
+
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = cache_path.with_extension("json.tmp");
+    if fs::write(&tmp, raw.as_bytes()).is_ok() {
+        let _ = fs::rename(&tmp, cache_path);
+    }
+
+    info!(
+        count = parsed.models.len(),
+        updated_at = %parsed.updated_at,
+        "Synced live model catalog from GitHub"
+    );
+    Ok(LoadedCatalog {
+        source: "güncel".to_string(),
+        updated_at: parsed.updated_at,
+        models: parsed.models,
+    })
+}
+
+/// Opens the native Windows File Explorer open-file dialog filtered to `*.gguf` files.
+/// Zero external crates; runs directly via `comdlg32.dll::GetOpenFileNameW`.
+#[cfg(windows)]
+#[must_use]
+pub fn pick_local_gguf_dialog(title: &str) -> Option<PathBuf> {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct OpenFileNameW {
+        lStructSize: u32,
+        hwndOwner: isize,
+        hInstance: isize,
+        lpstrFilter: *const u16,
+        lpstrCustomFilter: *mut u16,
+        nMaxCustFilter: u32,
+        nFilterIndex: u32,
+        lpstrFile: *mut u16,
+        nMaxFile: u32,
+        lpstrFileTitle: *mut u16,
+        nMaxFileTitle: u32,
+        lpstrInitialDir: *const u16,
+        lpstrTitle: *const u16,
+        Flags: u32,
+        nFileOffset: u16,
+        nFileExtension: u16,
+        lpstrDefExt: *const u16,
+        lCustData: isize,
+        lpfnHook: isize,
+        lpTemplateName: *const u16,
+        pvReserved: *mut core::ffi::c_void,
+        dwReserved: u32,
+        FlagsEx: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    let filter: Vec<u16> = "GGUF Modelleri (*.gguf)\0*.gguf\0Tüm Dosyalar (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut file_buf = vec![0u16; 4096];
+
+    let mut ofn = OpenFileNameW {
+        lStructSize: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwndOwner: 0,
+        hInstance: 0,
+        lpstrFilter: filter.as_ptr(),
+        lpstrCustomFilter: std::ptr::null_mut(),
+        nMaxCustFilter: 0,
+        nFilterIndex: 1,
+        lpstrFile: file_buf.as_mut_ptr(),
+        nMaxFile: file_buf.len() as u32,
+        lpstrFileTitle: std::ptr::null_mut(),
+        nMaxFileTitle: 0,
+        lpstrInitialDir: std::ptr::null(),
+        lpstrTitle: title_w.as_ptr(),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        nFileOffset: 0,
+        nFileExtension: 0,
+        lpstrDefExt: std::ptr::null(),
+        lCustData: 0,
+        lpfnHook: 0,
+        lpTemplateName: std::ptr::null(),
+        pvReserved: std::ptr::null_mut(),
+        dwReserved: 0,
+        FlagsEx: 0,
+    };
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let len = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..len]);
+    let p = PathBuf::from(path_str);
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub fn pick_local_gguf_dialog(_title: &str) -> Option<PathBuf> {
+    None
 }
 
 fn set_dl_error(downloads: &Arc<Mutex<HashMap<String, DownloadState>>>, id: &str, msg: String) {
@@ -768,7 +826,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn catalog_exposes_all_llm_and_rag_quantizations_and_detects_active() {
+    fn catalog_exposes_all_llm_and_rag_quantizations_and_detects_active_and_custom() {
         let dir = tempdir().expect("tempdir");
         let bilge_path = dir
             .path()
@@ -780,14 +838,13 @@ mod tests {
         let rf = fs::File::create(&rag_alias).expect("create rag");
         rf.set_len(12 * 1024 * 1024).expect("set_len rag");
 
-        let mgr = ModelManager::new(
+        let mgr = ModelManager::new_offline_for_test(
             dir.path().to_path_buf(),
             dir.path().join("llama-server.exe"),
             &bilge_path,
             &rag_alias,
         );
         let snap = mgr.snapshot();
-        assert_eq!(snap.models.len(), MODEL_CATALOG.len());
         assert_eq!(
             snap.models.iter().filter(|m| m.role == ModelRole::Llm).count(),
             8
@@ -796,6 +853,7 @@ mod tests {
             snap.models.iter().filter(|m| m.role == ModelRole::Rag).count(),
             6
         );
+        assert!(snap.custom_llm_path.is_none());
 
         let bilge = snap.models.iter().find(|m| m.id == "bilge-5b-iq4xs").unwrap();
         assert!(bilge.installed);
@@ -804,5 +862,15 @@ mod tests {
         let rag = snap.models.iter().find(|m| m.id == "bilge-1b-rag-q4km").unwrap();
         assert!(rag.installed);
         assert!(rag.active);
+
+        // Switching to a custom arbitrary local .gguf surfaces custom_llm_path cleanly
+        let custom_path = dir.path().join("my-custom-qwen3.gguf");
+        fs::write(&custom_path, b"gguf").expect("write custom");
+        mgr.set_active_llm_file(custom_path.to_string_lossy().into_owned());
+        let snap2 = mgr.snapshot();
+        assert_eq!(
+            snap2.custom_llm_path.as_deref(),
+            Some(custom_path.to_string_lossy().as_ref())
+        );
     }
 }

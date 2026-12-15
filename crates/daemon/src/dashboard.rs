@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 
 use crate::hardware::scan_system_and_recommend;
 use crate::metrics::MetricsSnapshot;
-use crate::models::{ModelManager, ModelRole};
+use crate::models::{pick_local_gguf_dialog, ModelManager, ModelRole};
 use crate::notes::PersonalNotesStore;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -157,6 +157,11 @@ struct ModelIdBody {
 struct ApplyBundleBody {
     llm_id: Option<String>,
     rag_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BrowseModelBody {
+    role: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -709,10 +714,10 @@ fn handle_connection(
                     r#"{"error":"Geçersiz model isteği"}"#,
                 );
             };
-            if let Some(spec) = ModelManager::find_spec(&body.id) {
+            if let Some(spec) = models.and_then(|mgr| mgr.find_spec(&body.id)) {
                 let effective = models
                     .and_then(|mgr| mgr.effective_filename_for(&body.id))
-                    .unwrap_or_else(|| spec.filename.to_string());
+                    .unwrap_or_else(|| spec.filename.clone());
                 match spec.role {
                     ModelRole::Llm => {
                         if let Some(mgr) = models {
@@ -742,6 +747,72 @@ fn handle_connection(
                 )
             }
         }
+        ("POST", "/api/models/refresh-catalog") => match models.map(|m| m.refresh_remote_catalog()) {
+            Some(Ok(count)) => write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                &serde_json::json!({ "ok": true, "count": count }).to_string(),
+            ),
+            Some(Err(err)) => write_response(
+                &mut stream,
+                "502 Bad Gateway",
+                "application/json; charset=utf-8",
+                &serde_json::json!({ "error": err }).to_string(),
+            ),
+            None => write_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "application/json; charset=utf-8",
+                r#"{"error":"Model yöneticisi aktif değil"}"#,
+            ),
+        },
+        ("POST", "/api/models/browse") => {
+            let role = serde_json::from_str::<BrowseModelBody>(&body_str)
+                .map(|b| b.role)
+                .unwrap_or_else(|_| "llm".to_string());
+            let is_rag = role.eq_ignore_ascii_case("rag");
+            let title = if is_rag {
+                "TR Flow — Yerel RAG Embedding (.gguf) Modeli Seç"
+            } else {
+                "TR Flow — Yerel Tamamlama (.gguf) Modeli Seç"
+            };
+            match pick_local_gguf_dialog(title) {
+                Some(path) => {
+                    let full = path.to_string_lossy().into_owned();
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&full)
+                        .to_string();
+                    if is_rag {
+                        if let Some(mgr) = models {
+                            mgr.set_active_rag_file(full.clone());
+                        }
+                        let _ = cmd_tx.send(DashboardCommand::SelectRagModel(full.clone()));
+                    } else {
+                        if let Some(mgr) = models {
+                            mgr.set_active_llm_file(full.clone());
+                        }
+                        let _ = cmd_tx.send(DashboardCommand::SelectLlmModel(full.clone()));
+                    }
+                    let payload = serde_json::json!({
+                        "ok": true,
+                        "cancelled": false,
+                        "path": full,
+                        "filename": fname,
+                    })
+                    .to_string();
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &payload)
+                }
+                None => write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    r#"{"ok":true,"cancelled":true}"#,
+                ),
+            }
+        }
         ("POST", "/api/models/apply-bundle") => {
             let Ok(body) = serde_json::from_str::<ApplyBundleBody>(&body_str) else {
                 return write_response(
@@ -757,18 +828,18 @@ fn handle_connection(
             let mut errors: Vec<String> = Vec::new();
 
             if let Some(ref llm_id) = body.llm_id {
-                if let Some(spec) = ModelManager::find_spec(llm_id) {
+                if let Some(spec) = models.and_then(|mgr| mgr.find_spec(llm_id)) {
                     let effective = models
                         .and_then(|mgr| mgr.effective_filename_for(llm_id))
-                        .unwrap_or_else(|| spec.filename.to_string());
+                        .unwrap_or_else(|| spec.filename.clone());
                     if let Some(mgr) = models {
                         mgr.set_active_llm_file(effective.clone());
                         if mgr.is_installed(llm_id) {
-                            already_installed.push(spec.name.to_string());
+                            already_installed.push(spec.name.clone());
                         } else if let Err(err) = mgr.start_download(llm_id) {
                             errors.push(err);
                         } else {
-                            started_downloads.push(spec.name.to_string());
+                            started_downloads.push(spec.name.clone());
                         }
                     }
                     let _ = cmd_tx.send(DashboardCommand::SelectLlmModel(effective));
@@ -780,18 +851,18 @@ fn handle_connection(
             }
 
             if let Some(ref rag_id) = body.rag_id {
-                if let Some(spec) = ModelManager::find_spec(rag_id) {
+                if let Some(spec) = models.and_then(|mgr| mgr.find_spec(rag_id)) {
                     let effective = models
                         .and_then(|mgr| mgr.effective_filename_for(rag_id))
-                        .unwrap_or_else(|| spec.filename.to_string());
+                        .unwrap_or_else(|| spec.filename.clone());
                     if let Some(mgr) = models {
                         mgr.set_active_rag_file(effective.clone());
                         if mgr.is_installed(rag_id) {
-                            already_installed.push(spec.name.to_string());
+                            already_installed.push(spec.name.clone());
                         } else if let Err(err) = mgr.start_download(rag_id) {
                             errors.push(err);
                         } else {
-                            started_downloads.push(spec.name.to_string());
+                            started_downloads.push(spec.name.clone());
                         }
                     }
                     let _ = cmd_tx.send(DashboardCommand::SelectRagModel(effective));

@@ -28,7 +28,10 @@ pub use hardware::{
     PresetCard,
 };
 pub use metrics::{MetricsSnapshot, RecentCompletion, SessionMetrics};
-pub use models::{ModelItemStatus, ModelManager, ModelRole, ModelsSnapshot, MODEL_CATALOG};
+pub use models::{
+    pick_local_gguf_dialog, ModelCatalogSpec, ModelItemStatus, ModelManager, ModelRole,
+    ModelsSnapshot,
+};
 pub use notes::{PersonalNote, PersonalNotesStore};
 pub use settings::{
     app_data_dir, clear_active_dashboard_url, friendly_model_label, is_windows_autostart_enabled,

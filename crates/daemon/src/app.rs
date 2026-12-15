@@ -259,7 +259,12 @@ fn resolve_best_local_llm(args: &CliArgs, settings: &UserSettings) -> PathBuf {
 
     let llm_dir = resolve_llm_dir();
     if !settings.selected_llm_file.trim().is_empty() {
-        let preferred = llm_dir.join(settings.selected_llm_file.trim());
+        let raw = settings.selected_llm_file.trim();
+        let direct = PathBuf::from(raw);
+        if direct.is_absolute() && direct.is_file() {
+            return direct;
+        }
+        let preferred = llm_dir.join(raw);
         if preferred.is_file() {
             return preferred;
         }
@@ -291,7 +296,12 @@ fn resolve_best_embedding_model(args: &CliArgs, settings: &UserSettings) -> Path
     }
     let llm_dir = resolve_llm_dir();
     if !settings.selected_rag_file.trim().is_empty() {
-        let preferred = llm_dir.join(settings.selected_rag_file.trim());
+        let raw = settings.selected_rag_file.trim();
+        let direct = PathBuf::from(raw);
+        if direct.is_absolute() && direct.is_file() {
+            return direct;
+        }
+        let preferred = llm_dir.join(raw);
         if preferred.is_file() {
             return preferred;
         }

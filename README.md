@@ -73,6 +73,14 @@ Tüm quantization sürümleri uygulama içindeki **Modeller** (LLM) ve **Hafıza
 
 ## Kurulum ve Çalıştırma
 
+### Hazır Sürüm (Önerilen)
+[Releases](https://github.com/ulanvamos/tr-autocomplete/releases/latest) sayfasından `TRFlow-v1.0.0-win64.zip` paketini indirip açın ve `TRFlow.exe` dosyasına çift tıklayın (konsol penceresi açılmaz).
+
+- Model listesi [catalog/models.json](./catalog/models.json) üzerinden otomatik güncellenir; yeni model/quantization eklendiğinde `.exe` yeniden derlenmez.
+- Kendi bilgisayarınızdaki herhangi bir `.gguf` modelini (LLM veya RAG) uygulama içindeki **Yerel .gguf Seç…** düğmesiyle doğrudan seçebilirsiniz.
+- Yerel GPU/CPU LLM ve RAG için `llama-server.exe`'yi `./artifacts/llm/llama/` klasörüne koymanız yeterlidir.
+
+### Kaynaktan Derleme
 ```powershell
 # 1. Tier-1 sözlük ve 4-gram modelini derle
 cargo run --release -p corpus-builder -- --bootstrap-seed --out-dir ./artifacts/model
@@ -81,7 +89,6 @@ cargo run --release -p corpus-builder -- --bootstrap-seed --out-dir ./artifacts/
 cargo build --release -p daemon
 ```
 
-- **Masaüstü Kullanımı:** `.\target\release\TRFlow.exe` dosyasına çift tıklayın (konsol penceresi açılmaz). Yerel AI için `llama-server.exe`'yi `./artifacts/llm/llama/` içine koyup panelden dilediğiniz modeli indirin.
 - **Geliştirici / CLI:** `.\target\release\daemon.exe --open-dashboard` (`--semantic off|auto|on|gemini`, `--llm-preset bilge-mini|mini-15l`).
 - **Testler:** `cargo clippy --workspace --all-targets -- -D warnings` ve `cargo test --workspace`.
 
