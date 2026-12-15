@@ -269,8 +269,11 @@ fn resolve_best_local_llm(args: &CliArgs, settings: &UserSettings) -> PathBuf {
         "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
         "ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
         "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf",
+        "kumru-2b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
         "kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf",
+        "kumru-2b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
         "kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf",
+        "kumru-2b-tr-autocomplete-wsp-Q8_0.gguf",
         "kumru-2b-tr-autocomplete-Q8_0.gguf",
     ] {
         let p = llm_dir.join(candidate);
