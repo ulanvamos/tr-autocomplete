@@ -1,6 +1,6 @@
 # TR Flow — Windows İçin %100 Saf Rust, Yerli Türkçe AI Otomatik Tamamlama
 
-**TR Flow** (`tr-autocomplete`), Windows 10/11'de tüm uygulamalarda (WhatsApp, Discord, Slack, tarayıcılar, e-posta istemcileri, Word, Notepad vb.) sistem genelinde çalışan, **<1 ms Tier-1 Türkçe motoru** ile **%100 yerli Türkçe yapay zeka yığınını** (`Kumru-2B WSP` / `Kumru-Mini-15L` + TÜBİTAK BİLGEM `Bilge-embedding-1B` Auto-RAG) birleştiren, gizlilik odaklı masaüstü otomatik tamamlama uygulamasıdır.
+**TR Flow** (`tr-autocomplete`), Windows 10/11'de tüm uygulamalarda (WhatsApp, Discord, Slack, tarayıcılar, e-posta istemcileri, Word, Notepad vb.) sistem genelinde çalışan, **<1 ms Tier-1 Türkçe motoru** ile **%100 yerli Türkçe yapay zeka yığınını** (`Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` / `Kumru-2B WSP` / `Kumru-Mini-15L` + `Ulanvamos-Bilge-Mini-13L-RAG` Auto-RAG) birleştiren, gizlilik odaklı masaüstü otomatik tamamlama uygulamasıdır.
 
 ---
 
@@ -8,10 +8,12 @@
 
 ### 1. Üç Katmanlı Hibrit Türkçe Zeka
 - **Tier-1 İstatistiksel & Morfoloji Motoru (<1 ms P95):** `memmap2` sıfır-kopya FST sözlük + CSR Modified Kneser-Ney 4-gram modeli + saf Rust Türkçe ses olayları (ünlü uyumu, ünsüz yumuşaması `kitap → kitabı`, ünlü düşmesi, kesme işaretli özel isim & teknik terim ekleri `İstanbul'da`, `Docker'ı`, `PR'ı`) + bağlamsal Deasciifier (`cok → çok`, `oldu / öldü`).
-- **Tier-2 Yerel Türkçe LLM (`Kumru-2B WSP` & Budanmış `Kumru-Mini-15L`):**
-  - **Kompakt Türkçe `imatrix` Reposu:** [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) (Apache-2.0)
-    - **18 Katmanlı WSP Model (`1.36 GB`, `1,501 MiB` VRAM):** Sıfır eğitimli Weight-Space Programming (MLP + Attention Head cerrahisi) ile 100 görünmeyen Türkçe cümlede **Top-1 `44.0% → 50.0%` (+6 puan)**, **Top-3 `62.0% → 69.0%` (+7 puan)**.
-    - **Budanmış `Mini-15L WSP` (`1.05 GB`, `1,189 MiB` VRAM):** 3 orta katmanı budanmış + damıtılmış 15-katmanlı `2.03B` model; ham 18-katmanlı `2.38B` modelden daha küçük olmasına rağmen **daha yüksek skorlu** (Top-1 `47.0%`, TR+EN Tech Top-1 `48.0%`).
+- **Tier-2 Yerel Türkçe LLM — İki Mod (Pro Bilge-5B & Ultra-Hafif Kumru):**
+  - **Pro Mod — `Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` (`2.76 GB` `IQ4_XS` / `3.01 GB` `Q4_K_M` / `2.38 GB` `IQ3_M`):** [`ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf) (*Bilge ile geliştirilmiştir / Built with Bilge*)
+    - `BILGEM-AI/Bilge-9B-base` (`36L / 9.03B`) üzerinden **İteratif Açgözlü Katman Kırpma (`36L → 24L`) + Woodbury Kapalı-Form Ridge MLP Emilimi (`14,336 → 10,240`, `-42.3%` param) + 3-Epoch Tam-Sözlük Top-64 Öğretmen KL Damıtması + Derin SVD Alt-Uzay WSP + 80-chunk Türkçe `imatrix`** ile geliştirildi.
+    - 144.000 token'lık yerel `bilge` pre-tokenizer sayesinde 400 görünmeyen gerçek Türkçe cümlede **Tek-Tokende Tam Kelime Top-1 `21.75%`** (Kumru-2B'nin `12.00%`'ine göre **1.81×**, E-posta'da **2.15×**, Genel Türkçe'de **2.67×**!). 6 GB RTX 4050'ye 13L RAG ile birlikte sığar.
+  - **Hafif Mod — `Kumru-2B WSP` & `Kumru-Mini-15L`:** [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) (Apache-2.0)
+    - **18 Katmanlı WSP Model (`1.36 GB`, `1,501 MiB` VRAM)** ve **Budanmış `Mini-15L WSP` (`1.05 GB`, `1,189 MiB` VRAM)** — düşük VRAM'li laptoplar için ultra hafif seçenek.
   - **Tam 8-bit `Q8_0` & LoRA Reposu:** [`ulanvamos/kumru-2b-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-2b-tr-autocomplete-gguf)
   - Prizde otomatik aktif, pilde otomatik Tier-1'e döner (`--semantic on` ile pilde de açılabilir). İsteğe bağlı Gemini API desteği (`--semantic gemini`) de mevcuttur.
 - **Kişisel Anlamsal Hafıza — Auto-RAG (`Ulanvamos-Bilge-Mini-13L-RAG`):** TÜBİTAK BİLGEM'in `Bilge-embedding-1B` modelinden 3 katmanı budanıp (`16L → 13L`, `1.27B → 1.09B`) 8.000 Türkçe yarım-cümle → kişisel not çiftiyle InfoNCE + Öğretmen Damıtması uygulanmış **`Ulanvamos-Bilge-Mini-13L-RAG`** ([`ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf), `720 MB` `Q4_K_M`, yerel `llama.cpp` `bilge` pre-tokenizer) + **Hibrit RRF** (anlamsal + Türkçe kök/önek) + **0 ms RAM sorgu önbelleği** ile hem **Hafıza & Notlar** sekmesine eklediğin notları hem de günlük yazdığın anlamlı cümleleri (parola/PII hariç, kayan son 500 cümle) arka planda vektörleştirip `Kumru` bağlamına otomatik enjekte eder. (*Bilge ile geliştirilmiştir / Built with Bilge*)
@@ -28,13 +30,15 @@
 
 ---
 
-## 100 Cümlelik Unseen Türkçe Holdout & RTX 4050 VRAM Özeti
+## 400 Cümlelik Sıfır-Sızıntılı Gerçek Türkçe Kıyas (`FineWeb-2 TR` + `OPUS-100` + Masaüstü)
 
-| Model | Katman / Param | Boyut | RTX 4050 VRAM | Top-1 | Top-3 | Top-5 | MRR |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `Kumru-2B-Base` (Ham) | 18L / 2.38B | 2.35 GB (`Q8_0`) | 2,465 MiB | 44.0% | 62.0% | 67.0% | 0.524 |
-| **Kumru-2B WSP (18L)** | 18L / 2.38B | **1.36 GB** (`Q4_K_M`) | **1,501 MiB** | **50.0%** | **69.0%** | **75.0%** | **0.597** |
-| **Kumru-Mini-15L WSP (Budanmış)** | **15L / 2.03B** | **1.05 GB** (`IQ4_XS`) | **1,189 MiB** | **47.0%** | **64.0%** | **73.0%** | **0.570** |
+| Model | Katman / Param | Boyut (`GGUF`) | Top-1 | Top-3 | **Tek-Token Tam Kelime Top-1** | MRR |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| `vngrs/Kumru-2B-Base` (50K vocab) | 18L / 2.38B | 1.36 GB (`Q4_K_M`) | 21.25% | 35.50% | 12.00% | 0.2996 |
+| `BILGEM-AI/Bilge-9B-base` (Öğretmen, 144K) | 36L / 9.03B | ~5.5 GB *(6GB+RAG sığmaz)* | 28.75% | 42.00% | 26.50% | 0.3713 |
+| **`Ulanvamos-Bilge-5B-TR-Autocomplete-WSP`** | **24L / 5.21B (-42%)** | **2.76 GB** (`IQ4_XS`) | **23.75%** | **37.25%** | **21.75% (1.81× Kumru!)** | **0.3220** |
+
+*(100 cümlelik klasik Kumru holdout özeti: `Kumru-2B WSP` `1.36 GB / 1,501 MiB VRAM` Top-1 `50.0%`, `Kumru-Mini-15L WSP` `1.05 GB / 1,189 MiB VRAM` Top-1 `47.0%`.)*
 
 ---
 
@@ -52,17 +56,22 @@ cargo build --release -p daemon
 ```
 
 ### 3. Yerli Türkçe AI Modellerini İndir
-- **Kumru Optimize (1.36 GB) veya Ultra-Kompakt Mini-15L (1.05 GB):**
+- **Pro Mod — `Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` (Önerilen, 6 GB+ GPU):**
+  [`ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf) reposundan `IQ4_XS` (**2.76 GB**, önerilen), `Q4_K_M` (3.01 GB) veya `IQ3_M` (2.38 GB) dosyasını `./artifacts/llm/` altına koyun.
+- **Hafif Mod — Kumru WSP (1.36 GB) veya Ultra-Kompakt Mini-15L (1.05 GB):**
   [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) reposundan indirip `./artifacts/llm/` altına koyun.
 - **Ulanvamos-Bilge-Mini-13L-RAG (Auto-RAG — Önerilen, 13 Katman Budanmış + Damıtılmış):**
   [`ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf) reposundan `Q4_K_M` (**720 MB**, önerilen), `Q3_K_M` (626 MB) veya `Q8_0` (1.16 GB) dosyasını `./artifacts/llm/` altına ve `llama-server.exe`'yi `./artifacts/llm/llama/` altına koyun. *(Tam 16 katmanlı yerel `bilge` pre-tokenizer GGUF için: [`ulanvamos/ulanvamos-bilge-1b-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf))*
 
 ### 4. Çalıştır
 ```powershell
-# Otomatik en iyi yerel modeli seçer + TR Flow Arayüzü + Bilge Auto-RAG
+# Otomatik en iyi yerel modeli seçer (Bilge-5B -> Kumru WSP -> Mini-15L) + TR Flow Arayüzü + Auto-RAG
 .\target\release\daemon.exe --open-dashboard
 
-# Ultra hafif Mini-15L (1.05 GB) ile:
+# Doğrudan Ulanvamos-Bilge-5B-TR-Autocomplete-WSP (Pro Mod) ile:
+.\target\release\daemon.exe --llm-preset bilge-mini --open-dashboard
+
+# Ultra hafif Kumru Mini-15L (1.05 GB) ile:
 .\target\release\daemon.exe --llm-preset mini-15l --open-dashboard
 
 # Pilde de yerel AI ile çalıştır:
@@ -82,4 +91,4 @@ cargo run --release -p replay_eval -- --model-dir ./artifacts/model
 ## Lisans ve Atıf
 - **TR Flow Uygulama Kodu:** Apache-2.0.
 - **Kumru-2B Taban Modeli:** Apache-2.0 (`vngrs/Kumru-2B-Base`).
-- **Bilge-embedding-1B (Auto-RAG):** **Bilge ile geliştirilmiştir / Built with Bilge** — [TÜBİTAK Bilge Community License (`bilge-community-1.0`)](https://www.bilge.gov.tr/license/). *(Resmi bir TÜBİTAK BİLGEM ürünü değildir.)*
+- **Bilge Türev Modelleri (`Ulanvamos-Bilge-5B-TR-Autocomplete-WSP`, `Ulanvamos-Bilge-Mini-13L-RAG`):** **Bilge ile geliştirilmiştir / Built with Bilge** — [TÜBİTAK Bilge Community License (`bilge-community-1.0`)](https://www.bilge.gov.tr/license/). *(Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.)*

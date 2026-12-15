@@ -23,7 +23,19 @@ pub const DEFAULT_LLAMA_SERVER_PATH: &str = "./artifacts/llm/llama/llama-server.
 /// Default relative path to the fine-tuned Kumru-2B Turkish autocomplete Q8_0 GGUF model file.
 pub const DEFAULT_KUMRU_MODEL_PATH: &str = "./artifacts/llm/kumru-2b-tr-autocomplete-Q8_0.gguf";
 
-/// Default relative path to the compact WSP v3 (`Q4_K_M` Turkish imatrix, 1.36 GB) GGUF model.
+/// Default relative path to the pruned & Deep-SVD-WSP `Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` (`IQ4_XS` Turkish imatrix).
+pub const DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH: &str =
+    "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf";
+
+/// Default relative path to `Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` (`Q4_K_M` Turkish imatrix).
+pub const DEFAULT_BILGE_MINI_5B_Q4_MODEL_PATH: &str =
+    "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf";
+
+/// Default relative path to ultra-compact `Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` (`IQ3_M` Turkish imatrix).
+pub const DEFAULT_BILGE_MINI_5B_IQ3_MODEL_PATH: &str =
+    "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf";
+
+/// Default relative path to the compact Kumru WSP (`Q4_K_M` Turkish imatrix, 1.36 GB) GGUF model.
 pub const DEFAULT_KUMRU_WSP_V3_MODEL_PATH: &str =
     "./artifacts/llm/kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf";
 
@@ -31,13 +43,19 @@ pub const DEFAULT_KUMRU_WSP_V3_MODEL_PATH: &str =
 pub const DEFAULT_KUMRU_MINI_MODEL_PATH: &str =
     "./artifacts/llm/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf";
 
-/// Resolves the best available local Kumru GGUF model in priority order:
-/// 1. `kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf` (1.36 GB, 50% Top-1)
-/// 2. `kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf` (1.05 GB, 15L pruned)
-/// 3. `kumru-2b-tr-autocomplete-Q8_0.gguf` (2.35 GB, full Q8_0)
+/// Resolves the best available local Turkish autocomplete GGUF model in priority order:
+/// 1. `ulanvamos-bilge-mini-5b-wsp-IQ4_XS-imatrix.gguf` (24L x 10240 Deep SVD-WSP, Pro mode)
+/// 2. `ulanvamos-bilge-mini-5b-wsp-Q4_K_M-imatrix.gguf`
+/// 3. `ulanvamos-bilge-mini-5b-wsp-IQ3_M-imatrix.gguf`
+/// 4. `kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf` (1.36 GB)
+/// 5. `kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf` (1.05 GB, ultra-light)
+/// 6. `kumru-2b-tr-autocomplete-Q8_0.gguf` (2.35 GB, full Q8_0)
 #[must_use]
 pub fn resolve_default_kumru_model_path() -> PathBuf {
     for candidate in [
+        DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH,
+        DEFAULT_BILGE_MINI_5B_Q4_MODEL_PATH,
+        DEFAULT_BILGE_MINI_5B_IQ3_MODEL_PATH,
         DEFAULT_KUMRU_WSP_V3_MODEL_PATH,
         DEFAULT_KUMRU_MINI_MODEL_PATH,
         DEFAULT_KUMRU_MODEL_PATH,

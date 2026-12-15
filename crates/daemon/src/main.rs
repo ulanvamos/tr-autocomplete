@@ -23,9 +23,9 @@ use semantic_llm::{
     resolve_default_embedding_model_path, resolve_default_kumru_model_path, EmbeddingServerConfig,
     GeminiConfig, GeminiSemanticProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
     RagDocument, SemanticMode, TurkishRagEngine, DEFAULT_BATTERY_HARD_TIMEOUT_MS,
-    DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS, DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT_MS,
-    DEFAULT_KUMRU_MINI_MODEL_PATH, DEFAULT_KUMRU_MODEL_PATH, DEFAULT_KUMRU_WSP_V3_MODEL_PATH,
-    DEFAULT_LLAMA_SERVER_PATH,
+    DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH, DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS,
+    DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT_MS, DEFAULT_KUMRU_MINI_MODEL_PATH,
+    DEFAULT_KUMRU_MODEL_PATH, DEFAULT_KUMRU_WSP_V3_MODEL_PATH, DEFAULT_LLAMA_SERVER_PATH,
 };
 
 /// Default AC-power `/completion` timeout (ms) used by the daemon when `--semantic-timeout-ms` is omitted.
@@ -59,17 +59,20 @@ impl From<AcceptKeyArg> for AcceptKey {
     }
 }
 
-/// Preset selector for local Kumru GGUF models (`--llm-preset <auto|wsp-v3|mini-15l|q8>`).
+/// Preset selector for local Turkish GGUF models (`--llm-preset <auto|bilge-mini|wsp-v3|mini-15l|q8>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum LlmPresetArg {
-    /// Automatically pick the best downloaded model (`wsp-v3` -> `mini-15l` -> `q8`).
+    /// Automatically pick the best downloaded model (`bilge-mini` -> `wsp-v3` -> `mini-15l` -> `q8`).
     Auto,
-    /// WSP v3 (18L, Turkish imatrix Q4_K_M, 1.36 GB, 50% Top-1).
+    /// Pruned & Deep-SVD-WSP `Ulanvamos-Bilge-Mini-5B` (`IQ4_XS` Turkish imatrix, 144K Bilge vocab).
+    #[value(name = "bilge-mini")]
+    BilgeMini,
+    /// Kumru WSP (18L, Turkish imatrix Q4_K_M, 1.36 GB).
     WspV3,
-    /// Structurally pruned Mini-15L (15L, Turkish imatrix IQ4_XS, 1.05 GB, fastest).
+    /// Structurally pruned Kumru Mini-15L (15L, Turkish imatrix IQ4_XS, 1.05 GB, lightest).
     #[value(name = "mini-15l")]
     Mini15l,
-    /// Full 8-bit Q8_0 GGUF (2.35 GB).
+    /// Full 8-bit Kumru Q8_0 GGUF (2.35 GB).
     Q8,
 }
 
@@ -337,6 +340,7 @@ fn run_daemon(args: CliArgs) -> Result<(), String> {
     } else {
         let resolved_llm_model = args.llm_model.clone().unwrap_or_else(|| match args.llm_preset {
             LlmPresetArg::Auto => resolve_default_kumru_model_path(),
+            LlmPresetArg::BilgeMini => PathBuf::from(DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH),
             LlmPresetArg::WspV3 => PathBuf::from(DEFAULT_KUMRU_WSP_V3_MODEL_PATH),
             LlmPresetArg::Mini15l => PathBuf::from(DEFAULT_KUMRU_MINI_MODEL_PATH),
             LlmPresetArg::Q8 => PathBuf::from(DEFAULT_KUMRU_MODEL_PATH),

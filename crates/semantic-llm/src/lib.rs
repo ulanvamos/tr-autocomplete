@@ -43,8 +43,10 @@ pub use provider::{
 };
 pub use server::{
     allocate_free_local_port, resolve_default_kumru_model_path, LlamaServerConfig,
-    LlamaServerProcess, CREATE_NO_WINDOW_FLAG, DEFAULT_KUMRU_MINI_MODEL_PATH,
-    DEFAULT_KUMRU_MODEL_PATH, DEFAULT_KUMRU_WSP_V3_MODEL_PATH, DEFAULT_LLAMA_SERVER_PATH,
+    LlamaServerProcess, CREATE_NO_WINDOW_FLAG, DEFAULT_BILGE_MINI_5B_IQ3_MODEL_PATH,
+    DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH, DEFAULT_BILGE_MINI_5B_Q4_MODEL_PATH,
+    DEFAULT_KUMRU_MINI_MODEL_PATH, DEFAULT_KUMRU_MODEL_PATH, DEFAULT_KUMRU_WSP_V3_MODEL_PATH,
+    DEFAULT_LLAMA_SERVER_PATH,
 };
 
 /// Unified Phase-2 semantic autocomplete backend wrapping either local [`KumruSemanticProvider`]
