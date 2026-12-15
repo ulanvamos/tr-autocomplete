@@ -18,8 +18,9 @@
   - Prizde otomatik aktif, pilde otomatik Tier-1'e döner (`--semantic on` ile pilde de açılabilir). İsteğe bağlı Gemini API desteği (`--semantic gemini`) de mevcuttur.
 - **Kişisel Anlamsal Hafıza — Auto-RAG (`Ulanvamos-Bilge-Mini-13L-RAG`):** TÜBİTAK BİLGEM'in `Bilge-embedding-1B` modelinden 3 katmanı budanıp (`16L → 13L`, `1.27B → 1.09B`) 8.000 Türkçe yarım-cümle → kişisel not çiftiyle InfoNCE + Öğretmen Damıtması uygulanmış **`Ulanvamos-Bilge-Mini-13L-RAG`** ([`ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf), `720 MB` `Q4_K_M`, yerel `llama.cpp` `bilge` pre-tokenizer) + **Hibrit RRF** (anlamsal + Türkçe kök/önek) + **0 ms RAM sorgu önbelleği** ile hem **Hafıza & Notlar** sekmesine eklediğin notları hem de günlük yazdığın anlamlı cümleleri (parola/PII hariç, kayan son 500 cümle) arka planda vektörleştirip `Kumru` bağlamına otomatik enjekte eder. (*Bilge ile geliştirilmiştir / Built with Bilge*)
 
-### 2. TR Flow Masaüstü Arayüzü & Yüzen Kapsül
-- **Wispr Flow Tarzı Masaüstü Panel (`--open-dashboard`):** Açık/koyu tema destekli, çerçevesiz native pencere olarak açılır (kapalıyken 0 MB RAM). Canlı deneme alanı, son tamamlamalar akışı, motor & kısayol seçimi, Hafıza & Notlar (Auto-RAG aç/kapa ve tek tıkla temizleme) ve gizlilik kontrollerini sunar.
+### 2. TR Flow Native Masaüstü Uygulaması (`TRFlow.exe`) & Yüzen Kapsül
+- **Çift Tıklanabilir Native Windows `.exe` (`TRFlow.exe`):** Siyah konsol/CMD penceresi açmadan doğrudan başlar (`windows_subsystem = "windows"`), gömülü özel TR Flow ikonu, sistem tepsisi (System Tray), tek-örnek (Single-Instance) pencere uyandırma, **Windows ile Başlat** (`HKCU\...\Run`) ve `%LOCALAPPDATA%\TrAutocomplete\settings.json` atomik ayar kalıcılığı sunar.
+- **Wispr Flow Tarzı Masaüstü Panel:** Açık (Warm Alabaster) ve koyu (Matte Obsidian) tema destekli, çerçevesiz native pencere olarak açılır (kapalıyken 0 MB RAM). **Canlı Deneme Alanı** (satır içi hayalet metin + `→`/`Tab` kabul + tek `Backspace` geri alma + hazır Türkçe deneme çipleri), **Model Merkezi** (Hugging Face GGUF modellerini tek tıkla duraklatılabilir/devam ettirilebilir indir, seç, sil), son tamamlamalar akışı, **Hafıza & Notlar (Auto-RAG)** ve gizlilik kontrollerini sunar.
 - **Yüzen Cam Kapsül (`FloatingDockWindow`):** Ekranın alt ortasında odak çalmayan (`WS_EX_NOACTIVATE | WS_EX_TRANSPARENT`) Direct2D/DirectWrite ince durum ve canlı öneri kapsülü.
 - **Kademeli Öneri Çizimi:** Satır sonunda `InlineGhost`, cümle ortasında veya deasciifier düzeltmesinde `FloatingPill` (`→` varsayılan kabul tuşu, `Ctrl+Space` / `Tab` / `Tab / →` seçilebilir).
 
@@ -50,12 +51,14 @@ cargo run --release -p corpus-builder -- --bootstrap-seed --out-dir ./artifacts/
 cargo run --release -p corpus-builder -- --verify ./artifacts/model
 ```
 
-### 2. Daemon'ı Derle
+### 2. Native `TRFlow.exe` ve CLI `daemon.exe` Derle
 ```powershell
 cargo build --release -p daemon
 ```
+Derleme sonucunda `target/release/TRFlow.exe` (çift tıklanabilir GUI uygulaması, konsol penceresiz) ve `target/release/daemon.exe` (geliştirici konsol sürümü) oluşur.
 
-### 3. Yerli Türkçe AI Modellerini İndir
+### 3. Yerli Türkçe AI Modellerini İndir (Uygulama İçinden Tek Tıkla veya Elle)
+`TRFlow.exe` açıldıktan sonra sol menüdeki **Modeller** sekmesinden tüm GGUF modellerini **tek tıkla** (canlı MB/s hız ve yarıda kalsa bile devam edebilen `curl` indirme ile) indirebilirsin. Elle indirmek istersen:
 - **Pro Mod — `Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` (Önerilen, 6 GB+ GPU):**
   [`ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf) reposundan `IQ4_XS` (**2.76 GB**, önerilen), `Q4_K_M` (3.01 GB) veya `IQ3_M` (2.38 GB) dosyasını `./artifacts/llm/` altına koyun.
 - **Hafif Mod — Kumru WSP (1.36 GB) veya Ultra-Kompakt Mini-15L (1.05 GB):**
@@ -64,6 +67,8 @@ cargo build --release -p daemon
   [`ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf) reposundan `Q4_K_M` (**720 MB**, önerilen), `Q3_K_M` (626 MB) veya `Q8_0` (1.16 GB) dosyasını `./artifacts/llm/` altına ve `llama-server.exe`'yi `./artifacts/llm/llama/` altına koyun. *(Tam 16 katmanlı yerel `bilge` pre-tokenizer GGUF için: [`ulanvamos/ulanvamos-bilge-1b-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf))*
 
 ### 4. Çalıştır
+- **Son Kullanıcı (Çift Tık):** `.\target\release\TRFlow.exe` (veya taşınabilir `dist\TRFlow\TRFlow.exe`) dosyasına çift tıklayın. Panel otomatik açılır; ikinci kez tıkladığınızda yeni süreç açmak yerine mevcut paneli öne getirir.
+- **Geliştirici / CLI Modu:**
 ```powershell
 # Otomatik en iyi yerel modeli seçer (Bilge-5B -> Kumru WSP -> Mini-15L) + TR Flow Arayüzü + Auto-RAG
 .\target\release\daemon.exe --open-dashboard

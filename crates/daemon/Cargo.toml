@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "TRFlow"
+path = "src/bin/trflow.rs"
+
 [dependencies]
 core-types.workspace = true
 model-format.workspace = true

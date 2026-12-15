@@ -501,8 +501,8 @@ impl TurkishRagEngine {
             .and_then(|s| s.to_str())
             .filter(|s| s.to_ascii_lowercase().contains("mini"))
             .map_or_else(
-                || "Bilge-embedding-1B".to_string(),
-                |_| "Bilge-Mini-TR-RAG".to_string(),
+                || "Ulanvamos-Bilge-1B-RAG".to_string(),
+                |_| "Ulanvamos-Bilge-Mini-13L-RAG".to_string(),
             );
         let inner = Arc::new(Mutex::new(RagStoreInner {
             docs: initial_docs.clone(),

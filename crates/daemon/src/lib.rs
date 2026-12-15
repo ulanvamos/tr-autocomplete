@@ -1,10 +1,13 @@
 //! System-wide Turkish autocomplete daemon orchestration, configuration, and Windows tray service.
 
+pub mod app;
 pub mod config;
 pub mod controller;
 pub mod dashboard;
 pub mod metrics;
+pub mod models;
 pub mod notes;
+pub mod settings;
 pub mod tray;
 
 pub use config::{
@@ -17,7 +20,14 @@ pub use controller::{
 };
 pub use dashboard::{
     open_dashboard_window, DashboardCommand, DashboardServer, DashboardStateSnapshot,
+    PreviewResponse,
 };
 pub use metrics::{MetricsSnapshot, RecentCompletion, SessionMetrics};
+pub use models::{ModelItemStatus, ModelManager, ModelRole, ModelsSnapshot, MODEL_CATALOG};
 pub use notes::{PersonalNote, PersonalNotesStore};
+pub use settings::{
+    app_data_dir, clear_active_dashboard_url, friendly_model_label, is_windows_autostart_enabled,
+    resolve_app_path, resolve_llm_dir, set_windows_autostart, wake_existing_instance_dashboard,
+    write_active_dashboard_url, SingleInstanceGuard, UserSettings,
+};
 pub use tray::{enable_per_monitor_v2_dpi_awareness, TrayCommand, TrayService};

@@ -1,0 +1,1097 @@
+//! Unified TR Flow desktop application & daemon runner shared by:
+//! - `TRFlow.exe` (native Windows GUI binary, `#![windows_subsystem = "windows"]`, zero CMD window)
+//! - `daemon.exe` (console CLI binary for developers & live logs)
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use clap::{Parser, ValueEnum};
+use core_types::{EditAction, PlatformAdapter, StyleProfileStore, Suggestion, SuggestionSource};
+use nlp_engine::TurkishNlpEngine;
+use overlay_ui::{
+    app_category_short_tr, Direct2DOverlayRenderer, DockState, FloatingDockWindow,
+};
+use semantic_llm::{
+    resolve_default_embedding_model_path, resolve_default_kumru_model_path, EmbeddingServerConfig,
+    GeminiConfig, GeminiSemanticProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
+    RagDocument, SemanticMode, TurkishRagEngine, DEFAULT_BATTERY_HARD_TIMEOUT_MS,
+    DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH, DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS,
+    DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT_MS, DEFAULT_KUMRU_MINI_MODEL_PATH,
+    DEFAULT_KUMRU_MODEL_PATH, DEFAULT_KUMRU_WSP_V3_MODEL_PATH, DEFAULT_LLAMA_SERVER_PATH,
+};
+use style_profile::LocalStyleProfile;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
+use win_platform::{AcceptKey, WinPlatformAdapter};
+
+use crate::config::{
+    DaemonConfig, DEFAULT_GEMINI_PAUSE_DELAY_MS, DEFAULT_SEMANTIC_PAUSE_DELAY_MS,
+};
+use crate::controller::{ActionOutcome, DaemonController};
+use crate::dashboard::{
+    DashboardCommand, DashboardServer, DashboardStateSnapshot, PreviewResponse,
+};
+use crate::metrics::SessionMetrics;
+use crate::models::ModelManager;
+use crate::notes::PersonalNotesStore;
+use crate::settings::{
+    app_data_dir, clear_active_dashboard_url, friendly_model_label, is_windows_autostart_enabled,
+    resolve_app_path, resolve_llm_dir, set_windows_autostart, wake_existing_instance_dashboard,
+    write_active_dashboard_url, SingleInstanceGuard, UserSettings,
+};
+use crate::tray::{enable_per_monitor_v2_dpi_awareness, TrayCommand, TrayService};
+
+/// Default AC-power `/completion` timeout (ms) used by the daemon when `--semantic-timeout-ms` is omitted.
+const DAEMON_DEFAULT_SEMANTIC_AC_TIMEOUT_MS: u64 = 150;
+
+/// CLI value selector for the suggestion accept shortcut (`--accept-key`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AcceptKeyArg {
+    Right,
+    CtrlSpace,
+    Tab,
+    TabOrRight,
+}
+
+impl From<AcceptKeyArg> for AcceptKey {
+    fn from(arg: AcceptKeyArg) -> Self {
+        match arg {
+            AcceptKeyArg::Right => AcceptKey::Right,
+            AcceptKeyArg::CtrlSpace => AcceptKey::CtrlSpace,
+            AcceptKeyArg::Tab => AcceptKey::Tab,
+            AcceptKeyArg::TabOrRight => AcceptKey::TabOrRight,
+        }
+    }
+}
+
+/// Preset selector for local Turkish GGUF models (`--llm-preset <auto|bilge-mini|wsp-v3|mini-15l|q8>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LlmPresetArg {
+    Auto,
+    #[value(name = "bilge-mini")]
+    BilgeMini,
+    WspV3,
+    #[value(name = "mini-15l")]
+    Mini15l,
+    Q8,
+}
+
+/// CLI value selector for the Phase-2 semantic LLM layer (`--semantic <auto|on|off|gemini>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SemanticModeArg {
+    Auto,
+    On,
+    Off,
+    Gemini,
+}
+
+impl From<SemanticModeArg> for SemanticMode {
+    fn from(arg: SemanticModeArg) -> Self {
+        match arg {
+            SemanticModeArg::Auto => SemanticMode::Auto,
+            SemanticModeArg::On => SemanticMode::On,
+            SemanticModeArg::Off => SemanticMode::Off,
+            SemanticModeArg::Gemini => SemanticMode::Gemini,
+        }
+    }
+}
+
+/// System-wide offline Turkish autocomplete desktop app & daemon for Windows 10/11.
+#[derive(Debug, Parser)]
+#[command(name = "TRFlow", version, about)]
+pub struct CliArgs {
+    /// Directory containing compiled Tier-1 model bundle files.
+    #[arg(long, default_value = "./artifacts/model")]
+    pub model_dir: PathBuf,
+
+    /// Path to the DPAPI-encrypted `redb` style profile database.
+    #[arg(long)]
+    pub profile_db: Option<PathBuf>,
+
+    /// Disable Turkish ASCII -> diacritic deasciifier suggestions at startup.
+    #[arg(long, default_value_t = false)]
+    pub no_deasciify: bool,
+
+    /// Minimum milliseconds a suggestion must remain visible before the accept key accepts it.
+    #[arg(long)]
+    pub settle_delay_ms: Option<u64>,
+
+    /// Keyboard shortcut used to accept an active suggestion (`right`, `ctrl-space`, `tab`, `tab-or-right`).
+    #[arg(long, value_enum)]
+    pub accept_key: Option<AcceptKeyArg>,
+
+    /// Phase-2 semantic AI operating mode (`auto`, `on`, `off`, `gemini`).
+    #[arg(long, value_enum)]
+    pub semantic: Option<SemanticModeArg>,
+
+    /// Preset selector for local Turkish GGUF model (`auto`, `bilge-mini`, `wsp-v3`, `mini-15l`, `q8`).
+    #[arg(long, value_enum, default_value_t = LlmPresetArg::Auto)]
+    pub llm_preset: LlmPresetArg,
+
+    /// Explicit path to a quantized GGUF model file (`-m`). Overrides `--llm-preset`.
+    #[arg(long)]
+    pub llm_model: Option<PathBuf>,
+
+    /// Path to the prebuilt CUDA `llama-server.exe` binary.
+    #[arg(long, default_value = DEFAULT_LLAMA_SERVER_PATH)]
+    pub llm_server: PathBuf,
+
+    /// Hard timeout (ms) for semantic requests.
+    #[arg(long)]
+    pub semantic_timeout_ms: Option<u64>,
+
+    /// Gemini model identifier used with `--semantic gemini`.
+    #[arg(long, default_value = DEFAULT_GEMINI_MODEL)]
+    pub gemini_model: String,
+
+    /// Gemini API key for `--semantic gemini` (optional; falls back to `GEMINI_API_KEY`).
+    #[arg(long)]
+    pub gemini_api_key: Option<String>,
+
+    /// Minimum interval (ms) between consecutive outbound Gemini API requests.
+    #[arg(long, default_value_t = DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS)]
+    pub gemini_min_interval_ms: u64,
+
+    /// Start with the Wispr Flow floating bottom-center status capsule hidden.
+    #[arg(long, default_value_t = false)]
+    pub no_dock: bool,
+
+    /// Automatically open the TR Flow desktop management dashboard window on startup.
+    #[arg(long, default_value_t = false)]
+    pub open_dashboard: bool,
+
+    /// Start minimized in the system tray without opening the dashboard (used by Windows startup).
+    #[arg(long, default_value_t = false)]
+    pub minimized: bool,
+
+    /// Explicit path to a Turkish embedding GGUF model.
+    #[arg(long)]
+    pub embedding_model: Option<PathBuf>,
+
+    /// Disable the local Turkish Embedding RAG engine.
+    #[arg(long, default_value_t = false)]
+    pub no_rag: bool,
+
+    /// Disable automatic sentence capture into local RAG memory.
+    #[arg(long, default_value_t = false)]
+    pub no_auto_rag: bool,
+}
+
+fn accept_key_id(key: AcceptKey) -> &'static str {
+    match key {
+        AcceptKey::Right => "right",
+        AcceptKey::CtrlSpace => "ctrl-space",
+        AcceptKey::Tab => "tab",
+        AcceptKey::TabOrRight => "tab-or-right",
+    }
+}
+
+fn parse_accept_key_id(id: &str) -> Option<AcceptKey> {
+    match id {
+        "right" => Some(AcceptKey::Right),
+        "ctrl-space" => Some(AcceptKey::CtrlSpace),
+        "tab" => Some(AcceptKey::Tab),
+        "tab-or-right" => Some(AcceptKey::TabOrRight),
+        _ => None,
+    }
+}
+
+fn semantic_mode_key(mode: SemanticMode) -> &'static str {
+    match mode {
+        SemanticMode::Auto => "auto",
+        SemanticMode::On => "on",
+        SemanticMode::Off => "off",
+        SemanticMode::Gemini => "gemini",
+    }
+}
+
+fn parse_semantic_mode_key(key: &str) -> Option<SemanticMode> {
+    match key {
+        "auto" => Some(SemanticMode::Auto),
+        "on" => Some(SemanticMode::On),
+        "off" => Some(SemanticMode::Off),
+        "gemini" => Some(SemanticMode::Gemini),
+        _ => None,
+    }
+}
+
+fn suggestion_source_label(source: SuggestionSource, semantic_backend_label: &str) -> String {
+    match source {
+        SuggestionSource::Lexicon | SuggestionSource::Ngram | SuggestionSource::Morphology => {
+            "Tier-1".to_string()
+        }
+        SuggestionSource::Deasciifier => "Deasciify".to_string(),
+        SuggestionSource::StyleProfile => "Stil".to_string(),
+        SuggestionSource::Semantic => semantic_backend_label.to_string(),
+    }
+}
+
+fn resolve_cli_path(p: &Path) -> PathBuf {
+    if p.exists() {
+        return p.to_path_buf();
+    }
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_start_matches("./").trim_start_matches(".\\");
+    resolve_app_path(trimmed)
+}
+
+fn resolve_best_local_llm(args: &CliArgs, settings: &UserSettings) -> PathBuf {
+    if let Some(explicit) = &args.llm_model {
+        return resolve_cli_path(explicit);
+    }
+    match args.llm_preset {
+        LlmPresetArg::BilgeMini => {
+            return resolve_cli_path(&PathBuf::from(DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH));
+        }
+        LlmPresetArg::WspV3 => {
+            return resolve_cli_path(&PathBuf::from(DEFAULT_KUMRU_WSP_V3_MODEL_PATH));
+        }
+        LlmPresetArg::Mini15l => {
+            return resolve_cli_path(&PathBuf::from(DEFAULT_KUMRU_MINI_MODEL_PATH));
+        }
+        LlmPresetArg::Q8 => {
+            return resolve_cli_path(&PathBuf::from(DEFAULT_KUMRU_MODEL_PATH));
+        }
+        LlmPresetArg::Auto => {}
+    }
+
+    let llm_dir = resolve_llm_dir();
+    if !settings.selected_llm_file.trim().is_empty() {
+        let preferred = llm_dir.join(settings.selected_llm_file.trim());
+        if preferred.is_file() {
+            return preferred;
+        }
+    }
+
+    for candidate in [
+        "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
+        "ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
+        "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf",
+        "kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf",
+        "kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf",
+        "kumru-2b-tr-autocomplete-Q8_0.gguf",
+    ] {
+        let p = llm_dir.join(candidate);
+        if p.is_file() {
+            return p;
+        }
+    }
+
+    resolve_default_kumru_model_path()
+}
+
+fn resolve_best_embedding_model(args: &CliArgs) -> PathBuf {
+    if let Some(explicit) = &args.embedding_model {
+        return resolve_cli_path(explicit);
+    }
+    let llm_dir = resolve_llm_dir();
+    for candidate in [
+        "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf",
+        "ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf",
+        "ulanvamos-bilge-mini-13l-rag-Q8_0.gguf",
+        "ulanvamos-bilge-1b-rag-Q4_K_M.gguf",
+        "ulanvamos-bilge-1b-rag-IQ4_XS.gguf",
+        "ulanvamos-bilge-1b-rag-Q3_K_M.gguf",
+        "bilge-embedding-1b-Q4_K_M.gguf",
+    ] {
+        let p = llm_dir.join(candidate);
+        if p.is_file() {
+            return p;
+        }
+    }
+    resolve_default_embedding_model_path()
+}
+
+fn show_error_dialog_if_gui(gui_mode: bool, msg: &str) {
+    if !gui_mode {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let title = crate::tray::to_wide_null("TR Flow — Başlatma Hatası");
+        let body = crate::tray::to_wide_null(msg);
+        unsafe {
+            let _ = MessageBoxW(
+                None,
+                PCWSTR(body.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
+    enable_per_monitor_v2_dpi_awareness();
+
+    // Enforce single-instance guard: double-clicking TRFlow.exe while already running opens the Dashboard!
+    let _instance_guard = match SingleInstanceGuard::try_acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            if !args.minimized {
+                let _ = wake_existing_instance_dashboard();
+            }
+            info!("TR Flow is already running; opened existing dashboard window");
+            return Ok(());
+        }
+        Err(err) => {
+            warn!(error = %err, "SingleInstanceGuard unavailable; continuing");
+            return Err(err);
+        }
+    };
+
+    // Load persisted user settings (CLI flags override persisted settings when explicitly passed)
+    let settings_path = UserSettings::default_path();
+    let mut user_settings = UserSettings::load_or_default(&settings_path);
+    user_settings.launch_at_startup = is_windows_autostart_enabled();
+
+    let model_dir = resolve_cli_path(&args.model_dir);
+    info!(model_dir = %model_dir.display(), "Loading Turkish NLP model bundle");
+    let engine = TurkishNlpEngine::open(&model_dir).map_err(|e| {
+        format!(
+            "Tier-1 Türkçe model paketi '{}' konumundan yüklenemedi: {e}\n\n\
+             Lütfen 'artifacts/model' klasörünün TRFlow.exe yanında olduğundan emin olun.",
+            model_dir.display()
+        )
+    })?;
+
+    let profile_path = args
+        .profile_db
+        .clone()
+        .unwrap_or_else(|| app_data_dir().join("style_profile.redb"));
+    if let Some(parent) = profile_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("Profil dizini '{}' oluşturulamadı: {e}", parent.display())
+            })?;
+        }
+    }
+    let mut style = LocalStyleProfile::open(&profile_path)
+        .map_err(|e| format!("Stil profili açılamadı: {e}"))?;
+    style.start_new_session();
+
+    let mut active_accept_key: AcceptKey = args
+        .accept_key
+        .map(AcceptKey::from)
+        .or_else(|| parse_accept_key_id(&user_settings.accept_key))
+        .unwrap_or(AcceptKey::Right);
+    let semantic_mode: SemanticMode = args
+        .semantic
+        .map(SemanticMode::from)
+        .or_else(|| parse_semantic_mode_key(&user_settings.semantic_mode))
+        .unwrap_or(SemanticMode::Auto);
+    let settle_delay_ms = args
+        .settle_delay_ms
+        .unwrap_or(user_settings.settle_delay_ms)
+        .clamp(50, 1000);
+    let deasciify_enabled = if args.no_deasciify {
+        false
+    } else {
+        user_settings.deasciify_enabled
+    };
+    let mut dock_visible = if args.no_dock {
+        false
+    } else {
+        user_settings.dock_visible
+    };
+    let mut auto_rag_enabled = if args.no_auto_rag {
+        false
+    } else {
+        user_settings.auto_rag_enabled
+    };
+
+    let platform = WinPlatformAdapter::new()
+        .map_err(|e| format!("Win32 platform adaptörü başlatılamadı: {e}"))?;
+    platform.set_accept_key(active_accept_key);
+    let tab_swallow_flag = platform.tab_swallow_flag();
+
+    let mut renderer = Direct2DOverlayRenderer::new()
+        .map_err(|e| format!("Direct2D overlay başlatılamadı: {e}"))?;
+    renderer.set_badge_label(active_accept_key.badge_label());
+
+    let semantic_pause_delay_ms = if semantic_mode == SemanticMode::Gemini {
+        DEFAULT_GEMINI_PAUSE_DELAY_MS
+    } else {
+        DEFAULT_SEMANTIC_PAUSE_DELAY_MS
+    };
+
+    let mut config = DaemonConfig {
+        settle_delay_ms,
+        deasciify_enabled,
+        inline_ghost_enabled: user_settings.inline_ghost_enabled,
+        semantic_mode,
+        semantic_pause_delay_ms,
+        ..DaemonConfig::default()
+    };
+
+    let mut controller = DaemonController::new(platform, engine, style, renderer, config.clone())
+        .with_tab_swallow_flag(tab_swallow_flag)
+        .with_style_aware_suggester(|eng, state, app, deasciify, style, limit| {
+            eng.suggest_candidates_with_style(state, app, deasciify, Some(style), limit)
+        })
+        .with_render_mode_decider(overlay_ui::decide_render_mode);
+
+    let llm_server_path = resolve_cli_path(&args.llm_server);
+    let resolved_llm_model = resolve_best_local_llm(&args, &user_settings);
+    let resolved_embedding_model = resolve_best_embedding_model(&args);
+
+    let mut active_model_display = if semantic_mode == SemanticMode::Gemini {
+        "Gemini".to_string()
+    } else if semantic_mode == SemanticMode::Off || !resolved_llm_model.is_file() {
+        "Tier-1".to_string()
+    } else {
+        friendly_model_label(&resolved_llm_model)
+    };
+
+    let (ac_timeout_ms, battery_timeout_ms) = if semantic_mode == SemanticMode::Gemini {
+        let gemini_timeout_ms = args.semantic_timeout_ms.unwrap_or(DEFAULT_GEMINI_TIMEOUT_MS);
+        let resolved_key = args
+            .gemini_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                std::env::var("GEMINI_API_KEY")
+                    .ok()
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty())
+            });
+
+        if let Some(api_key) = resolved_key {
+            let gemini_cfg = GeminiConfig {
+                api_key,
+                model: args.gemini_model.clone(),
+                timeout: Duration::from_millis(gemini_timeout_ms),
+                min_request_interval: Duration::from_millis(args.gemini_min_interval_ms),
+                ..GeminiConfig::default()
+            };
+            let gemini = Arc::new(GeminiSemanticProvider::new(gemini_cfg));
+            controller = controller.with_gemini_provider(gemini);
+        } else {
+            warn!("--semantic gemini requested without GEMINI_API_KEY; using Tier-1");
+            config.semantic_mode = SemanticMode::Off;
+            controller.set_semantic_mode(SemanticMode::Off);
+            active_model_display = "Tier-1".to_string();
+        }
+        (gemini_timeout_ms, gemini_timeout_ms)
+    } else {
+        let llama_cfg = LlamaServerConfig {
+            server_path: llm_server_path.clone(),
+            model_path: resolved_llm_model.clone(),
+            ..LlamaServerConfig::default()
+        };
+        let (ac_ms, bat_ms) = match args.semantic_timeout_ms {
+            Some(ms) => (ms, ms),
+            None => (
+                DAEMON_DEFAULT_SEMANTIC_AC_TIMEOUT_MS,
+                DEFAULT_BATTERY_HARD_TIMEOUT_MS,
+            ),
+        };
+        let kumru_cfg = KumruConfig {
+            mode: semantic_mode,
+            hard_timeout: Duration::from_millis(ac_ms),
+            battery_hard_timeout: Duration::from_millis(bat_ms),
+            ..KumruConfig::default()
+        };
+        let provider = Arc::new(KumruSemanticProvider::with_managed_server(
+            llama_cfg, kumru_cfg,
+        ));
+        controller = controller.with_kumru_provider(provider);
+        (ac_ms, bat_ms)
+    };
+
+    let (mut tray, tray_rx) = TrayService::spawn(
+        controller.is_paused(),
+        controller.is_deasciify_enabled(),
+        active_accept_key.display_name_tr(),
+    )
+    .map_err(|e| format!("Sistem tepsisi başlatılamadı: {e}"))?;
+    tray.set_semantic_backend_label(&active_model_display);
+    tray.set_semantic_enabled(controller.is_semantic_enabled());
+    tray.set_dock_visible(dock_visible);
+
+    let notes_store = Arc::new(Mutex::new(PersonalNotesStore::open(
+        PersonalNotesStore::default_path(),
+    )));
+    let mut metrics = SessionMetrics::default();
+
+    // Start local Turkish Embedding RAG engine if model & server exist.
+    let collect_rag_docs = |store: &Arc<Mutex<PersonalNotesStore>>| -> Vec<RagDocument> {
+        store
+            .lock()
+            .map(|s| {
+                s.list()
+                    .into_iter()
+                    .map(|n| RagDocument {
+                        id: n.id,
+                        title: n.title,
+                        category: n.category,
+                        content: n.content,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    let rag_engine: Option<Arc<TurkishRagEngine>> =
+        if !args.no_rag && resolved_embedding_model.is_file() && llm_server_path.is_file() {
+            let rag_cfg = EmbeddingServerConfig {
+                server_path: llm_server_path.clone(),
+                model_path: resolved_embedding_model.clone(),
+                ..EmbeddingServerConfig::default()
+            };
+            let rag = TurkishRagEngine::start(rag_cfg, collect_rag_docs(&notes_store));
+            if let Some(kumru) = controller.kumru_provider() {
+                kumru.set_rag_engine(Arc::clone(&rag));
+            }
+            Some(rag)
+        } else {
+            None
+        };
+
+    let model_manager = Arc::new(ModelManager::new(
+        resolve_llm_dir(),
+        llm_server_path.clone(),
+        &resolved_llm_model,
+        &resolved_embedding_model,
+    ));
+
+    let format_rag_status = |rag_opt: &Option<Arc<TurkishRagEngine>>| -> String {
+        match rag_opt {
+            None => "Ulanvamos-Bilge-Mini-13L RAG bulunamadı (Modeller sekmesinden indir)".to_string(),
+            Some(rag) => {
+                let st = rag.status();
+                if st.healthy {
+                    format!(
+                        "{} aktif · {}/{} not indekslendi",
+                        st.model_label, st.indexed_count, st.total_count
+                    )
+                } else if st.total_count == 0 {
+                    format!("{} hazır · ilk notunu ekle", st.model_label)
+                } else {
+                    format!(
+                        "{} başlatılıyor · {}/{} not",
+                        st.model_label, st.indexed_count, st.total_count
+                    )
+                }
+            }
+        }
+    };
+
+    let auto_rag_count_of = |store: &Arc<Mutex<PersonalNotesStore>>| -> usize {
+        store.lock().map(|s| s.auto_captured_count()).unwrap_or(0)
+    };
+
+    let build_dock_state = |ctrl: &DaemonController<_, _, _, _>,
+                            visible: bool,
+                            key: AcceptKey,
+                            model_lbl: &str|
+     -> DockState {
+        let active_sugg = ctrl.active_suggestion();
+        DockState {
+            visible,
+            paused: ctrl.is_paused(),
+            ai_backend_label: model_lbl.to_string(),
+            ai_active: ctrl.is_semantic_enabled(),
+            app_category: ctrl.focus_state().app_category,
+            accept_badge: key.badge_label().to_string(),
+            active_suggestion_text: active_sugg.map(|s| s.display_text().to_string()),
+            suggestion_source_label: active_sugg
+                .map(|s| suggestion_source_label(s.source(), model_lbl)),
+            confidence: active_sugg.map_or(0.0, |s| s.confidence()),
+        }
+    };
+
+    let build_dashboard_snapshot = |ctrl: &DaemonController<_, _, _, _>,
+                                    visible: bool,
+                                    key: AcceptKey,
+                                    m: &SessionMetrics,
+                                    rag_text: String,
+                                    auto_rag_on: bool,
+                                    auto_count: usize,
+                                    settings: &UserSettings,
+                                    model_lbl: &str|
+     -> DashboardStateSnapshot {
+        DashboardStateSnapshot {
+            paused: ctrl.is_paused(),
+            deasciify_enabled: ctrl.is_deasciify_enabled(),
+            dock_visible: visible,
+            inline_ghost_enabled: ctrl.config().inline_ghost_enabled,
+            settle_delay_ms: ctrl.config().settle_delay_ms,
+            accept_key_id: accept_key_id(key).to_string(),
+            accept_key_label: key.display_name_tr().to_string(),
+            accept_badge: key.badge_label().to_string(),
+            semantic_mode_key: semantic_mode_key(ctrl.semantic_mode()).to_string(),
+            semantic_mode_label: ctrl.semantic_mode().display_name_tr().to_string(),
+            semantic_backend_label: model_lbl.to_string(),
+            active_app_category: app_category_short_tr(ctrl.focus_state().app_category).to_string(),
+            active_process: ctrl.focus_state().process_name.clone(),
+            rag_status: rag_text,
+            auto_rag_enabled: auto_rag_on,
+            auto_rag_count: auto_count,
+            launch_at_startup: settings.launch_at_startup,
+            onboarding_dismissed: settings.onboarding_dismissed,
+            active_model_name: model_lbl.to_string(),
+            metrics: m.snapshot(),
+        }
+    };
+
+    let mut dock_window = match FloatingDockWindow::spawn(build_dock_state(
+        &controller,
+        dock_visible,
+        active_accept_key,
+        &active_model_display,
+    )) {
+        Ok(dock) => Some(dock),
+        Err(err) => {
+            warn!(error = %err, "Floating dock capsule failed to initialize; continuing without dock");
+            None
+        }
+    };
+
+    let should_open_dashboard = (gui_mode && !args.minimized) || args.open_dashboard;
+
+    let (dashboard_server, dashboard_rx) = match DashboardServer::start_with_models(
+        build_dashboard_snapshot(
+            &controller,
+            dock_visible,
+            active_accept_key,
+            &metrics,
+            format_rag_status(&rag_engine),
+            auto_rag_enabled,
+            auto_rag_count_of(&notes_store),
+            &user_settings,
+            &active_model_display,
+        ),
+        Arc::clone(&notes_store),
+        Some(Arc::clone(&model_manager)),
+    ) {
+        Ok((srv, rx)) => {
+            write_active_dashboard_url(&srv.url());
+            if should_open_dashboard {
+                srv.open_window();
+            }
+            (Some(srv), Some(rx))
+        }
+        Err(err) => {
+            warn!(error = %err, "Management dashboard server failed to start");
+            (None, None)
+        }
+    };
+
+    if let Some(warning) = controller.check_startup_warnings() {
+        tray.show_warning_balloon("Windows Metin Önerileri Uyarısı", &warning);
+    }
+
+    info!(
+        gui_mode,
+        active_model = %active_model_display,
+        llm_model = %resolved_llm_model.display(),
+        ac_timeout_ms,
+        battery_timeout_ms,
+        accept_key = active_accept_key.display_name_tr(),
+        "TR Flow running"
+    );
+
+    let persist_settings = |s: &UserSettings| {
+        if let Err(err) = s.save(&settings_path) {
+            warn!(error = %err, "Failed to persist TR Flow settings.json");
+        }
+    };
+
+    let poll_timeout = Duration::from_millis(15);
+    let mut last_dashboard_sync = Instant::now();
+
+    'event_loop: loop {
+        let mut ui_dirty = false;
+
+        while let Ok(cmd) = tray_rx.try_recv() {
+            ui_dirty = true;
+            match cmd {
+                TrayCommand::OpenDashboard => {
+                    if let Some(ref srv) = dashboard_server {
+                        srv.update_state(build_dashboard_snapshot(
+                            &controller,
+                            dock_visible,
+                            active_accept_key,
+                            &metrics,
+                            format_rag_status(&rag_engine),
+                            auto_rag_enabled,
+                            auto_rag_count_of(&notes_store),
+                            &user_settings,
+                            &active_model_display,
+                        ));
+                        srv.open_window();
+                    }
+                }
+                TrayCommand::TogglePause => match controller.toggle_paused() {
+                    Ok(paused) => tray.update_state(paused, controller.is_deasciify_enabled()),
+                    Err(err) => warn!(error = %err, "Failed to toggle pause state"),
+                },
+                TrayCommand::ToggleDock => {
+                    dock_visible = !dock_visible;
+                    user_settings.dock_visible = dock_visible;
+                    persist_settings(&user_settings);
+                    tray.set_dock_visible(dock_visible);
+                }
+                TrayCommand::ToggleDeasciify => {
+                    let enabled = controller.toggle_deasciify();
+                    user_settings.deasciify_enabled = enabled;
+                    persist_settings(&user_settings);
+                    tray.update_state(controller.is_paused(), enabled);
+                }
+                TrayCommand::ToggleSemantic => {
+                    let enabled = controller.toggle_semantic();
+                    user_settings.semantic_mode =
+                        semantic_mode_key(controller.semantic_mode()).to_string();
+                    persist_settings(&user_settings);
+                    tray.set_semantic_enabled(enabled);
+                }
+                TrayCommand::CycleAcceptKey => {
+                    active_accept_key = active_accept_key.next();
+                    user_settings.accept_key = accept_key_id(active_accept_key).to_string();
+                    persist_settings(&user_settings);
+                    controller.platform().set_accept_key(active_accept_key);
+                    controller
+                        .renderer_mut()
+                        .set_badge_label(active_accept_key.badge_label());
+                    tray.set_accept_key_label(active_accept_key.display_name_tr());
+                }
+                TrayCommand::ShowStatus => {
+                    let summary = format!(
+                        "{}\nAktif Model: {}\nTamamlama Tuşu: {}",
+                        controller.status_summary(),
+                        active_model_display,
+                        active_accept_key.display_name_tr()
+                    );
+                    tray.show_status_dialog(&summary);
+                }
+                TrayCommand::ResetProfile => {
+                    if let Err(err) = controller.reset_style_profile() {
+                        warn!(error = %err, "Failed to reset style profile");
+                    }
+                }
+                TrayCommand::Exit => {
+                    info!("Exit requested from system tray");
+                    break 'event_loop;
+                }
+            }
+        }
+
+        if let Some(ref rx) = dashboard_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                ui_dirty = true;
+                match cmd {
+                    DashboardCommand::SetPaused(paused) => {
+                        if let Err(err) = controller.set_paused(paused) {
+                            warn!(error = %err, "Failed to set pause state from dashboard");
+                        } else {
+                            tray.update_state(paused, controller.is_deasciify_enabled());
+                        }
+                    }
+                    DashboardCommand::SetDeasciify(enabled) => {
+                        controller.set_deasciify_enabled(enabled);
+                        user_settings.deasciify_enabled = enabled;
+                        persist_settings(&user_settings);
+                        tray.update_state(controller.is_paused(), enabled);
+                    }
+                    DashboardCommand::SetDockVisible(visible) => {
+                        dock_visible = visible;
+                        user_settings.dock_visible = visible;
+                        persist_settings(&user_settings);
+                        tray.set_dock_visible(visible);
+                    }
+                    DashboardCommand::SetInlineGhost(enabled) => {
+                        controller.set_inline_ghost_enabled(enabled);
+                        user_settings.inline_ghost_enabled = enabled;
+                        persist_settings(&user_settings);
+                    }
+                    DashboardCommand::SetSettleDelayMs(ms) => {
+                        controller.set_settle_delay_ms(ms);
+                        user_settings.settle_delay_ms = ms;
+                        persist_settings(&user_settings);
+                    }
+                    DashboardCommand::SetAcceptKey(id) => {
+                        if let Some(key) = parse_accept_key_id(&id) {
+                            active_accept_key = key;
+                            user_settings.accept_key = id;
+                            persist_settings(&user_settings);
+                            controller.platform().set_accept_key(active_accept_key);
+                            controller
+                                .renderer_mut()
+                                .set_badge_label(active_accept_key.badge_label());
+                            tray.set_accept_key_label(active_accept_key.display_name_tr());
+                        }
+                    }
+                    DashboardCommand::SetSemanticMode(mode_key) => {
+                        if let Some(mode) = parse_semantic_mode_key(&mode_key) {
+                            controller.set_semantic_mode(mode);
+                            user_settings.semantic_mode = mode_key;
+                            persist_settings(&user_settings);
+                            tray.set_semantic_enabled(controller.is_semantic_enabled());
+                        }
+                    }
+                    DashboardCommand::SetAutoRag(enabled) => {
+                        auto_rag_enabled = enabled;
+                        user_settings.auto_rag_enabled = enabled;
+                        persist_settings(&user_settings);
+                    }
+                    DashboardCommand::SetLaunchAtStartup(enabled) => {
+                        if let Err(err) = set_windows_autostart(enabled) {
+                            warn!(error = %err, "Failed to update Windows startup registry");
+                        } else {
+                            user_settings.launch_at_startup = enabled;
+                            persist_settings(&user_settings);
+                        }
+                    }
+                    DashboardCommand::SetTheme(theme) => {
+                        user_settings.theme = theme;
+                        persist_settings(&user_settings);
+                    }
+                    DashboardCommand::DismissOnboarding => {
+                        user_settings.onboarding_dismissed = true;
+                        persist_settings(&user_settings);
+                    }
+                    DashboardCommand::SelectLlmModel(filename) => {
+                        user_settings.selected_llm_file = filename.clone();
+                        active_model_display = friendly_model_label(&PathBuf::from(&filename));
+                        tray.set_semantic_backend_label(&active_model_display);
+                        persist_settings(&user_settings);
+                    }
+                    DashboardCommand::PreviewSuggestion { text, reply } => {
+                        let resp = match controller.preview_text(&text) {
+                            Some((sugg, latency_ms)) => {
+                                let src =
+                                    suggestion_source_label(sugg.source(), &active_model_display);
+                                match sugg {
+                                    Suggestion::AppendSuffix {
+                                        suffix, confidence, ..
+                                    } => PreviewResponse {
+                                        display: suffix.clone(),
+                                        suggestion: suffix,
+                                        mode: "append".to_string(),
+                                        backspaces: 0,
+                                        source: src,
+                                        latency_ms,
+                                        confidence,
+                                    },
+                                    Suggestion::ReplaceCurrentWord {
+                                        backspaces,
+                                        replacement,
+                                        display,
+                                        confidence,
+                                        ..
+                                    } => PreviewResponse {
+                                        suggestion: replacement,
+                                        display,
+                                        mode: "replace".to_string(),
+                                        backspaces,
+                                        source: src,
+                                        latency_ms,
+                                        confidence,
+                                    },
+                                }
+                            }
+                            None => PreviewResponse::default(),
+                        };
+                        let _ = reply.send(resp);
+                    }
+                    DashboardCommand::ResetProfile => {
+                        if let Err(err) = controller.reset_style_profile() {
+                            warn!(error = %err, "Failed to reset style profile from dashboard");
+                        }
+                    }
+                    DashboardCommand::NotesUpdated => {
+                        if let Some(ref rag) = rag_engine {
+                            rag.sync_documents(collect_rag_docs(&notes_store));
+                        }
+                    }
+                    DashboardCommand::ExportProfile { reply } => {
+                        let res = controller
+                            .style()
+                            .export_json()
+                            .map_err(|e| format!("Stil profili dışa aktarılamadı: {e}"));
+                        let _ = reply.send(res);
+                    }
+                }
+            }
+        }
+
+        if let Some(action) = controller.platform_mut().recv_event_timeout(poll_timeout) {
+            if auto_rag_enabled
+                && !controller.is_paused()
+                && controller.focus_state().can_suggest()
+            {
+                if let EditAction::WordBoundary { ch, .. } = &action {
+                    if matches!(ch, '.' | '!' | '?' | '\n' | '\r') {
+                        let raw_buf = controller.input_state().buffer();
+                        let last_sentence = raw_buf
+                            .rsplit(['\n', '\r', '.', '!', '?'])
+                            .find(|s| !s.trim().is_empty())
+                            .unwrap_or("")
+                            .trim();
+                        if !last_sentence.is_empty() {
+                            let cat = app_category_short_tr(controller.focus_state().app_category);
+                            let added = notes_store
+                                .lock()
+                                .ok()
+                                .and_then(|mut s| s.add_auto_sentence(cat, last_sentence).ok())
+                                .flatten()
+                                .is_some();
+                            if added {
+                                if let Some(ref rag) = rag_engine {
+                                    rag.sync_documents(collect_rag_docs(&notes_store));
+                                }
+                                ui_dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let started = Instant::now();
+            match controller.handle_action(action) {
+                Ok(outcome) => {
+                    let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+                    match outcome {
+                        ActionOutcome::SuggestionShown(_) => {
+                            metrics.record_shown(elapsed_ms);
+                            ui_dirty = true;
+                        }
+                        ActionOutcome::Accepted(ref sugg) => {
+                            let saved = sugg.display_text().chars().count();
+                            let src =
+                                suggestion_source_label(sugg.source(), &active_model_display);
+                            let cat = app_category_short_tr(controller.focus_state().app_category);
+                            metrics.record_accepted(sugg.display_text(), &src, cat, saved);
+                            ui_dirty = true;
+                        }
+                        ActionOutcome::Undone(ref edit) => {
+                            metrics.record_undone(edit.inserted_text.chars().count());
+                            ui_dirty = true;
+                        }
+                        ActionOutcome::Dismissed => {
+                            metrics.record_dismissed();
+                            ui_dirty = true;
+                        }
+                        ActionOutcome::PrefixConsumed(_)
+                        | ActionOutcome::Suppressed
+                        | ActionOutcome::TabDeferredBeforeSettle => {
+                            ui_dirty = true;
+                        }
+                        ActionOutcome::Paused | ActionOutcome::NoSuggestion => {}
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "Error handling edit action");
+                }
+            }
+        }
+
+        let now_ms = win_platform::monotonic_now_ms();
+        controller.tick(now_ms);
+
+        if let Some(ref mut dock) = dock_window {
+            dock.update(build_dock_state(
+                &controller,
+                dock_visible,
+                active_accept_key,
+                &active_model_display,
+            ));
+        }
+
+        if let Some(ref srv) = dashboard_server {
+            if ui_dirty || last_dashboard_sync.elapsed() >= Duration::from_millis(300) {
+                srv.update_state(build_dashboard_snapshot(
+                    &controller,
+                    dock_visible,
+                    active_accept_key,
+                    &metrics,
+                    format_rag_status(&rag_engine),
+                    auto_rag_enabled,
+                    auto_rag_count_of(&notes_store),
+                    &user_settings,
+                    &active_model_display,
+                ));
+                last_dashboard_sync = Instant::now();
+            }
+        }
+    }
+
+    clear_active_dashboard_url();
+    let _ = controller.set_paused(true);
+    if let Err(err) = controller.style().flush() {
+        warn!(error = %err, "Failed to flush style profile on shutdown");
+    }
+    tray.shutdown();
+    info!("TR Flow stopped cleanly");
+    Ok(())
+}
+
+/// Entrypoint invoked by both `daemon.exe` (`gui_mode = false`) and `TRFlow.exe` (`gui_mode = true`).
+pub fn run_app(gui_mode: bool) -> ExitCode {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+
+    let args = CliArgs::parse();
+    match run_daemon(args, gui_mode) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            error!("{}", msg);
+            if !gui_mode {
+                eprintln!("Hata: {msg}");
+            }
+            show_error_dialog_if_gui(gui_mode, &msg);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_SETTLE_DELAY_MS;
+
+    #[test]
+    fn cli_accept_key_and_presets_parse_cleanly() {
+        let default_args = CliArgs::try_parse_from(["TRFlow"]).unwrap();
+        assert_eq!(default_args.accept_key, None);
+        assert_eq!(default_args.semantic, None);
+        assert_eq!(default_args.llm_preset, LlmPresetArg::Auto);
+        assert!(!default_args.minimized);
+
+        let bilge_args = CliArgs::try_parse_from([
+            "TRFlow",
+            "--llm-preset",
+            "bilge-mini",
+            "--accept-key",
+            "tab",
+            "--minimized",
+        ])
+        .unwrap();
+        assert_eq!(bilge_args.llm_preset, LlmPresetArg::BilgeMini);
+        assert_eq!(bilge_args.accept_key, Some(AcceptKeyArg::Tab));
+        assert!(bilge_args.minimized);
+
+        let mini_args = CliArgs::try_parse_from([
+            "TRFlow",
+            "--llm-preset",
+            "mini-15l",
+            "--semantic",
+            "on",
+        ])
+        .unwrap();
+        assert_eq!(mini_args.llm_preset, LlmPresetArg::Mini15l);
+        assert_eq!(mini_args.semantic, Some(SemanticModeArg::On));
+    }
+
+    #[test]
+    fn default_settle_delay_constant_is_150ms() {
+        assert_eq!(DEFAULT_SETTLE_DELAY_MS, 150);
+    }
+}

@@ -85,47 +85,47 @@ pub struct ThemeColors {
 }
 
 impl ThemeColors {
-    /// Clean light theme palette with accessible contrast on light editor backgrounds.
+    /// Warm editorial light theme palette (Wispr Flow alabaster) with WCAG AA contrast.
     #[must_use]
     pub const fn light() -> Self {
         Self {
             is_dark: false,
-            // Muted slate gray (#646E7A @ 88% alpha) -> ~4.4:1 contrast over #FFFFFF.
-            ghost_text: ColorRgba::from_u8(100, 110, 122, 224),
-            // Translucent frosted white surface.
-            pill_background: ColorRgba::from_u8(252, 252, 254, 242),
-            // Crisp hairline border.
-            pill_border: ColorRgba::from_u8(204, 212, 220, 235),
-            // High-contrast ink text (#181C22).
-            pill_text: ColorRgba::from_u8(24, 28, 34, 255),
-            // Subtle keycap chip background (#EAEFF4).
-            tab_badge_background: ColorRgba::from_u8(234, 239, 244, 255),
-            // Keycap border (#C4CDD6).
-            tab_badge_border: ColorRgba::from_u8(196, 205, 214, 255),
-            // Keycap label (#48525E).
-            tab_badge_text: ColorRgba::from_u8(72, 82, 94, 255),
+            // Warm slate ghost gray (#6B6A65 @ 88% alpha) -> ~4.4:1 contrast over #FFFFFF.
+            ghost_text: ColorRgba::from_u8(107, 106, 101, 224),
+            // Translucent warm alabaster pill (#FAF9F6 @ 96% alpha).
+            pill_background: ColorRgba::from_u8(250, 249, 246, 245),
+            // Crisp warm hairline border (#D8D6CE @ 92% alpha).
+            pill_border: ColorRgba::from_u8(216, 214, 206, 235),
+            // Deep obsidian editorial ink (#171716).
+            pill_text: ColorRgba::from_u8(23, 23, 22, 255),
+            // Tactile warm keycap surface (#EEEDE8).
+            tab_badge_background: ColorRgba::from_u8(238, 237, 232, 255),
+            // Keycap rim (#CFCDC4).
+            tab_badge_border: ColorRgba::from_u8(207, 205, 196, 255),
+            // Keycap label (#52514D).
+            tab_badge_text: ColorRgba::from_u8(82, 81, 77, 255),
         }
     }
 
-    /// Clean dark theme palette with accessible contrast on dark editor backgrounds.
+    /// Sleek matte obsidian dark theme palette (Wispr Flow dark) with WCAG AA contrast.
     #[must_use]
     pub const fn dark() -> Self {
         Self {
             is_dark: true,
-            // Muted cool gray (#A2ACB8 @ 88% alpha) -> ~6.0:1 contrast over #1E1E1E.
-            ghost_text: ColorRgba::from_u8(162, 172, 184, 224),
-            // Translucent dark charcoal surface.
-            pill_background: ColorRgba::from_u8(32, 35, 42, 242),
-            // Subtle dark slate border.
-            pill_border: ColorRgba::from_u8(74, 82, 96, 235),
-            // High-contrast light text (#F2F5F9).
-            pill_text: ColorRgba::from_u8(242, 245, 249, 255),
-            // Subtle dark keycap chip background (#343A46).
-            tab_badge_background: ColorRgba::from_u8(52, 58, 70, 255),
-            // Dark keycap border (#545E70).
-            tab_badge_border: ColorRgba::from_u8(84, 94, 112, 255),
-            // Dark keycap label (#C6CEDB).
-            tab_badge_text: ColorRgba::from_u8(198, 206, 219, 255),
+            // Warm silver-gray ghost text (#A8A7A0 @ 88% alpha) -> ~6.3:1 contrast over #1E1E1E.
+            ghost_text: ColorRgba::from_u8(168, 167, 160, 224),
+            // Translucent matte obsidian pill (#171716 @ 95% alpha).
+            pill_background: ColorRgba::from_u8(23, 23, 22, 242),
+            // Crisp specular dark rim (#42423E @ 92% alpha).
+            pill_border: ColorRgba::from_u8(66, 66, 62, 235),
+            // Warm porcelain ink (#F5F4F0).
+            pill_text: ColorRgba::from_u8(245, 244, 240, 255),
+            // Elevated obsidian keycap chip (#2A2A28).
+            tab_badge_background: ColorRgba::from_u8(42, 42, 40, 255),
+            // Subtle keycap rim (#4D4D48).
+            tab_badge_border: ColorRgba::from_u8(77, 77, 72, 255),
+            // Crisp keycap label (#D6D5CE).
+            tab_badge_text: ColorRgba::from_u8(214, 213, 206, 255),
         }
     }
 

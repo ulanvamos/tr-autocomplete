@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::metrics::MetricsSnapshot;
+use crate::models::ModelManager;
 use crate::notes::PersonalNotesStore;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
@@ -41,6 +42,9 @@ pub struct DashboardStateSnapshot {
     pub rag_status: String,
     pub auto_rag_enabled: bool,
     pub auto_rag_count: usize,
+    pub launch_at_startup: bool,
+    pub onboarding_dismissed: bool,
+    pub active_model_name: String,
     pub metrics: MetricsSnapshot,
 }
 
@@ -57,12 +61,15 @@ impl Default for DashboardStateSnapshot {
             accept_badge: "→".to_string(),
             semantic_mode_key: "auto".to_string(),
             semantic_mode_label: "Otomatik".to_string(),
-            semantic_backend_label: "Kumru".to_string(),
+            semantic_backend_label: "Yerel AI".to_string(),
             active_app_category: "Genel".to_string(),
             active_process: String::new(),
-            rag_status: "Bilge-embedding-1B hazırlanıyor".to_string(),
+            rag_status: "Bilge-Mini-13L RAG hazırlanıyor".to_string(),
             auto_rag_enabled: true,
             auto_rag_count: 0,
+            launch_at_startup: false,
+            onboarding_dismissed: false,
+            active_model_name: "Tier-1".to_string(),
             metrics: MetricsSnapshot {
                 suggestions_shown: 0,
                 accepted_count: 0,
@@ -78,6 +85,18 @@ impl Default for DashboardStateSnapshot {
     }
 }
 
+/// Live interactive sandbox suggestion preview response (`POST /api/preview`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PreviewResponse {
+    pub suggestion: String,
+    pub display: String,
+    pub mode: String,
+    pub backspaces: usize,
+    pub source: String,
+    pub latency_ms: f32,
+    pub confidence: f32,
+}
+
 /// Control commands emitted by the dashboard HTTP API back to the daemon event loop.
 #[derive(Debug)]
 pub enum DashboardCommand {
@@ -89,8 +108,16 @@ pub enum DashboardCommand {
     SetAcceptKey(String),
     SetSemanticMode(String),
     SetAutoRag(bool),
+    SetLaunchAtStartup(bool),
+    SetTheme(String),
+    DismissOnboarding,
+    SelectLlmModel(String),
     ResetProfile,
     NotesUpdated,
+    PreviewSuggestion {
+        text: String,
+        reply: Sender<PreviewResponse>,
+    },
     ExportProfile {
         reply: Sender<Result<String, String>>,
     },
@@ -106,6 +133,19 @@ struct SettingsPatch {
     accept_key: Option<String>,
     semantic_mode: Option<String>,
     auto_rag_enabled: Option<bool>,
+    launch_at_startup: Option<bool>,
+    theme: Option<String>,
+    onboarding_dismissed: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PreviewBody {
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelIdBody {
+    id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +170,15 @@ impl DashboardServer {
         initial_state: DashboardStateSnapshot,
         notes: Arc<Mutex<PersonalNotesStore>>,
     ) -> Result<(Self, Receiver<DashboardCommand>), String> {
+        Self::start_with_models(initial_state, notes, None)
+    }
+
+    /// Starts the local loopback HTTP server with an optional [`ModelManager`] for the Model Hub.
+    pub fn start_with_models(
+        initial_state: DashboardStateSnapshot,
+        notes: Arc<Mutex<PersonalNotesStore>>,
+        models: Option<Arc<ModelManager>>,
+    ) -> Result<(Self, Receiver<DashboardCommand>), String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("Yönetim paneli sunucusu başlatılamadı: {e}"))?;
         let port = listener
@@ -150,7 +199,7 @@ impl DashboardServer {
         let worker = thread::Builder::new()
             .name("tr-autocomplete-dashboard".to_string())
             .spawn(move || {
-                run_server_loop(listener, thread_state, notes, cmd_tx, thread_shutdown);
+                run_server_loop(listener, thread_state, notes, models, cmd_tx, thread_shutdown);
             })
             .map_err(|e| format!("Yönetim paneli thread'i başlatılamadı: {e}"))?;
 
@@ -205,7 +254,8 @@ impl Drop for DashboardServer {
 /// falling back to the default system browser if neither is installed.
 pub fn open_dashboard_window(url: &str) {
     let app_arg = format!("--app={url}");
-    let size_arg = "--window-size=1100,740";
+    let size_arg = "--window-size=1140,760";
+    let class_arg = "--class=TRFlow";
 
     let candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -216,14 +266,17 @@ pub fn open_dashboard_window(url: &str) {
 
     for exe in candidates {
         if std::path::Path::new(exe).exists()
-            && Command::new(exe).args([&app_arg, size_arg]).spawn().is_ok()
+            && Command::new(exe)
+                .args([&app_arg, size_arg, class_arg])
+                .spawn()
+                .is_ok()
         {
             return;
         }
     }
 
     if Command::new("msedge")
-        .args([&app_arg, size_arg])
+        .args([&app_arg, size_arg, class_arg])
         .spawn()
         .is_ok()
     {
@@ -239,13 +292,16 @@ fn run_server_loop(
     listener: TcpListener,
     shared_state: Arc<Mutex<DashboardStateSnapshot>>,
     notes: Arc<Mutex<PersonalNotesStore>>,
+    models: Option<Arc<ModelManager>>,
     cmd_tx: Sender<DashboardCommand>,
     shutdown: Arc<AtomicBool>,
 ) {
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                if let Err(err) = handle_connection(stream, &shared_state, &notes, &cmd_tx) {
+                if let Err(err) =
+                    handle_connection(stream, &shared_state, &notes, models.as_deref(), &cmd_tx)
+                {
                     debug!(error = %err, "Dashboard HTTP connection handling error");
                 }
             }
@@ -264,6 +320,7 @@ fn handle_connection(
     mut stream: TcpStream,
     shared_state: &Arc<Mutex<DashboardStateSnapshot>>,
     notes: &Arc<Mutex<PersonalNotesStore>>,
+    models: Option<&ModelManager>,
     cmd_tx: &Sender<DashboardCommand>,
 ) -> std::io::Result<()> {
     let _ = stream.set_nonblocking(false);
@@ -362,12 +419,159 @@ fn handle_connection(
             if let Some(v) = patch.auto_rag_enabled {
                 let _ = cmd_tx.send(DashboardCommand::SetAutoRag(v));
             }
+            if let Some(v) = patch.launch_at_startup {
+                let _ = cmd_tx.send(DashboardCommand::SetLaunchAtStartup(v));
+            }
+            if let Some(v) = patch.theme {
+                let _ = cmd_tx.send(DashboardCommand::SetTheme(v));
+            }
+            if patch.onboarding_dismissed == Some(true) {
+                let _ = cmd_tx.send(DashboardCommand::DismissOnboarding);
+            }
             write_response(
                 &mut stream,
                 "200 OK",
                 "application/json; charset=utf-8",
                 r#"{"ok":true}"#,
             )
+        }
+        ("POST", "/api/preview") => {
+            let body: PreviewBody = match serde_json::from_str(&body_str) {
+                Ok(b) => b,
+                Err(_) => {
+                    return write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &serde_json::to_string(&PreviewResponse::default()).unwrap_or_default(),
+                    );
+                }
+            };
+            let (tx, rx) = bounded(1);
+            let _ = cmd_tx.send(DashboardCommand::PreviewSuggestion {
+                text: body.text,
+                reply: tx,
+            });
+            let resp = rx
+                .recv_timeout(Duration::from_millis(250))
+                .unwrap_or_default();
+            let json = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".to_string());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
+        }
+        ("GET", "/api/models") => {
+            if let Some(mgr) = models {
+                let snap = mgr.snapshot();
+                let json = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string());
+                write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
+            } else {
+                write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    r#"{"llm_dir":"","llama_server_present":false,"active_llm_file":"","active_rag_file":"","models":[]}"#,
+                )
+            }
+        }
+        ("POST", "/api/models/download") => {
+            let Ok(body) = serde_json::from_str::<ModelIdBody>(&body_str) else {
+                return write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Geçersiz model isteği"}"#,
+                );
+            };
+            match models.map(|m| m.start_download(&body.id)) {
+                Some(Ok(())) => write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    r#"{"ok":true}"#,
+                ),
+                Some(Err(err)) => write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    &serde_json::json!({ "error": err }).to_string(),
+                ),
+                None => write_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Model yöneticisi aktif değil"}"#,
+                ),
+            }
+        }
+        ("POST", "/api/models/cancel") => {
+            if let (Some(mgr), Ok(body)) = (models, serde_json::from_str::<ModelIdBody>(&body_str))
+            {
+                mgr.cancel_download(&body.id);
+            }
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                r#"{"ok":true}"#,
+            )
+        }
+        ("POST", "/api/models/select") => {
+            let Ok(body) = serde_json::from_str::<ModelIdBody>(&body_str) else {
+                return write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Geçersiz model isteği"}"#,
+                );
+            };
+            if let Some(spec) = ModelManager::find_spec(&body.id) {
+                if let Some(mgr) = models {
+                    mgr.set_active_llm_file(spec.filename.to_string());
+                }
+                let _ = cmd_tx.send(DashboardCommand::SelectLlmModel(spec.filename.to_string()));
+                write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    r#"{"ok":true}"#,
+                )
+            } else {
+                write_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Model bulunamadı"}"#,
+                )
+            }
+        }
+        ("POST", "/api/models/delete") => {
+            let Ok(body) = serde_json::from_str::<ModelIdBody>(&body_str) else {
+                return write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Geçersiz model isteği"}"#,
+                );
+            };
+            match models.map(|m| m.delete_model(&body.id)) {
+                Some(Ok(())) => write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    r#"{"ok":true}"#,
+                ),
+                Some(Err(err)) => write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    &serde_json::json!({ "error": err }).to_string(),
+                ),
+                None => write_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Model yöneticisi aktif değil"}"#,
+                ),
+            }
         }
         ("GET", "/api/notes") => {
             let q = extract_query_param(query, "q").unwrap_or_default();

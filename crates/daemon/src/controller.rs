@@ -693,6 +693,34 @@ where
         Ok(())
     }
 
+    /// Computes a live, zero-side-effect suggestion preview for the Dashboard interactive sandbox.
+    #[must_use]
+    pub fn preview_text(&self, text: &str) -> Option<(Suggestion, f32)> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let started = Instant::now();
+        let state = InputState::from_text(text);
+        let app = AppCategory::General;
+        let sug = if let Some(suggester) = self.style_suggest_fn {
+            suggester(
+                &self.engine,
+                &state,
+                app,
+                self.config.deasciify_enabled,
+                &self.style,
+                4,
+            )
+            .into_iter()
+            .next()
+        } else {
+            self.engine
+                .suggest(&state, app, self.config.deasciify_enabled)
+        }?;
+        let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+        Some((sug, elapsed_ms))
+    }
+
     /// Advances the style profile session counter (for the 3-session promotion gate).
     pub fn start_new_session(&mut self) {
         self.style.start_new_session();
@@ -2301,9 +2329,20 @@ mod tests {
         assert_eq!(ctrl.suggestion_shown_at_ms(), Some(1000));
 
         // 2. Wait for the async semantic result ("ederim" at confidence 0.82) to arrive,
-        // then tick at t=1060.
-        thread::sleep(Duration::from_millis(35));
-        ctrl.tick(1060);
+        // then tick at t=1060 (bounded poll avoids Windows 15.6ms timer jitter under load).
+        for _ in 0..50 {
+            ctrl.tick(1060);
+            if matches!(
+                ctrl.active_suggestion(),
+                Some(Suggestion::AppendSuffix {
+                    source: SuggestionSource::Semantic,
+                    ..
+                })
+            ) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
 
         // Kumru outranks Tier-1 ("ederim" 0.82 > "ler" 0.35) AND resets suggestion_shown_at_ms to 1060!
         assert_eq!(
@@ -2380,8 +2419,13 @@ mod tests {
 
         // Tick at t=3100 (100ms elapsed) -> triggers semantic query!
         ctrl.tick(3100);
-        thread::sleep(Duration::from_millis(30));
-        ctrl.tick(3130);
+        for _ in 0..50 {
+            ctrl.tick(3130);
+            if sem_calls.load(Ordering::Acquire) >= 1 && ctrl.active_suggestion().is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
 
         assert_eq!(sem_calls.load(Ordering::Acquire), 1);
         assert_eq!(

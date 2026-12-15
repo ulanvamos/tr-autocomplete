@@ -1,5 +1,6 @@
 /target/
 /target-tier1/
+/dist/
 /data/
 /artifacts/
 /graphify-out/

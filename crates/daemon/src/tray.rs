@@ -111,12 +111,13 @@ mod win_impl {
         NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW, MessageBoxW,
-        PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowLongPtrW,
-        TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, IDI_APPLICATION,
-        MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+        GetWindowLongPtrW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
+        GWLP_USERDATA, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK,
+        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
         WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
         WNDCLASSW,
     };
@@ -327,14 +328,35 @@ mod win_impl {
     fn tooltip_for_state(paused: bool, accept_key_label: &str) -> String {
         let status = if paused { "Duraklatıldı" } else { "Aktif" };
         if accept_key_label.is_empty() {
-            format!("Türkçe Otomatik Tamamlama ({status})")
+            format!("TR Flow ({status})")
         } else {
-            format!("Türkçe Otomatik Tamamlama ({status}) — {accept_key_label}")
+            format!("TR Flow ({status}) — {accept_key_label}")
         }
     }
 
+    const TRFLOW_TRAY_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trflow_tray.png"));
+
+    fn load_trflow_tray_icon() -> HICON {
+        let custom = unsafe {
+            CreateIconFromResourceEx(
+                TRFLOW_TRAY_PNG,
+                true,
+                0x0003_0000,
+                32,
+                32,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        if let Ok(hicon) = custom {
+            if !hicon.is_invalid() {
+                return hicon;
+            }
+        }
+        unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+    }
+
     fn build_notify_icon_data(hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        let icon = load_trflow_tray_icon();
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
