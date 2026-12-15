@@ -1,6 +1,6 @@
-//! Generates the custom TR Flow obsidian waveform icon (32x32 + 256x256 PNG-in-ICO)
-//! and embeds it together with `app.manifest` directly into a standard x86_64 PE/COFF `.rsrc`
-//! object file with zero external `rc.exe`/`windres.exe` dependencies.
+//! Generates TR Flow's original geometric brand icon (Caret-Flow monogram + warm ember spark)
+//! at 32x32 + 256x256 PNG-in-ICO and embeds it together with `app.manifest` directly into a
+//! standard x86_64 PE/COFF `.rsrc` object file with zero external `rc.exe`/`windres.exe` deps.
 
 use std::env;
 use std::fs;
@@ -15,10 +15,12 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
-    // Always generate the 32x32 tray PNG so `tray.rs` can `include_bytes!` on every target.
-    let png_32 = render_waveform_icon_png(32);
-    let png_256 = render_waveform_icon_png(256);
+    // Always generate the 32x32 tray PNG & 256x256 brand PNG so `tray.rs` and `dashboard.rs`
+    // can embed the exact same original TR Flow mark on every target.
+    let png_32 = render_trflow_brand_icon_png(32);
+    let png_256 = render_trflow_brand_icon_png(256);
     fs::write(out_dir.join("trflow_tray.png"), &png_32).expect("write trflow_tray.png");
+    fs::write(out_dir.join("trflow_brand_256.png"), &png_256).expect("write trflow_brand_256.png");
 
     // Also emit standalone trflow.ico for optional shortcuts / distribution.
     let ico_bytes = build_ico(&[(32, &png_32), (256, &png_256)]);
@@ -58,80 +60,94 @@ fn main() {
     }
 }
 
-/// Renders an antialiased matte-obsidian rounded squircle with TR Flow's 5-bar warm-white waveform.
-fn render_waveform_icon_png(size: u32) -> Vec<u8> {
+/// Helper: signed distance field for an axis-aligned rounded box centered at `(cx, cy)`.
+fn sd_rounded_box(u: f32, v: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (u - cx).abs() - (hx - r).max(0.0);
+    let qy = (v - cy).abs() - (hy - r).max(0.0);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// Renders TR Flow's original geometric brand emblem:
+/// - Matte obsidian squircle with subtle directional sheen & hairline rim
+/// - Crisp warm-alabaster architectural `F`/`T` typing caret + sweeping forward top beam
+/// - Muted stone-gray mid completion bar (representing live ghost text)
+/// - Warm ember-terracotta spark dot at bottom-right (cursor spark / Turkish dot)
+fn render_trflow_brand_icon_png(size: u32) -> Vec<u8> {
     let s = size as f32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
 
-    // 5 signature TR Flow waveform bars: (center_x_norm, half_height_norm, alpha_scale)
-    let bars: [(f32, f32, f32); 5] = [
-        (0.24, 0.13, 0.55),
-        (0.37, 0.27, 1.00),
-        (0.50, 0.19, 0.80),
-        (0.63, 0.30, 1.00),
-        (0.76, 0.15, 0.55),
-    ];
-    let bar_half_w = 0.042;
-    let margin = 0.06;
-    let corner_r = 0.24;
+    let margin = 0.055;
+    let corner_r = 0.235;
+    let samples = if size <= 48 { 4 } else { 2 };
+    let inv_n = 1.0 / (samples * samples) as f32;
 
     for y in 0..size {
         for x in 0..size {
-            // 2x2 supersampling for crisp edges at both 32x32 and 256x256
             let mut acc_r = 0.0f32;
             let mut acc_g = 0.0f32;
             let mut acc_b = 0.0f32;
             let mut acc_a = 0.0f32;
 
-            for sy in 0..2 {
-                for sx in 0..2 {
-                    let u = (x as f32 + (sx as f32 + 0.5) * 0.5) / s;
-                    let v = (y as f32 + (sy as f32 + 0.5) * 0.5) / s;
+            for sy in 0..samples {
+                for sx in 0..samples {
+                    let u = (x as f32 + (sx as f32 + 0.5) / samples as f32) / s;
+                    let v = (y as f32 + (sy as f32 + 0.5) / samples as f32) / s;
 
-                    // Rounded square SDF centered at (0.5, 0.5)
-                    let hx = 0.5 - margin - corner_r;
-                    let qx = (u - 0.5).abs() - hx;
-                    let qy = (v - 0.5).abs() - hx;
-                    let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner_r;
-
-                    let bg_cov = ((-sdf * s) + 0.5).clamp(0.0, 1.0);
+                    let bg_sdf =
+                        sd_rounded_box(u, v, 0.5, 0.5, 0.5 - margin, 0.5 - margin, corner_r);
+                    let bg_cov = ((-bg_sdf * s) + 0.5).clamp(0.0, 1.0);
                     if bg_cov <= 0.0 {
                         continue;
                     }
 
-                    // Matte obsidian base (#171716) with subtle top-rim specular lift
-                    let grad = (1.0 - v) * 14.0;
-                    let mut r = 22.0 + grad * 0.55;
-                    let mut g = 22.0 + grad * 0.55;
-                    let mut b = 21.0 + grad * 0.50;
+                    // Deep matte obsidian with subtle top-left directional warmth
+                    let diag = ((1.0 - u) * 0.45 + (1.0 - v) * 0.55).clamp(0.0, 1.0);
+                    let mut r = 18.0 + diag * 15.0;
+                    let mut g = 18.0 + diag * 14.0;
+                    let mut b = 17.0 + diag * 13.0;
 
-                    // Crisp 1px inner glass rim
-                    let rim = ((sdf + 1.5 / s).abs() < 1.1 / s) as u8 as f32;
+                    // Subtle 1.2px inner specular rim
+                    let rim = ((bg_sdf + 1.4 / s).abs() < 1.0 / s) as u8 as f32;
                     if rim > 0.0 {
-                        r += 28.0 * rim;
-                        g += 28.0 * rim;
-                        b += 26.0 * rim;
+                        r += 26.0 * rim;
+                        g += 25.0 * rim;
+                        b += 23.0 * rim;
                     }
 
-                    // Check 5 rounded pill waveform bars
-                    let mut bar_alpha = 0.0f32;
-                    for &(bx, bh, b_op) in &bars {
-                        let dx = (u - bx).abs();
-                        let dy = (v - 0.5).abs();
-                        // Capsule SDF of half-width bar_half_w and half-height bh
-                        let cap_h = (bh - bar_half_w).max(0.0);
-                        let dist = dx.hypot((dy - cap_h).max(0.0)) - bar_half_w;
-                        let cov = ((-dist * s) + 0.5).clamp(0.0, 1.0) * b_op;
-                        if cov > bar_alpha {
-                            bar_alpha = cov;
-                        }
+                    // 1. Primary Caret Stem (vertical) + Sweeping Forward Top Beam (union)
+                    let stem_sdf = sd_rounded_box(u, v, 0.335, 0.510, 0.062, 0.245, 0.044);
+                    let top_sdf = sd_rounded_box(u, v, 0.512, 0.322, 0.238, 0.058, 0.044);
+                    let primary_sdf = stem_sdf.min(top_sdf);
+                    let primary_cov = ((-primary_sdf * s) + 0.5).clamp(0.0, 1.0);
+                    if primary_cov > 0.0 {
+                        r = r * (1.0 - primary_cov) + 250.0 * primary_cov;
+                        g = g * (1.0 - primary_cov) + 248.0 * primary_cov;
+                        b = b * (1.0 - primary_cov) + 244.0 * primary_cov;
                     }
 
-                    // Composite warm porcelain (#F5F4F0) over obsidian
-                    if bar_alpha > 0.0 {
-                        r = r * (1.0 - bar_alpha) + 245.0 * bar_alpha;
-                        g = g * (1.0 - bar_alpha) + 244.0 * bar_alpha;
-                        b = b * (1.0 - bar_alpha) + 240.0 * bar_alpha;
+                    // 2. Mid Ghost-Text Completion Ribbon (soft warm stone)
+                    let ghost_sdf = sd_rounded_box(u, v, 0.578, 0.510, 0.118, 0.052, 0.044);
+                    let ghost_cov = ((-ghost_sdf * s) + 0.5).clamp(0.0, 1.0);
+                    if ghost_cov > 0.0 {
+                        r = r * (1.0 - ghost_cov) + 178.0 * ghost_cov;
+                        g = g * (1.0 - ghost_cov) + 175.0 * ghost_cov;
+                        b = b * (1.0 - ghost_cov) + 168.0 * ghost_cov;
+                    }
+
+                    // 3. Signature Ember-Terracotta Cursor Spark / Turkish Dot (#E85D3F)
+                    let dot_cx = 0.672;
+                    let dot_cy = 0.682;
+                    let dot_r = 0.078;
+                    let dot_sdf = (u - dot_cx).hypot(v - dot_cy) - dot_r;
+                    let dot_cov = ((-dot_sdf * s) + 0.5).clamp(0.0, 1.0);
+                    if dot_cov > 0.0 {
+                        let sheen = ((dot_cx - u) + (dot_cy - v)).clamp(-0.08, 0.08) * 90.0;
+                        let dr = (232.0 + sheen).clamp(0.0, 255.0);
+                        let dg = (93.0 + sheen * 0.65).clamp(0.0, 255.0);
+                        let db = (63.0 + sheen * 0.45).clamp(0.0, 255.0);
+                        r = r * (1.0 - dot_cov) + dr * dot_cov;
+                        g = g * (1.0 - dot_cov) + dg * dot_cov;
+                        b = b * (1.0 - dot_cov) + db * dot_cov;
                     }
 
                     acc_r += r * bg_cov;
@@ -141,12 +157,12 @@ fn render_waveform_icon_png(size: u32) -> Vec<u8> {
                 }
             }
 
-            let a = (acc_a * 0.25).clamp(0.0, 1.0);
+            let a = (acc_a * inv_n).clamp(0.0, 1.0);
             let idx = ((y * size + x) * 4) as usize;
             if a > 0.001 {
-                rgba[idx] = (acc_r / acc_a).clamp(0.0, 255.0) as u8;
-                rgba[idx + 1] = (acc_g / acc_a).clamp(0.0, 255.0) as u8;
-                rgba[idx + 2] = (acc_b / acc_a).clamp(0.0, 255.0) as u8;
+                rgba[idx] = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
                 rgba[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }

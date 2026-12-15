@@ -20,6 +20,8 @@ pub struct UserSettings {
     pub semantic_mode: String,
     /// Preferred local LLM model filename inside `artifacts/llm/` (empty = automatic best).
     pub selected_llm_file: String,
+    /// Preferred local RAG embedding model filename inside `artifacts/llm/` (empty = automatic best).
+    pub selected_rag_file: String,
     /// Tab/accept settle delay in milliseconds (default `150`).
     pub settle_delay_ms: u64,
     /// Whether the Wispr Flow bottom-center floating capsule is visible.
@@ -44,6 +46,7 @@ impl Default for UserSettings {
             accept_key: "right".to_string(),
             semantic_mode: "auto".to_string(),
             selected_llm_file: String::new(),
+            selected_rag_file: String::new(),
             settle_delay_ms: crate::config::DEFAULT_SETTLE_DELAY_MS,
             dock_visible: true,
             deasciify_enabled: true,
@@ -382,6 +385,7 @@ mod tests {
             semantic_mode: "on".to_string(),
             selected_llm_file: "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf"
                 .to_string(),
+            selected_rag_file: "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf".to_string(),
             settle_delay_ms: 210,
             dock_visible: false,
             deasciify_enabled: true,

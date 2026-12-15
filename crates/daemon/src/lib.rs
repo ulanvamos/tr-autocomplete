@@ -4,6 +4,7 @@ pub mod app;
 pub mod config;
 pub mod controller;
 pub mod dashboard;
+pub mod hardware;
 pub mod metrics;
 pub mod models;
 pub mod notes;
@@ -21,6 +22,10 @@ pub use controller::{
 pub use dashboard::{
     open_dashboard_window, DashboardCommand, DashboardServer, DashboardStateSnapshot,
     PreviewResponse,
+};
+pub use hardware::{
+    build_recommendations, scan_system_and_recommend, HardwareProfile, HardwareScanReport,
+    PresetCard,
 };
 pub use metrics::{MetricsSnapshot, RecentCompletion, SessionMetrics};
 pub use models::{ModelItemStatus, ModelManager, ModelRole, ModelsSnapshot, MODEL_CATALOG};

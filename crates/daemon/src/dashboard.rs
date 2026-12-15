@@ -16,11 +16,15 @@ use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::hardware::scan_system_and_recommend;
 use crate::metrics::MetricsSnapshot;
-use crate::models::ModelManager;
+use crate::models::{ModelManager, ModelRole};
 use crate::notes::PersonalNotesStore;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+const FAVICON_PNG_256: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trflow_brand_256.png"));
+const FAVICON_PNG_32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trflow_tray.png"));
+const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#22211F"/><stop offset="100%" stop-color="#121211"/></linearGradient></defs><rect x="3" y="3" width="58" height="58" rx="15" fill="url(#bg)" stroke="#34322F" stroke-width="1.5"/><rect x="17" y="16" width="8.5" height="32" rx="3.4" fill="#FAF8F4"/><rect x="17" y="16" width="31" height="8" rx="3.4" fill="#FAF8F4"/><rect x="29.5" y="29" width="15.5" height="6.8" rx="3.4" fill="#B2AFA8"/><circle cx="43.5" cy="43.5" r="5.2" fill="#E85D3F"/></svg>"##;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
 /// Live daemon state snapshot rendered by the dashboard UI (`GET /api/state`).
@@ -112,6 +116,7 @@ pub enum DashboardCommand {
     SetTheme(String),
     DismissOnboarding,
     SelectLlmModel(String),
+    SelectRagModel(String),
     ResetProfile,
     NotesUpdated,
     PreviewSuggestion {
@@ -146,6 +151,12 @@ struct PreviewBody {
 #[derive(Debug, Deserialize)]
 struct ModelIdBody {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyBundleBody {
+    llm_id: Option<String>,
+    rag_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -250,12 +261,28 @@ impl Drop for DashboardServer {
     }
 }
 
-/// Launches the dashboard URL in Edge or Chrome `--app` frameless desktop window mode,
-/// falling back to the default system browser if neither is installed.
+/// Launches the dashboard URL in a centered Edge/Chrome `--app` desktop window with a clean
+/// ~16:10 aspect ratio, dedicated profile dir (so window geometry & favicon stick), and a
+/// post-launch Win32 centering + custom icon polisher.
 pub fn open_dashboard_window(url: &str) {
+    let (w_dip, h_dip, x_dip, y_dip, w_px, h_px, x_px, y_px) = compute_centered_window_geometry();
     let app_arg = format!("--app={url}");
-    let size_arg = "--window-size=1140,760";
+    let size_arg = format!("--window-size={w_dip},{h_dip}");
+    let pos_arg = format!("--window-position={x_dip},{y_dip}");
     let class_arg = "--class=TRFlow";
+    let profile_dir = crate::settings::app_data_dir().join("AppWindowProfile");
+    let _ = std::fs::create_dir_all(&profile_dir);
+    let profile_arg = format!("--user-data-dir={}", profile_dir.display());
+
+    let args: [&str; 7] = [
+        &app_arg,
+        &size_arg,
+        &pos_arg,
+        class_arg,
+        &profile_arg,
+        "--no-first-run",
+        "--no-default-browser-check",
+    ];
 
     let candidates = [
         r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
@@ -264,28 +291,173 @@ pub fn open_dashboard_window(url: &str) {
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
     ];
 
+    let mut launched = false;
     for exe in candidates {
-        if std::path::Path::new(exe).exists()
-            && Command::new(exe)
-                .args([&app_arg, size_arg, class_arg])
-                .spawn()
-                .is_ok()
-        {
-            return;
+        if std::path::Path::new(exe).exists() && Command::new(exe).args(args).spawn().is_ok() {
+            launched = true;
+            break;
         }
     }
 
-    if Command::new("msedge")
-        .args([&app_arg, size_arg, class_arg])
-        .spawn()
-        .is_ok()
-    {
+    if !launched && Command::new("msedge").args(args).spawn().is_ok() {
+        launched = true;
+    }
+
+    if launched {
+        #[cfg(windows)]
+        spawn_window_center_and_icon_polisher(x_px, y_px, w_px, h_px);
         return;
     }
 
+    let _ = (x_px, y_px, w_px, h_px);
     if let Err(err) = Command::new("cmd").args(["/C", "start", "", url]).spawn() {
         warn!(error = %err, url, "Failed to open dashboard window");
     }
+}
+
+/// Computes centered desktop app geometry (both DIPs for Chromium flags and physical pixels for Win32).
+fn compute_centered_window_geometry() -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::HiDpi::GetDpiForSystem;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        };
+
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        unsafe {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some((&mut work as *mut RECT).cast()),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+        let dpi = (unsafe { GetDpiForSystem() } as f32).max(96.0);
+        let scale = dpi / 96.0;
+
+        let work_w_px = (work.right - work.left).max(800);
+        let work_h_px = (work.bottom - work.top).max(600);
+
+        // Ideal modern desktop app aspect (~16:10): 1180x730 DIPs, clamped to 92% of work area
+        let max_w_px = ((work_w_px as f32) * 0.92) as i32;
+        let max_h_px = ((work_h_px as f32) * 0.90) as i32;
+        let w_px = ((1180.0 * scale).round() as i32).min(max_w_px).max(920);
+        let h_px = ((730.0 * scale).round() as i32).min(max_h_px).max(600);
+
+        let x_px = work.left + (work_w_px - w_px) / 2;
+        let y_px = work.top + (work_h_px - h_px) / 2;
+
+        let w_dip = ((w_px as f32) / scale).round() as i32;
+        let h_dip = ((h_px as f32) / scale).round() as i32;
+        let x_dip = ((x_px as f32) / scale).round() as i32;
+        let y_dip = ((y_px as f32) / scale).round() as i32;
+
+        (w_dip, h_dip, x_dip, y_dip, w_px, h_px, x_px, y_px)
+    }
+
+    #[cfg(not(windows))]
+    {
+        (1180, 730, 140, 90, 1180, 730, 140, 90)
+    }
+}
+
+/// Briefly polls for the newly opened `"TR Flow"` Edge/Chrome app window, centers it cleanly
+/// on the primary work area, and stamps our custom original TR Flow icon onto its titlebar/taskbar.
+#[cfg(windows)]
+fn spawn_window_center_and_icon_polisher(x: i32, y: i32, w: i32, h: i32) {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, EnumWindows, GetWindowTextW, IsWindowVisible, SendMessageW,
+        SetForegroundWindow, SetWindowPos, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, SWP_NOZORDER,
+        WM_SETICON,
+    };
+
+    let _ = thread::Builder::new()
+        .name("trflow-win-center".to_string())
+        .spawn(move || {
+            struct FindCtx {
+                found: Option<HWND>,
+            }
+            unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let mut buf = [0u16; 128];
+                let len = GetWindowTextW(hwnd, &mut buf);
+                if len > 0 {
+                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                    if title == "TR Flow" || title.starts_with("TR Flow -") {
+                        let ctx = &mut *(lparam.0 as *mut FindCtx);
+                        ctx.found = Some(hwnd);
+                        return BOOL(0);
+                    }
+                }
+                BOOL(1)
+            }
+
+            let mut target: Option<HWND> = None;
+            for _ in 0..35 {
+                thread::sleep(Duration::from_millis(100));
+                let mut ctx = FindCtx { found: None };
+                unsafe {
+                    let _ = EnumWindows(
+                        Some(enum_proc),
+                        LPARAM((&mut ctx as *mut FindCtx) as isize),
+                    );
+                }
+                if ctx.found.is_some() {
+                    target = ctx.found;
+                    break;
+                }
+            }
+
+            let Some(hwnd) = target else {
+                return;
+            };
+
+            unsafe {
+                let _ = SetWindowPos(hwnd, HWND::default(), x, y, w, h, SWP_NOZORDER);
+                let _ = SetForegroundWindow(hwnd);
+
+                if let Ok(small_ico) = CreateIconFromResourceEx(
+                    FAVICON_PNG_32,
+                    true,
+                    0x0003_0000,
+                    32,
+                    32,
+                    LR_DEFAULTCOLOR,
+                ) {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        WPARAM(ICON_SMALL as usize),
+                        LPARAM(small_ico.0 as isize),
+                    );
+                }
+                if let Ok(big_ico) = CreateIconFromResourceEx(
+                    FAVICON_PNG_256,
+                    true,
+                    0x0003_0000,
+                    64,
+                    64,
+                    LR_DEFAULTCOLOR,
+                ) {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        WPARAM(ICON_BIG as usize),
+                        LPARAM(big_ico.0 as isize),
+                    );
+                }
+            }
+        });
 }
 
 fn run_server_loop(
@@ -375,6 +547,20 @@ fn handle_connection(
             "text/html; charset=utf-8",
             DASHBOARD_HTML,
         ),
+        ("GET", "/favicon.svg") => write_response(
+            &mut stream,
+            "200 OK",
+            "image/svg+xml; charset=utf-8",
+            FAVICON_SVG,
+        ),
+        ("GET", "/favicon.png") | ("GET", "/favicon.ico") => {
+            write_binary_response(&mut stream, "200 OK", "image/png", FAVICON_PNG_256)
+        }
+        ("GET", "/api/hardware") => {
+            let report = scan_system_and_recommend();
+            let json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
+        }
         ("GET", "/api/state") => {
             let snap = shared_state
                 .lock()
@@ -524,10 +710,23 @@ fn handle_connection(
                 );
             };
             if let Some(spec) = ModelManager::find_spec(&body.id) {
-                if let Some(mgr) = models {
-                    mgr.set_active_llm_file(spec.filename.to_string());
+                let effective = models
+                    .and_then(|mgr| mgr.effective_filename_for(&body.id))
+                    .unwrap_or_else(|| spec.filename.to_string());
+                match spec.role {
+                    ModelRole::Llm => {
+                        if let Some(mgr) = models {
+                            mgr.set_active_llm_file(effective.clone());
+                        }
+                        let _ = cmd_tx.send(DashboardCommand::SelectLlmModel(effective));
+                    }
+                    ModelRole::Rag => {
+                        if let Some(mgr) = models {
+                            mgr.set_active_rag_file(effective.clone());
+                        }
+                        let _ = cmd_tx.send(DashboardCommand::SelectRagModel(effective));
+                    }
                 }
-                let _ = cmd_tx.send(DashboardCommand::SelectLlmModel(spec.filename.to_string()));
                 write_response(
                     &mut stream,
                     "200 OK",
@@ -542,6 +741,73 @@ fn handle_connection(
                     r#"{"error":"Model bulunamadı"}"#,
                 )
             }
+        }
+        ("POST", "/api/models/apply-bundle") => {
+            let Ok(body) = serde_json::from_str::<ApplyBundleBody>(&body_str) else {
+                return write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Geçersiz paket seçimi"}"#,
+                );
+            };
+
+            let mut started_downloads: Vec<String> = Vec::new();
+            let mut already_installed: Vec<String> = Vec::new();
+            let mut errors: Vec<String> = Vec::new();
+
+            if let Some(ref llm_id) = body.llm_id {
+                if let Some(spec) = ModelManager::find_spec(llm_id) {
+                    let effective = models
+                        .and_then(|mgr| mgr.effective_filename_for(llm_id))
+                        .unwrap_or_else(|| spec.filename.to_string());
+                    if let Some(mgr) = models {
+                        mgr.set_active_llm_file(effective.clone());
+                        if mgr.is_installed(llm_id) {
+                            already_installed.push(spec.name.to_string());
+                        } else if let Err(err) = mgr.start_download(llm_id) {
+                            errors.push(err);
+                        } else {
+                            started_downloads.push(spec.name.to_string());
+                        }
+                    }
+                    let _ = cmd_tx.send(DashboardCommand::SelectLlmModel(effective));
+                    let _ = cmd_tx.send(DashboardCommand::SetSemanticMode("auto".to_string()));
+                }
+            } else {
+                // Ultra-light Tier-1-only bundle
+                let _ = cmd_tx.send(DashboardCommand::SetSemanticMode("off".to_string()));
+            }
+
+            if let Some(ref rag_id) = body.rag_id {
+                if let Some(spec) = ModelManager::find_spec(rag_id) {
+                    let effective = models
+                        .and_then(|mgr| mgr.effective_filename_for(rag_id))
+                        .unwrap_or_else(|| spec.filename.to_string());
+                    if let Some(mgr) = models {
+                        mgr.set_active_rag_file(effective.clone());
+                        if mgr.is_installed(rag_id) {
+                            already_installed.push(spec.name.to_string());
+                        } else if let Err(err) = mgr.start_download(rag_id) {
+                            errors.push(err);
+                        } else {
+                            started_downloads.push(spec.name.to_string());
+                        }
+                    }
+                    let _ = cmd_tx.send(DashboardCommand::SelectRagModel(effective));
+                    let _ = cmd_tx.send(DashboardCommand::SetAutoRag(true));
+                }
+            }
+
+            let _ = cmd_tx.send(DashboardCommand::DismissOnboarding);
+            let payload = serde_json::json!({
+                "ok": errors.is_empty(),
+                "started_downloads": started_downloads,
+                "already_installed": already_installed,
+                "errors": errors,
+            })
+            .to_string();
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &payload)
         }
         ("POST", "/api/models/delete") => {
             let Ok(body) = serde_json::from_str::<ModelIdBody>(&body_str) else {
@@ -733,6 +999,15 @@ fn write_response(
     content_type: &str,
     body: &str,
 ) -> std::io::Result<()> {
+    write_binary_response(stream, status, content_type, body.as_bytes())
+}
+
+fn write_binary_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let header = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
@@ -742,7 +1017,7 @@ fn write_response(
         body.len()
     );
     stream.write_all(header.as_bytes())?;
-    stream.write_all(body.as_bytes())?;
+    stream.write_all(body)?;
     stream.flush()
 }
 

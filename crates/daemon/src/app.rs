@@ -282,11 +282,17 @@ fn resolve_best_local_llm(args: &CliArgs, settings: &UserSettings) -> PathBuf {
     resolve_default_kumru_model_path()
 }
 
-fn resolve_best_embedding_model(args: &CliArgs) -> PathBuf {
+fn resolve_best_embedding_model(args: &CliArgs, settings: &UserSettings) -> PathBuf {
     if let Some(explicit) = &args.embedding_model {
         return resolve_cli_path(explicit);
     }
     let llm_dir = resolve_llm_dir();
+    if !settings.selected_rag_file.trim().is_empty() {
+        let preferred = llm_dir.join(settings.selected_rag_file.trim());
+        if preferred.is_file() {
+            return preferred;
+        }
+    }
     for candidate in [
         "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf",
         "ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf",
@@ -437,7 +443,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
 
     let llm_server_path = resolve_cli_path(&args.llm_server);
     let resolved_llm_model = resolve_best_local_llm(&args, &user_settings);
-    let resolved_embedding_model = resolve_best_embedding_model(&args);
+    let resolved_embedding_model = resolve_best_embedding_model(&args, &user_settings);
 
     let mut active_model_display = if semantic_mode == SemanticMode::Gemini {
         "Gemini".to_string()
@@ -861,6 +867,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         user_settings.selected_llm_file = filename.clone();
                         active_model_display = friendly_model_label(&PathBuf::from(&filename));
                         tray.set_semantic_backend_label(&active_model_display);
+                        persist_settings(&user_settings);
+                    }
+                    DashboardCommand::SelectRagModel(filename) => {
+                        user_settings.selected_rag_file = filename;
                         persist_settings(&user_settings);
                     }
                     DashboardCommand::PreviewSuggestion { text, reply } => {

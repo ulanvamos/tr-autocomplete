@@ -1,8 +1,8 @@
 //! Local Turkish AI Model Hub & 1-click resumable Hugging Face downloader.
 //!
-//! Uses Windows' built-in `curl.exe` (`CREATE_NO_WINDOW`) in a background thread so TR Flow
-//! remains 100% zero-C++/OpenSSL dependency while streaming multi-GB GGUF downloads with
-//! live MB/s progress, cancellation, resume (`--continue-at -`), and atomic `.part -> .gguf` commit.
+//! Exposes every verified GGUF quantization across both Completion LLMs (shown in the
+//! **Modeller** tab) and Turkish Auto-RAG Embedding models (shown in the **Hafıza & Notlar** tab),
+//! using Windows' built-in `curl.exe` (`CREATE_NO_WINDOW`) for zero-C++/OpenSSL resumable downloads.
 
 use std::collections::HashMap;
 use std::fs;
@@ -32,80 +32,310 @@ pub enum ModelRole {
     Rag,
 }
 
-/// Static catalog entry describing a verified local Turkish GGUF model on Hugging Face.
+/// Static catalog entry describing one verified GGUF quantization on Hugging Face.
 #[derive(Debug, Clone)]
 pub struct ModelCatalogSpec {
     pub id: &'static str,
+    pub family_id: &'static str,
+    pub family_name: &'static str,
     pub name: &'static str,
     pub subtitle: &'static str,
     pub badge: &'static str,
+    pub quant: &'static str,
+    pub quant_note: &'static str,
+    pub recommended: bool,
     pub role: ModelRole,
     pub filename: &'static str,
+    pub alias_filename: Option<&'static str>,
     pub expected_bytes: u64,
     pub vram_hint: &'static str,
     pub license_note: &'static str,
     pub url: &'static str,
 }
 
-/// Curated catalog of TR Flow's official 100% Turkish GGUF models.
+/// Complete verified catalog of TR Flow's 100% Turkish GGUF models & every quantization.
 pub const MODEL_CATALOG: &[ModelCatalogSpec] = &[
+    // =========================================================================
+    // LLM FAMILY 1: Ulanvamos-Bilge-5B WSP (3 quantizations)
+    // =========================================================================
     ModelCatalogSpec {
-        id: "bilge-5b-iq4",
-        name: "Ulanvamos-Bilge-5B WSP",
-        subtitle: "144K Bilge sözlüğü · Tek tokende tam Türkçe kelime (1.81× Kumru) · Pro Mod",
-        badge: "Önerilen · Pro",
+        id: "bilge-5b-q4km",
+        family_id: "bilge-5b",
+        family_name: "Ulanvamos-Bilge-5B WSP",
+        name: "Ulanvamos-Bilge-5B WSP · Q4_K_M",
+        subtitle: "144K Bilge sözlüğü · 24 katman + Woodbury MLP + Derin SVD WSP · 1.81× Kumru",
+        badge: "Pro · Amiral Gemisi",
+        quant: "Q4_K_M",
+        quant_note: "En yüksek 4-bit hassasiyet · 6–8 GB+ GPU",
+        recommended: false,
+        role: ModelRole::Llm,
+        filename: "ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
+        alias_filename: None,
+        expected_bytes: 3_229_721_120,
+        vram_hint: "~3.4 GB VRAM",
+        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
+        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf/resolve/main/ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
+    },
+    ModelCatalogSpec {
+        id: "bilge-5b-iq4xs",
+        family_id: "bilge-5b",
+        family_name: "Ulanvamos-Bilge-5B WSP",
+        name: "Ulanvamos-Bilge-5B WSP · IQ4_XS",
+        subtitle: "144K Bilge sözlüğü · 24 katman + Woodbury MLP + Derin SVD WSP · 1.81× Kumru",
+        badge: "Pro · Amiral Gemisi",
+        quant: "IQ4_XS",
+        quant_note: "Önerilen · 6 GB GPU + RAG dengesi",
+        recommended: true,
         role: ModelRole::Llm,
         filename: "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
-        expected_bytes: 2_963_527_434, // ~2.76 GB
+        alias_filename: None,
+        expected_bytes: 2_958_451_232,
         vram_hint: "~3.0 GB VRAM",
         license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
         url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf/resolve/main/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
     },
     ModelCatalogSpec {
-        id: "kumru-wsp-q4",
-        name: "Kumru-2B WSP",
-        subtitle: "18 katman · Dengeli hız ve doğruluk · Çoğu laptop GPU'sunda akıcı",
+        id: "bilge-5b-iq3m",
+        family_id: "bilge-5b",
+        family_name: "Ulanvamos-Bilge-5B WSP",
+        name: "Ulanvamos-Bilge-5B WSP · IQ3_M",
+        subtitle: "144K Bilge sözlüğü · 24 katman + Woodbury MLP + Derin SVD WSP · 1.81× Kumru",
+        badge: "Pro · Amiral Gemisi",
+        quant: "IQ3_M",
+        quant_note: "Kompakt 3-bit imatrix · 4–6 GB GPU",
+        recommended: false,
+        role: ModelRole::Llm,
+        filename: "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf",
+        alias_filename: None,
+        expected_bytes: 2_557_432_352,
+        vram_hint: "~2.7 GB VRAM",
+        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
+        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf/resolve/main/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf",
+    },
+    // =========================================================================
+    // LLM FAMILY 2: Kumru-2B WSP (4 quantizations)
+    // =========================================================================
+    ModelCatalogSpec {
+        id: "kumru-2b-q8",
+        family_id: "kumru-2b",
+        family_name: "Kumru-2B WSP",
+        name: "Kumru-2B WSP · Q8_0",
+        subtitle: "18 katman · Tam Türkçe WSP modeli · 4 GB+ GPU'larda hızlı yanıt",
         badge: "Dengeli",
+        quant: "Q8_0",
+        quant_note: "Tam 8-bit kayıpsız hassasiyet",
+        recommended: false,
+        role: ModelRole::Llm,
+        filename: "kumru-2b-tr-autocomplete-wsp-v2-Q8_0.gguf",
+        alias_filename: Some("kumru-2b-tr-autocomplete-Q8_0.gguf"),
+        expected_bytes: 2_526_041_344,
+        vram_hint: "~2.6 GB VRAM",
+        license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
+        url: "https://huggingface.co/ulanvamos/kumru-2b-tr-autocomplete-gguf/resolve/main/kumru-2b-tr-autocomplete-wsp-v2-Q8_0.gguf",
+    },
+    ModelCatalogSpec {
+        id: "kumru-2b-q5km",
+        family_id: "kumru-2b",
+        family_name: "Kumru-2B WSP",
+        name: "Kumru-2B WSP · Q5_K_M",
+        subtitle: "18 katman · Tam Türkçe WSP modeli · 4 GB+ GPU'larda hızlı yanıt",
+        badge: "Dengeli",
+        quant: "Q5_K_M",
+        quant_note: "Yüksek 5-bit kalite · Dengeli boyut",
+        recommended: false,
+        role: ModelRole::Llm,
+        filename: "kumru-2b-tr-autocomplete-wsp-v2-Q5_K_M.gguf",
+        alias_filename: Some("kumru-2b-tr-autocomplete-Q5_K_M.gguf"),
+        expected_bytes: 1_697_240_320,
+        vram_hint: "~1.8 GB VRAM",
+        license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
+        url: "https://huggingface.co/ulanvamos/kumru-2b-tr-autocomplete-gguf/resolve/main/kumru-2b-tr-autocomplete-wsp-v2-Q5_K_M.gguf",
+    },
+    ModelCatalogSpec {
+        id: "kumru-2b-q4km",
+        family_id: "kumru-2b",
+        family_name: "Kumru-2B WSP",
+        name: "Kumru-2B WSP · Q4_K_M",
+        subtitle: "18 katman · Tam Türkçe WSP modeli · 4 GB+ GPU'larda hızlı yanıt",
+        badge: "Dengeli",
+        quant: "Q4_K_M",
+        quant_note: "Önerilen · İmatrix 4-bit en iyi hız/kalite",
+        recommended: true,
         role: ModelRole::Llm,
         filename: "kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf",
-        expected_bytes: 1_460_288_880, // ~1.36 GB
-        vram_hint: "1.5 GB VRAM",
+        alias_filename: None,
+        expected_bytes: 1_458_558_400,
+        vram_hint: "~1.5 GB VRAM",
         license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
         url: "https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf/resolve/main/kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf",
     },
     ModelCatalogSpec {
-        id: "kumru-mini-15l",
-        name: "Kumru-Mini-15L",
+        id: "kumru-2b-iq4xs",
+        family_id: "kumru-2b",
+        family_name: "Kumru-2B WSP",
+        name: "Kumru-2B WSP · IQ4_XS",
+        subtitle: "18 katman · Tam Türkçe WSP modeli · 4 GB+ GPU'larda hızlı yanıt",
+        badge: "Dengeli",
+        quant: "IQ4_XS",
+        quant_note: "Daha hafif 4-bit imatrix",
+        recommended: false,
+        role: ModelRole::Llm,
+        filename: "kumru-2b-tr-autocomplete-wsp-v3-IQ4_XS-imatrix.gguf",
+        alias_filename: None,
+        expected_bytes: 1_313_289_664,
+        vram_hint: "~1.4 GB VRAM",
+        license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
+        url: "https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf/resolve/main/kumru-2b-tr-autocomplete-wsp-v3-IQ4_XS-imatrix.gguf",
+    },
+    // =========================================================================
+    // LLM FAMILY 3: Kumru-Mini-15L WSP (1 ultra-compact pruned quantization)
+    // =========================================================================
+    ModelCatalogSpec {
+        id: "kumru-mini-15l-iq4xs",
+        family_id: "kumru-mini-15l",
+        family_name: "Kumru-Mini-15L WSP",
+        name: "Kumru-Mini-15L WSP · IQ4_XS",
         subtitle: "15 katman budanmış + damıtılmış · En düşük VRAM ve pil dostu",
         badge: "Ultra Hafif",
+        quant: "IQ4_XS",
+        quant_note: "Önerilen · 1.18 GB VRAM · Pil dostu",
+        recommended: true,
         role: ModelRole::Llm,
         filename: "kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf",
-        expected_bytes: 1_127_428_915, // ~1.05 GB
-        vram_hint: "1.18 GB VRAM",
+        alias_filename: None,
+        expected_bytes: 1_129_484_160,
+        vram_hint: "~1.18 GB VRAM",
         license_note: "Apache-2.0 (vngrs/Kumru-2B-Base)",
         url: "https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf/resolve/main/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf",
     },
+    // =========================================================================
+    // RAG FAMILY 1: Ulanvamos-Bilge-Mini-13L RAG (3 quantizations — Hafıza & Notlar sekmesinde!)
+    // =========================================================================
     ModelCatalogSpec {
-        id: "bilge-13l-rag",
-        name: "Ulanvamos-Bilge-Mini-13L RAG",
-        subtitle: "13 katman Türkçe kişisel hafıza & Auto-RAG embedding (%100 Recall@3)",
-        badge: "Hafıza · RAG",
+        id: "bilge-13l-rag-q8",
+        family_id: "bilge-13l-rag",
+        family_name: "Ulanvamos-Bilge-Mini-13L RAG",
+        name: "Ulanvamos-Bilge-Mini-13L RAG · Q8_0",
+        subtitle: "13 katman budanmış + 8K Türkçe çiftle damıtılmış Auto-RAG (%100 Recall@3)",
+        badge: "Önerilen RAG",
+        quant: "Q8_0",
+        quant_note: "Kayıpsız 8-bit vektör hassasiyeti",
+        recommended: false,
+        role: ModelRole::Rag,
+        filename: "ulanvamos-bilge-mini-13l-rag-Q8_0.gguf",
+        alias_filename: None,
+        expected_bytes: 1_159_213_120,
+        vram_hint: "~1.3 GB VRAM",
+        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
+        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf/resolve/main/ulanvamos-bilge-mini-13l-rag-Q8_0.gguf",
+    },
+    ModelCatalogSpec {
+        id: "bilge-13l-rag-q4km",
+        family_id: "bilge-13l-rag",
+        family_name: "Ulanvamos-Bilge-Mini-13L RAG",
+        name: "Ulanvamos-Bilge-Mini-13L RAG · Q4_K_M",
+        subtitle: "13 katman budanmış + 8K Türkçe çiftle damıtılmış Auto-RAG (%100 Recall@3)",
+        badge: "Önerilen RAG",
+        quant: "Q4_K_M",
+        quant_note: "Önerilen · Hız & boyut dengesi",
+        recommended: true,
         role: ModelRole::Rag,
         filename: "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf",
-        expected_bytes: 755_078_656, // ~720 MB
+        alias_filename: None,
+        expected_bytes: 720_050_240,
         vram_hint: "~0.85 GB VRAM",
         license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
         url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf/resolve/main/ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf",
     },
+    ModelCatalogSpec {
+        id: "bilge-13l-rag-q3km",
+        family_id: "bilge-13l-rag",
+        family_name: "Ulanvamos-Bilge-Mini-13L RAG",
+        name: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M",
+        subtitle: "13 katman budanmış + 8K Türkçe çiftle damıtılmış Auto-RAG (%100 Recall@3)",
+        badge: "Önerilen RAG",
+        quant: "Q3_K_M",
+        quant_note: "En kompakt RAG · 4–6 GB GPU dostu",
+        recommended: false,
+        role: ModelRole::Rag,
+        filename: "ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf",
+        alias_filename: None,
+        expected_bytes: 625_752_128,
+        vram_hint: "~0.72 GB VRAM",
+        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
+        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf/resolve/main/ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf",
+    },
+    // =========================================================================
+    // RAG FAMILY 2: Ulanvamos-Bilge-1B RAG (Full 16L, 3 quantizations)
+    // =========================================================================
+    ModelCatalogSpec {
+        id: "bilge-1b-rag-q4km",
+        family_id: "bilge-1b-rag",
+        family_name: "Ulanvamos-Bilge-1B RAG (Tam 16L)",
+        name: "Ulanvamos-Bilge-1B RAG · Q4_K_M",
+        subtitle: "Tam 16 katman · Yerel llama.cpp bilge pre-tokenizer ile orijinal 2048-boyut",
+        badge: "Tam 16 Katman",
+        quant: "Q4_K_M",
+        quant_note: "Önerilen tam 16L sürüm",
+        recommended: true,
+        role: ModelRole::Rag,
+        filename: "ulanvamos-bilge-1b-rag-Q4_K_M.gguf",
+        alias_filename: Some("bilge-embedding-1b-Q4_K_M.gguf"),
+        expected_bytes: 831_921_792,
+        vram_hint: "~0.95 GB VRAM",
+        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
+        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf/resolve/main/ulanvamos-bilge-1b-rag-Q4_K_M.gguf",
+    },
+    ModelCatalogSpec {
+        id: "bilge-1b-rag-iq4xs",
+        family_id: "bilge-1b-rag",
+        family_name: "Ulanvamos-Bilge-1B RAG (Tam 16L)",
+        name: "Ulanvamos-Bilge-1B RAG · IQ4_XS",
+        subtitle: "Tam 16 katman · Yerel llama.cpp bilge pre-tokenizer ile orijinal 2048-boyut",
+        badge: "Tam 16 Katman",
+        quant: "IQ4_XS",
+        quant_note: "Kompakt 4-bit tam 16L",
+        recommended: false,
+        role: ModelRole::Rag,
+        filename: "ulanvamos-bilge-1b-rag-IQ4_XS.gguf",
+        alias_filename: None,
+        expected_bytes: 772_611_712,
+        vram_hint: "~0.88 GB VRAM",
+        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
+        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf/resolve/main/ulanvamos-bilge-1b-rag-IQ4_XS.gguf",
+    },
+    ModelCatalogSpec {
+        id: "bilge-1b-rag-q3km",
+        family_id: "bilge-1b-rag",
+        family_name: "Ulanvamos-Bilge-1B RAG (Tam 16L)",
+        name: "Ulanvamos-Bilge-1B RAG · Q3_K_M",
+        subtitle: "Tam 16 katman · Yerel llama.cpp bilge pre-tokenizer ile orijinal 2048-boyut",
+        badge: "Tam 16 Katman",
+        quant: "Q3_K_M",
+        quant_note: "En hafif tam 16L",
+        recommended: false,
+        role: ModelRole::Rag,
+        filename: "ulanvamos-bilge-1b-rag-Q3_K_M.gguf",
+        alias_filename: None,
+        expected_bytes: 715_071_104,
+        vram_hint: "~0.80 GB VRAM",
+        license_note: "Bilge ile geliştirilmiştir (bilge-community-1.0)",
+        url: "https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf/resolve/main/ulanvamos-bilge-1b-rag-Q3_K_M.gguf",
+    },
 ];
 
-/// Live status of an individual catalog model returned by `GET /api/models`.
+/// Live status of an individual catalog quantization returned by `GET /api/models`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelItemStatus {
     pub id: String,
+    pub family_id: String,
+    pub family_name: String,
     pub name: String,
     pub subtitle: String,
     pub badge: String,
+    pub quant: String,
+    pub quant_note: String,
+    pub recommended: bool,
     pub role: ModelRole,
     pub filename: String,
     pub vram_hint: String,
@@ -190,10 +420,60 @@ impl ModelManager {
         }
     }
 
+    /// Updates the displayed active RAG filename (after user switches RAG model).
+    pub fn set_active_rag_file(&self, filename: String) {
+        if let Ok(mut g) = self.active_rag_file.lock() {
+            *g = filename;
+        }
+    }
+
+    /// Resolves the on-disk path (checking canonical filename first, then optional legacy alias).
+    fn resolve_installed_file(&self, spec: &ModelCatalogSpec) -> Option<(PathBuf, String, u64)> {
+        let primary = self.llm_dir.join(spec.filename);
+        if let Ok(meta) = fs::metadata(&primary) {
+            if primary.is_file() && meta.len() > 10 * 1024 * 1024 {
+                return Some((primary, spec.filename.to_string(), meta.len()));
+            }
+        }
+        if let Some(alias) = spec.alias_filename {
+            let alt = self.llm_dir.join(alias);
+            if let Ok(meta) = fs::metadata(&alt) {
+                if alt.is_file() && meta.len() > 10 * 1024 * 1024 {
+                    return Some((alt, alias.to_string(), meta.len()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns the actual filename to persist when selecting a catalog ID (alias-aware).
+    #[must_use]
+    pub fn effective_filename_for(&self, id: &str) -> Option<String> {
+        let spec = Self::find_spec(id)?;
+        if let Some((_, fname, _)) = self.resolve_installed_file(spec) {
+            Some(fname)
+        } else {
+            Some(spec.filename.to_string())
+        }
+    }
+
+    /// Returns whether a catalog ID is already present on disk.
+    #[must_use]
+    pub fn is_installed(&self, id: &str) -> bool {
+        Self::find_spec(id)
+            .and_then(|spec| self.resolve_installed_file(spec))
+            .is_some()
+    }
+
     /// Returns the full path inside `llm_dir` for a catalog model ID.
     #[must_use]
     pub fn model_path_for(&self, id: &str) -> Option<PathBuf> {
-        Self::find_spec(id).map(|spec| self.llm_dir.join(spec.filename))
+        let spec = Self::find_spec(id)?;
+        if let Some((path, _, _)) = self.resolve_installed_file(spec) {
+            Some(path)
+        } else {
+            Some(self.llm_dir.join(spec.filename))
+        }
     }
 
     /// Builds a fresh snapshot of all catalog models, disk presence, and active downloads.
@@ -218,12 +498,18 @@ impl ModelManager {
         let models = MODEL_CATALOG
             .iter()
             .map(|spec| {
-                let path = self.llm_dir.join(spec.filename);
-                let installed_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let installed = path.is_file() && installed_bytes > 10 * 1024 * 1024;
+                let installed_hit = self.resolve_installed_file(spec);
+                let installed = installed_hit.is_some();
+                let installed_bytes = installed_hit.as_ref().map_or(0, |(_, _, b)| *b);
+                let matches_active = |active_name: &str| -> bool {
+                    active_name.eq_ignore_ascii_case(spec.filename)
+                        || spec
+                            .alias_filename
+                            .is_some_and(|a| active_name.eq_ignore_ascii_case(a))
+                };
                 let active = match spec.role {
-                    ModelRole::Llm => installed && active_llm.eq_ignore_ascii_case(spec.filename),
-                    ModelRole::Rag => installed && active_rag.eq_ignore_ascii_case(spec.filename),
+                    ModelRole::Llm => installed && matches_active(&active_llm),
+                    ModelRole::Rag => installed && matches_active(&active_rag),
                 };
 
                 let (downloading, progress_pct, speed_mb_s, error) =
@@ -246,9 +532,14 @@ impl ModelManager {
 
                 ModelItemStatus {
                     id: spec.id.to_string(),
+                    family_id: spec.family_id.to_string(),
+                    family_name: spec.family_name.to_string(),
                     name: spec.name.to_string(),
                     subtitle: spec.subtitle.to_string(),
                     badge: spec.badge.to_string(),
+                    quant: spec.quant.to_string(),
+                    quant_note: spec.quant_note.to_string(),
+                    recommended: spec.recommended,
                     role: spec.role,
                     filename: spec.filename.to_string(),
                     vram_hint: spec.vram_hint.to_string(),
@@ -278,10 +569,10 @@ impl ModelManager {
     pub fn start_download(&self, id: &str) -> Result<(), String> {
         let spec = Self::find_spec(id)
             .ok_or_else(|| format!("Bilinmeyen model kimliği: {id}"))?;
-        let final_path = self.llm_dir.join(spec.filename);
-        if final_path.is_file() {
+        if self.resolve_installed_file(spec).is_some() {
             return Ok(());
         }
+        let final_path = self.llm_dir.join(spec.filename);
         fs::create_dir_all(&self.llm_dir)
             .map_err(|e| format!("Model klasörü oluşturulamadı: {e}"))?;
 
@@ -412,7 +703,11 @@ impl ModelManager {
                         }
                         Ok(None) => thread::sleep(Duration::from_millis(300)),
                         Err(e) => {
-                            set_dl_error(&downloads, &model_id, format!("İndirme izleme hatası: {e}"));
+                            set_dl_error(
+                                &downloads,
+                                &model_id,
+                                format!("İndirme izleme hatası: {e}"),
+                            );
                             return;
                         }
                     }
@@ -432,7 +727,7 @@ impl ModelManager {
         }
     }
 
-    /// Deletes a downloaded GGUF (and any partial `.part` file) from disk.
+    /// Deletes a downloaded GGUF (and any partial `.part` or alias file) from disk.
     pub fn delete_model(&self, id: &str) -> Result<(), String> {
         let spec = Self::find_spec(id)
             .ok_or_else(|| format!("Bilinmeyen model kimliği: {id}"))?;
@@ -445,6 +740,13 @@ impl ModelManager {
         if final_path.exists() {
             fs::remove_file(&final_path)
                 .map_err(|e| format!("Model silinemedi (kullanımda olabilir): {e}"))?;
+        }
+        if let Some(alias) = spec.alias_filename {
+            let alt = self.llm_dir.join(alias);
+            if alt.exists() {
+                fs::remove_file(&alt)
+                    .map_err(|e| format!("Model silinemedi (kullanımda olabilir): {e}"))?;
+            }
         }
         Ok(())
     }
@@ -466,26 +768,41 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn catalog_snapshot_detects_installed_and_active_models() {
+    fn catalog_exposes_all_llm_and_rag_quantizations_and_detects_active() {
         let dir = tempdir().expect("tempdir");
         let bilge_path = dir
             .path()
             .join("ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf");
-        // Write >10 MB sparse-like file to pass sanity threshold? Let's test small vs real
         let f = fs::File::create(&bilge_path).expect("create");
         f.set_len(12 * 1024 * 1024).expect("set_len");
+
+        let rag_alias = dir.path().join("bilge-embedding-1b-Q4_K_M.gguf");
+        let rf = fs::File::create(&rag_alias).expect("create rag");
+        rf.set_len(12 * 1024 * 1024).expect("set_len rag");
 
         let mgr = ModelManager::new(
             dir.path().to_path_buf(),
             dir.path().join("llama-server.exe"),
             &bilge_path,
-            Path::new(""),
+            &rag_alias,
         );
         let snap = mgr.snapshot();
         assert_eq!(snap.models.len(), MODEL_CATALOG.len());
-        let bilge = snap.models.iter().find(|m| m.id == "bilge-5b-iq4").unwrap();
+        assert_eq!(
+            snap.models.iter().filter(|m| m.role == ModelRole::Llm).count(),
+            8
+        );
+        assert_eq!(
+            snap.models.iter().filter(|m| m.role == ModelRole::Rag).count(),
+            6
+        );
+
+        let bilge = snap.models.iter().find(|m| m.id == "bilge-5b-iq4xs").unwrap();
         assert!(bilge.installed);
         assert!(bilge.active);
-        assert_eq!(bilge.progress_pct, 100.0);
+
+        let rag = snap.models.iter().find(|m| m.id == "bilge-1b-rag-q4km").unwrap();
+        assert!(rag.installed);
+        assert!(rag.active);
     }
 }
