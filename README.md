@@ -94,7 +94,8 @@ cargo build --release -p daemon
 
 ---
 
-## Lisans ve Atıf
+## Lisans, Gizlilik ve Atıf
 
+- **KVKK, Gizlilik ve Kullanım Koşulları:** TR Flow hiçbir kullanıcı verisi veya telemetri toplamaz — detaylar için [PRIVACY.md](./PRIVACY.md).
 - **TR Flow & Kumru-2B Tabanı:** Apache-2.0.
 - **Bilge Türev Modelleri:** **Bilge ile geliştirilmiştir / Built with Bilge** — [TÜBİTAK Bilge Community License (`bilge-community-1.0`)](https://www.bilge.gov.tr/license/). Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.

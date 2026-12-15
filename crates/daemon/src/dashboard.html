@@ -1823,13 +1823,13 @@
 
             <div class="panel">
               <div class="panel-head">
-                <span class="section-eyebrow">Lisans &amp; Model Atıfları</span>
+                <span class="section-eyebrow">KVKK, Gizlilik &amp; Kullanım Koşulları</span>
+                <button id="btn-open-legal" class="btn-secondary sm">Tam Metni Oku</button>
               </div>
               <div class="panel-body" style="font-size:12px;color:var(--ink-secondary);line-height:1.55;">
-                <strong>TR Flow</strong> uygulama kodu ve <strong>Kumru-2B</strong> taban modeli Apache-2.0 lisanslıdır.<br />
-                <strong>Ulanvamos-Bilge</strong> türev modelleri <strong>Bilge ile geliştirilmiştir</strong> (Built with Bilge) —
+                <strong>Sıfır Veri Toplama (KVKK):</strong> Hiçbir tuş vuruşu, metin veya telemetri sunucularımıza gönderilmez; tüm veriler yalnızca kendi bilgisayarında kalır.<br />
+                <strong>Lisanslar:</strong> TR Flow &amp; Kumru (Apache-2.0) · Ulanvamos-Bilge türevleri <strong>Bilge ile geliştirilmiştir</strong> —
                 <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener" style="color:var(--ink);text-underline-offset:2px;">bilge.gov.tr/license</a>.
-                Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.
               </div>
             </div>
           </div>
@@ -1887,6 +1887,48 @@
           <span>İstediğin zaman <strong>Modeller</strong> ve <strong>Hafıza &amp; RAG</strong> sekmelerinden tüm quantizationları tek tek seçebilirsin.</span>
           <button id="btn-hw-later" class="btn-secondary sm">Elle Seçeceğim</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== LEGAL / KVKK / TERMS MODAL ==================== -->
+  <div id="legal-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="legal-modal-title">
+    <div class="modal-shell" style="max-width:640px;max-height:82vh;">
+      <div class="hw-header">
+        <div>
+          <h2 id="legal-modal-title">KVKK, Gizlilik ve Kullanım Koşulları</h2>
+          <div class="row-desc">TR Flow %100 cihaz içi çalışır — hiçbir kullanıcı verisi veya telemetri toplanmaz.</div>
+        </div>
+        <button id="btn-close-legal" class="icon-btn" title="Kapat" aria-label="Kapat">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 6L6 18M6 6l12 12"/>
+          </svg>
+        </button>
+      </div>
+      <div class="scroll-pane" style="display:flex;flex-direction:column;gap:12px;font-size:12.5px;line-height:1.58;color:var(--ink-secondary);padding-right:6px;">
+        <div>
+          <div class="row-title" style="margin-bottom:3px;">1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</div>
+          TR Flow geliştiricisine veya üçüncü taraf sunuculara hiçbir metin, tuş vuruşu, not, analitik veya telemetri gönderilmez.
+          Kişisel yazma stiliniz yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır;
+          parola alanları, IDE/terminaller, TCKN, TR IBAN, kart ve OTP otomatik olarak engellenir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
+        </div>
+        <div>
+          <div class="row-title" style="margin-bottom:3px;">2. İsteğe Bağlı Ağ Bağlantıları</div>
+          Uygulama çevrimdışı çalışır. Ağ erişimi yalnızca (a) model indirirken Hugging Face'e, (b) model listesi yenilenirken salt-okunur GitHub <code>catalog/models.json</code> dosyasına ve (c) kendi API anahtarınızla isteğe bağlı Gemini modunu açarsanız Google Gemini API'ye yapılır.
+        </div>
+        <div>
+          <div class="row-title" style="margin-bottom:3px;">3. Kullanım Koşulları ve Sorumluluk Reddi</div>
+          Yazılım Apache-2.0 lisansı kapsamında "olduğu gibi" (AS IS) sunulur. Yapay zeka önerileri istatistikseldir; gönderilen veya kaydedilen metinlerin kontrolü ve sorumluluğu kullanıcıya aittir.
+        </div>
+        <div>
+          <div class="row-title" style="margin-bottom:3px;">4. Model Lisansları ve Atıflar</div>
+          TR Flow uygulama kodu ve Kumru-2B taban modeli Apache-2.0 lisanslıdır. Ulanvamos-Bilge türev modelleri <strong>Bilge ile geliştirilmiştir</strong> (Built with Bilge) —
+          <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener" style="color:var(--ink);">bilge.gov.tr/license</a>. Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.
+        </div>
+      </div>
+      <div class="modal-footer">
+        <span>Apache-2.0 · Bilge Community License 1.0</span>
+        <button id="btn-ok-legal" class="btn-primary sm">Anladım</button>
       </div>
     </div>
   </div>
@@ -2246,6 +2288,14 @@
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
     }
+
+    const legalModal = document.getElementById("legal-modal");
+    document.getElementById("btn-open-legal").addEventListener("click", () => legalModal.classList.add("open"));
+    document.getElementById("btn-close-legal").addEventListener("click", () => legalModal.classList.remove("open"));
+    document.getElementById("btn-ok-legal").addEventListener("click", () => legalModal.classList.remove("open"));
+    legalModal.addEventListener("click", (e) => {
+      if (e.target === legalModal) legalModal.classList.remove("open");
+    });
 
     document.getElementById("btn-open-scanner").addEventListener("click", () => openScannerModal(false));
     document.getElementById("btn-models-scan").addEventListener("click", () => openScannerModal(true));
