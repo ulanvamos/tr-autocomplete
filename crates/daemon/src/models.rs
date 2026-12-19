@@ -7,11 +7,12 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -97,6 +98,7 @@ pub struct ModelItemStatus {
     pub installed: bool,
     pub installed_mb: u64,
     pub active: bool,
+    pub pending_restart: bool,
     pub downloading: bool,
     pub progress_pct: f32,
     pub speed_mb_s: f32,
@@ -112,6 +114,8 @@ pub struct ModelsSnapshot {
     pub catalog_updated_at: String,
     pub active_llm_file: String,
     pub active_rag_file: String,
+    pub pending_llm_file: Option<String>,
+    pub pending_rag_file: Option<String>,
     pub custom_llm_path: Option<String>,
     pub custom_rag_path: Option<String>,
     pub models: Vec<ModelItemStatus>,
@@ -143,7 +147,11 @@ pub struct ModelManager {
     catalog: Arc<RwLock<LoadedCatalog>>,
     active_llm_file: Arc<Mutex<String>>,
     active_rag_file: Arc<Mutex<String>>,
+    pending_llm_file: Arc<Mutex<Option<String>>>,
+    pending_rag_file: Arc<Mutex<Option<String>>>,
     downloads: Arc<Mutex<HashMap<String, DownloadState>>>,
+    workers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    artifact_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl ModelManager {
@@ -169,7 +177,11 @@ impl ModelManager {
             catalog: Arc::new(RwLock::new(loaded)),
             active_llm_file: Arc::new(Mutex::new(active_llm)),
             active_rag_file: Arc::new(Mutex::new(active_rag)),
+            pending_llm_file: Arc::new(Mutex::new(None)),
+            pending_rag_file: Arc::new(Mutex::new(None)),
             downloads: Arc::new(Mutex::new(HashMap::new())),
+            workers: Arc::new(Mutex::new(HashMap::new())),
+            artifact_locks: Arc::new(Mutex::new(HashMap::new())),
         };
         mgr.spawn_background_catalog_refresh();
         mgr
@@ -196,7 +208,11 @@ impl ModelManager {
             })),
             active_llm_file: Arc::new(Mutex::new(active_llm_path.to_string_lossy().into_owned())),
             active_rag_file: Arc::new(Mutex::new(active_rag_path.to_string_lossy().into_owned())),
+            pending_llm_file: Arc::new(Mutex::new(None)),
+            pending_rag_file: Arc::new(Mutex::new(None)),
             downloads: Arc::new(Mutex::new(HashMap::new())),
+            workers: Arc::new(Mutex::new(HashMap::new())),
+            artifact_locks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -237,33 +253,90 @@ impl ModelManager {
             .cloned()
     }
 
-    /// Updates the displayed active LLM path/filename (after user switches model or picks local `.gguf`).
+    /// Updates the displayed running active LLM path/filename (startup / tests).
     pub fn set_active_llm_file(&self, path_or_filename: String) {
         if let Ok(mut g) = self.active_llm_file.lock() {
             *g = path_or_filename;
         }
     }
 
-    /// Updates the displayed active RAG path/filename (after user switches RAG model or picks local `.gguf`).
+    /// Updates the displayed running active RAG path/filename (startup / tests).
     pub fn set_active_rag_file(&self, path_or_filename: String) {
         if let Ok(mut g) = self.active_rag_file.lock() {
             *g = path_or_filename;
         }
     }
 
+    /// Records an LLM selection that will take effect on next restart (clears if matching active).
+    pub fn set_pending_llm_file(&self, path_or_filename: String) {
+        let active_raw = self
+            .active_llm_file
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let next = if path_or_filename.trim().is_empty()
+            || same_model_selection(&self.llm_dir, &active_raw, &path_or_filename)
+        {
+            None
+        } else {
+            Some(path_or_filename)
+        };
+        if let Ok(mut g) = self.pending_llm_file.lock() {
+            *g = next;
+        }
+    }
+
+    /// Records a RAG selection that will take effect on next restart (clears if matching active).
+    pub fn set_pending_rag_file(&self, path_or_filename: String) {
+        let active_raw = self
+            .active_rag_file
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let next = if path_or_filename.trim().is_empty()
+            || same_model_selection(&self.llm_dir, &active_raw, &path_or_filename)
+        {
+            None
+        } else {
+            Some(path_or_filename)
+        };
+        if let Ok(mut g) = self.pending_rag_file.lock() {
+            *g = next;
+        }
+    }
+
+    /// Returns a per-artifact lock keyed by canonical filename (case-insensitive) to serialize
+    /// download startup, final publication, and deletion.
+    fn artifact_lock(&self, filename: &str) -> Arc<Mutex<()>> {
+        let key = filename.to_ascii_lowercase();
+        let mut map = self
+            .artifact_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
     /// Resolves the on-disk path (checking canonical filename first, then optional legacy alias).
+    /// Rejects truncated or partial files by validating against `spec.expected_bytes`.
     fn resolve_installed_file(&self, spec: &ModelCatalogSpec) -> Option<(PathBuf, String, u64)> {
-        let primary = self.llm_dir.join(&spec.filename);
-        if let Ok(meta) = fs::metadata(&primary) {
-            if primary.is_file() && meta.len() > 10 * 1024 * 1024 {
-                return Some((primary, spec.filename.clone(), meta.len()));
+        if validate_catalog_filename(&spec.filename).is_ok() {
+            let primary = self.llm_dir.join(&spec.filename);
+            if let Ok(meta) = fs::metadata(&primary) {
+                if primary.is_file() && canonical_size_valid(meta.len(), spec.expected_bytes) {
+                    return Some((primary, spec.filename.clone(), meta.len()));
+                }
             }
         }
         if let Some(ref alias) = spec.alias_filename {
-            let alt = self.llm_dir.join(alias);
-            if let Ok(meta) = fs::metadata(&alt) {
-                if alt.is_file() && meta.len() > 10 * 1024 * 1024 {
-                    return Some((alt, alias.clone(), meta.len()));
+            if validate_catalog_filename(alias).is_ok() {
+                let alt = self.llm_dir.join(alias);
+                if let Ok(meta) = fs::metadata(&alt) {
+                    if alt.is_file() && alias_size_valid(meta.len(), spec.expected_bytes) {
+                        return Some((alt, alias.clone(), meta.len()));
+                    }
                 }
             }
         }
@@ -302,16 +375,21 @@ impl ModelManager {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let active_llm_name = Path::new(&active_llm_raw)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&active_llm_raw)
-            .to_string();
-        let active_rag_name = Path::new(&active_rag_raw)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&active_rag_raw)
-            .to_string();
+        let pending_llm_raw = self
+            .pending_llm_file
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let pending_rag_raw = self
+            .pending_rag_file
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+
+        let active_llm_name = file_basename(&active_llm_raw);
+        let active_rag_name = file_basename(&active_rag_raw);
+        let pending_llm_name = pending_llm_raw.as_deref().map(file_basename);
+        let pending_rag_name = pending_rag_raw.as_deref().map(file_basename);
 
         let dl_map = self
             .downloads
@@ -327,6 +405,8 @@ impl ModelManager {
 
         let mut any_catalog_llm_active = false;
         let mut any_catalog_rag_active = false;
+        let mut any_catalog_llm_pending = false;
+        let mut any_catalog_rag_pending = false;
 
         let models: Vec<ModelItemStatus> = cat
             .models
@@ -335,27 +415,49 @@ impl ModelManager {
                 let installed_hit = self.resolve_installed_file(spec);
                 let installed = installed_hit.is_some();
                 let installed_bytes = installed_hit.as_ref().map_or(0, |(_, _, b)| *b);
-                let matches_active = |active_name: &str| -> bool {
-                    active_name.eq_ignore_ascii_case(&spec.filename)
+                let matches_spec = |name: &str| -> bool {
+                    name.eq_ignore_ascii_case(&spec.filename)
                         || spec
                             .alias_filename
                             .as_deref()
-                            .is_some_and(|a| active_name.eq_ignore_ascii_case(a))
+                            .is_some_and(|a| name.eq_ignore_ascii_case(a))
                 };
                 let active = match spec.role {
                     ModelRole::Llm => {
-                        let a = installed && matches_active(&active_llm_name);
+                        let a = installed && matches_spec(&active_llm_name);
                         if a {
                             any_catalog_llm_active = true;
                         }
                         a
                     }
                     ModelRole::Rag => {
-                        let a = installed && matches_active(&active_rag_name);
+                        let a = installed && matches_spec(&active_rag_name);
                         if a {
                             any_catalog_rag_active = true;
                         }
                         a
+                    }
+                };
+                let pending_restart = match spec.role {
+                    ModelRole::Llm => {
+                        let p = !active
+                            && pending_llm_name
+                                .as_deref()
+                                .is_some_and(matches_spec);
+                        if p {
+                            any_catalog_llm_pending = true;
+                        }
+                        p
+                    }
+                    ModelRole::Rag => {
+                        let p = !active
+                            && pending_rag_name
+                                .as_deref()
+                                .is_some_and(matches_spec);
+                        if p {
+                            any_catalog_rag_pending = true;
+                        }
+                        p
                     }
                 };
 
@@ -395,6 +497,7 @@ impl ModelManager {
                     installed,
                     installed_mb: installed_bytes / (1024 * 1024),
                     active,
+                    pending_restart,
                     downloading,
                     progress_pct,
                     speed_mb_s,
@@ -403,18 +506,34 @@ impl ModelManager {
             })
             .collect();
 
-        let custom_llm_path =
-            if !any_catalog_llm_active && !active_llm_raw.trim().is_empty() && Path::new(&active_llm_raw).is_file() {
-                Some(active_llm_raw.clone())
-            } else {
-                None
-            };
-        let custom_rag_path =
-            if !any_catalog_rag_active && !active_rag_raw.trim().is_empty() && Path::new(&active_rag_raw).is_file() {
-                Some(active_rag_raw.clone())
-            } else {
-                None
-            };
+        let custom_llm_path = if !any_catalog_llm_pending
+            && pending_llm_raw
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty() && Path::new(p).is_file())
+        {
+            pending_llm_raw.clone()
+        } else if !any_catalog_llm_active
+            && !active_llm_raw.trim().is_empty()
+            && Path::new(&active_llm_raw).is_file()
+        {
+            Some(active_llm_raw.clone())
+        } else {
+            None
+        };
+        let custom_rag_path = if !any_catalog_rag_pending
+            && pending_rag_raw
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty() && Path::new(p).is_file())
+        {
+            pending_rag_raw.clone()
+        } else if !any_catalog_rag_active
+            && !active_rag_raw.trim().is_empty()
+            && Path::new(&active_rag_raw).is_file()
+        {
+            Some(active_rag_raw.clone())
+        } else {
+            None
+        };
 
         ModelsSnapshot {
             llm_dir: self.llm_dir.display().to_string(),
@@ -423,6 +542,8 @@ impl ModelManager {
             catalog_updated_at: cat.updated_at,
             active_llm_file: active_llm_name,
             active_rag_file: active_rag_name,
+            pending_llm_file: pending_llm_name,
+            pending_rag_file: pending_rag_name,
             custom_llm_path,
             custom_rag_path,
             models,
@@ -434,12 +555,23 @@ impl ModelManager {
         let spec = self
             .find_spec(id)
             .ok_or_else(|| format!("Bilinmeyen model kimliği: {id}"))?;
+        validate_catalog_filename(&spec.filename)?;
+        validate_catalog_url(&spec.url)?;
+
+        let artifact_lock = self.artifact_lock(&spec.filename);
+        let _artifact_guard = artifact_lock
+            .lock()
+            .map_err(|_| "Model dosya kilidi alınamadı".to_string())?;
+
         if self.resolve_installed_file(&spec).is_some() {
             return Ok(());
         }
         let final_path = self.llm_dir.join(&spec.filename);
         fs::create_dir_all(&self.llm_dir)
             .map_err(|e| format!("Model klasörü oluşturulamadı: {e}"))?;
+
+        let part_name = part_filename_for(&spec);
+        let part_path = self.llm_dir.join(&part_name);
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         {
@@ -452,11 +584,12 @@ impl ModelManager {
                     return Ok(());
                 }
             }
+            cleanup_stale_part_files(&self.llm_dir, &spec.filename, &part_name)?;
             map.insert(
                 id.to_string(),
                 DownloadState {
                     active: true,
-                    downloaded_bytes: 0,
+                    downloaded_bytes: fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0),
                     expected_bytes: spec.expected_bytes,
                     speed_mb_s: 0.0,
                     error: None,
@@ -465,13 +598,17 @@ impl ModelManager {
             );
         }
 
-        let part_path = self.llm_dir.join(format!("{}.part", spec.filename));
+        if let Some(prev) = self.workers.lock().ok().and_then(|mut w| w.remove(id)) {
+            let _ = prev.join();
+        }
+
         let url = spec.url.clone();
         let model_id = spec.id.clone();
         let expected_bytes = spec.expected_bytes;
         let downloads = Arc::clone(&self.downloads);
+        let worker_artifact_lock = Arc::clone(&artifact_lock);
 
-        thread::Builder::new()
+        let spawn_res = thread::Builder::new()
             .name(format!("trflow-dl-{}", spec.id))
             .spawn(move || {
                 info!(model = %model_id, url = %url, "Starting background GGUF download");
@@ -481,11 +618,16 @@ impl ModelManager {
                     "--fail",
                     "--silent",
                     "--show-error",
+                    "--proto",
+                    "=https",
+                    "--proto-redir",
+                    "=https",
                     "--continue-at",
                     "-",
                     "-o",
                 ])
                 .arg(&part_path)
+                .arg("--")
                 .arg(&url)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -540,19 +682,56 @@ impl ModelManager {
                     match child.try_wait() {
                         Ok(Some(status)) => {
                             if status.success() {
-                                let _ = fs::remove_file(&final_path);
-                                match fs::rename(&part_path, &final_path) {
-                                    Ok(()) => {
-                                        info!(model = %model_id, path = %final_path.display(), "Model download completed");
-                                        if let Ok(mut g) = downloads.lock() {
-                                            g.remove(&model_id);
+                                let _publish_guard = worker_artifact_lock
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if cancel_flag.load(Ordering::Acquire) {
+                                    if let Ok(mut g) = downloads.lock() {
+                                        g.remove(&model_id);
+                                    }
+                                    info!(model = %model_id, "Model download cancelled before publish");
+                                    return;
+                                }
+                                match fs::metadata(&part_path) {
+                                    Ok(meta) if canonical_size_valid(meta.len(), expected_bytes) => {
+                                        if let Err(e) = remove_file_ignoring_not_found(&final_path) {
+                                            set_dl_error(
+                                                &downloads,
+                                                &model_id,
+                                                format!("Eski model dosyası kaldırılamadı: {e}"),
+                                            );
+                                            return;
                                         }
+                                        match fs::rename(&part_path, &final_path) {
+                                            Ok(()) => {
+                                                info!(model = %model_id, path = %final_path.display(), "Model download completed");
+                                                if let Ok(mut g) = downloads.lock() {
+                                                    g.remove(&model_id);
+                                                }
+                                            }
+                                            Err(e) => {
+                                                set_dl_error(
+                                                    &downloads,
+                                                    &model_id,
+                                                    format!("Dosya taşınamadı: {e}"),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(meta) => {
+                                        let msg = format!(
+                                            "İndirilen dosya boyutu beklenenle uyuşmuyor ({} / {} bayt). Dosya bozuk veya eksik olabilir.",
+                                            meta.len(),
+                                            expected_bytes
+                                        );
+                                        warn!(model = %model_id, "{msg}");
+                                        set_dl_error(&downloads, &model_id, msg);
                                     }
                                     Err(e) => {
                                         set_dl_error(
                                             &downloads,
                                             &model_id,
-                                            format!("Dosya taşınamadı: {e}"),
+                                            format!("İndirilen geçici dosya okunamadı: {e}"),
                                         );
                                     }
                                 }
@@ -577,10 +756,22 @@ impl ModelManager {
                         }
                     }
                 }
-            })
-            .map_err(|e| format!("İndirme iş parçacığı başlatılamadı: {e}"))?;
+            });
 
-        Ok(())
+        match spawn_res {
+            Ok(handle) => {
+                if let Ok(mut w) = self.workers.lock() {
+                    w.insert(id.to_string(), handle);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Ok(mut g) = self.downloads.lock() {
+                    g.remove(id);
+                }
+                Err(format!("İndirme iş parçacığı başlatılamadı: {e}"))
+            }
+        }
     }
 
     /// Cancels an active download (keeping `.part` so a later retry resumes cleanly).
@@ -592,29 +783,276 @@ impl ModelManager {
         }
     }
 
-    /// Deletes a downloaded GGUF (and any partial `.part` or alias file) from disk.
+    /// Deletes a downloaded GGUF (and any matching/stale `.part` or alias files) from disk.
+    /// Cancels and waits for any active download worker to exit and release file handles first.
     pub fn delete_model(&self, id: &str) -> Result<(), String> {
         let spec = self
             .find_spec(id)
             .ok_or_else(|| format!("Bilinmeyen model kimliği: {id}"))?;
-        self.cancel_download(id);
+        validate_catalog_filename(&spec.filename)?;
+        if let Some(ref alias) = spec.alias_filename {
+            validate_catalog_filename(alias)?;
+        }
+
+        let artifact_lock = self.artifact_lock(&spec.filename);
+        let _artifact_guard = loop {
+            self.cancel_download(id);
+            let handle = self.workers.lock().ok().and_then(|mut w| w.remove(id));
+            if let Some(h) = handle {
+                let _ = h.join();
+            }
+            let guard = artifact_lock
+                .lock()
+                .map_err(|_| "Model dosya kilidi alınamadı".to_string())?;
+            let still_has_worker = self
+                .workers
+                .lock()
+                .ok()
+                .is_some_and(|w| w.contains_key(id));
+            let still_active = self
+                .downloads
+                .lock()
+                .ok()
+                .is_some_and(|d| d.get(id).is_some_and(|st| st.active));
+            if !still_has_worker && !still_active {
+                break guard;
+            }
+            drop(guard);
+        };
+
+        if let Ok(mut d) = self.downloads.lock() {
+            d.remove(id);
+        }
+
+        let mut errors: Vec<String> = Vec::new();
+        if let Err(e) = remove_all_part_files(&self.llm_dir, &spec.filename) {
+            errors.push(e);
+        }
+
         let final_path = self.llm_dir.join(&spec.filename);
-        let part_path = self.llm_dir.join(format!("{}.part", spec.filename));
-        if part_path.exists() {
-            let _ = fs::remove_file(&part_path);
+        if let Err(e) = remove_file_ignoring_not_found(&final_path) {
+            errors.push(format!("{}: {e}", spec.filename));
         }
-        if final_path.exists() {
-            fs::remove_file(&final_path)
-                .map_err(|e| format!("Model silinemedi (kullanımda olabilir): {e}"))?;
-        }
+
         if let Some(ref alias) = spec.alias_filename {
             let alt = self.llm_dir.join(alias);
-            if alt.exists() {
-                fs::remove_file(&alt)
-                    .map_err(|e| format!("Model silinemedi (kullanımda olabilir): {e}"))?;
+            if let Err(e) = remove_file_ignoring_not_found(&alt) {
+                errors.push(format!("{alias}: {e}"));
             }
         }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Model silinemedi (kullanımda olabilir): {}",
+                errors.join("; ")
+            ))
+        }
+    }
+}
+
+/// Validates that a catalog model filename (or alias) is a safe single `.gguf` basename.
+fn validate_catalog_filename(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim() != name {
+        return Err("Geçersiz katalog dosya adı: boş veya kenar boşluklu".to_string());
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!("Geçersiz katalog dosya adı (kontrol karakteri): {name}"));
+    }
+    if name.contains('/') || name.contains('\\') || name.contains(':') || name.contains("..") {
+        return Err(format!("Güvensiz katalog dosya yolu reddedildi: {name}"));
+    }
+    let path = Path::new(name);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => {
+            return Err(format!(
+                "Katalog dosya adı yalnızca tek bir dosya adı olmalıdır: {name}"
+            ));
+        }
+    }
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") || name.len() <= 5 {
+        return Err(format!(
+            "Katalog dosya adı geçerli bir .gguf uzantısına sahip olmalıdır: {name}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that a catalog download URL uses HTTPS on the allowed Hugging Face origin
+/// and cannot be interpreted as a `curl.exe` CLI flag.
+fn validate_catalog_url(url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err("Katalog indirme URL'si boş".to_string());
+    }
+    if url.starts_with('-') {
+        return Err(format!("Güvensiz katalog URL'si ('-' ile başlayamaz): {url}"));
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "Güvensiz katalog URL'si (boşluk/kontrol karakteri içeriyor): {url}"
+        ));
+    }
+    const ALLOWED_PREFIX: &str = "https://huggingface.co/";
+    if !url.starts_with(ALLOWED_PREFIX) {
+        return Err(format!(
+            "Yalnızca https://huggingface.co/ kaynaklı URL'lere izin verilir: {url}"
+        ));
+    }
+    let rest = &url[ALLOWED_PREFIX.len()..];
+    if rest.is_empty() || rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('#') {
+        return Err(format!("Eksik Hugging Face dosya yolu: {url}"));
+    }
+    Ok(())
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint binding a `.part` file to `(url, expected_bytes)`.
+fn artifact_fingerprint(url: &str, expected_bytes: u64) -> String {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for &b in url.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash ^= 0xff;
+    hash = hash.wrapping_mul(FNV_PRIME);
+    for b in expected_bytes.to_le_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    format!("{hash:016x}")
+}
+
+/// Returns the fingerprinted partial download filename `<filename>.<hash>.part`.
+fn part_filename_for(spec: &ModelCatalogSpec) -> String {
+    let fp = artifact_fingerprint(&spec.url, spec.expected_bytes);
+    format!("{}.{fp}.part", spec.filename)
+}
+
+/// Validates on-disk size for a canonical `spec.filename` artifact.
+fn canonical_size_valid(actual_bytes: u64, expected_bytes: u64) -> bool {
+    if expected_bytes > 0 {
+        actual_bytes == expected_bytes
+    } else {
+        actual_bytes > 10 * 1024 * 1024
+    }
+}
+
+/// Validates on-disk size for a legacy `spec.alias_filename` artifact.
+fn alias_size_valid(actual_bytes: u64, expected_bytes: u64) -> bool {
+    if expected_bytes > 0 {
+        let min_bytes = (expected_bytes.saturating_mul(9) / 10)
+            .min(expected_bytes)
+            .max(100 * 1024 * 1024);
+        actual_bytes >= min_bytes
+    } else {
+        actual_bytes > 100 * 1024 * 1024
+    }
+}
+
+fn file_basename(raw: &str) -> String {
+    Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw)
+        .to_string()
+}
+
+fn same_model_selection(llm_dir: &Path, active_raw: &str, candidate: &str) -> bool {
+    let a = active_raw.trim();
+    let c = candidate.trim();
+    if a.is_empty() || c.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(c) {
+        return true;
+    }
+    let a_path = if Path::new(a).is_absolute() {
+        PathBuf::from(a)
+    } else {
+        llm_dir.join(a)
+    };
+    let c_path = if Path::new(c).is_absolute() {
+        PathBuf::from(c)
+    } else {
+        llm_dir.join(c)
+    };
+    a_path
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&c_path.to_string_lossy())
+}
+
+fn is_part_file_for(entry_name: &str, canonical_filename: &str) -> bool {
+    let entry_lower = entry_name.to_ascii_lowercase();
+    let canon_lower = canonical_filename.to_ascii_lowercase();
+    if entry_lower == format!("{canon_lower}.part") {
+        return true;
+    }
+    entry_lower.starts_with(&format!("{canon_lower}.")) && entry_lower.ends_with(".part")
+}
+
+fn remove_file_ignoring_not_found(path: &Path) -> Result<(), std::io::Error> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Removes stale `.part` files belonging to `canonical_filename` whose name does not match `keep_part_name`.
+fn cleanup_stale_part_files(
+    llm_dir: &Path,
+    canonical_filename: &str,
+    keep_part_name: &str,
+) -> Result<(), String> {
+    let entries = match fs::read_dir(llm_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Model klasörü okunamadı: {e}")),
+    };
+    let mut errors = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_part_file_for(&name, canonical_filename) && !name.eq_ignore_ascii_case(keep_part_name) {
+            if let Err(e) = remove_file_ignoring_not_found(&entry.path()) {
+                errors.push(format!("{name}: {e}"));
+            }
+        }
+    }
+    if errors.is_empty() {
         Ok(())
+    } else {
+        Err(format!(
+            "Eski kısmi indirme dosyaları temizlenemedi: {}",
+            errors.join("; ")
+        ))
+    }
+}
+
+/// Removes all `.part` files belonging to `canonical_filename` (both fingerprinted and legacy).
+fn remove_all_part_files(llm_dir: &Path, canonical_filename: &str) -> Result<(), String> {
+    let entries = match fs::read_dir(llm_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Model klasörü okunamadı: {e}")),
+    };
+    let mut errors = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_part_file_for(&name, canonical_filename) {
+            if let Err(e) = remove_file_ignoring_not_found(&entry.path()) {
+                errors.push(format!("{name}: {e}"));
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
@@ -623,6 +1061,16 @@ fn parse_catalog_json(raw: &str) -> Result<ModelCatalogFile, String> {
         serde_json::from_str(raw).map_err(|e| format!("Katalog JSON hatası: {e}"))?;
     if parsed.models.is_empty() {
         return Err("Katalog boş".to_string());
+    }
+    for model in &parsed.models {
+        if model.id.trim().is_empty() {
+            return Err("Katalog model kimliği boş".to_string());
+        }
+        validate_catalog_filename(&model.filename)?;
+        if let Some(ref alias) = model.alias_filename {
+            validate_catalog_filename(alias)?;
+        }
+        validate_catalog_url(&model.url)?;
     }
     Ok(parsed)
 }
@@ -670,10 +1118,20 @@ fn load_initial_catalog(cache_path: &Path) -> LoadedCatalog {
 
 fn fetch_and_cache_remote_catalog(cache_path: &Path) -> Result<LoadedCatalog, String> {
     let mut cmd = Command::new("curl.exe");
-    cmd.args(["-fsSL", "--max-time", "8", REMOTE_CATALOG_URL])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "8",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--",
+        REMOTE_CATALOG_URL,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
 
     #[cfg(windows)]
     {
@@ -826,17 +1284,28 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn catalog_exposes_all_llm_and_rag_quantizations_and_detects_active_and_custom() {
+    fn catalog_exposes_all_llm_and_rag_quantizations_and_detects_active_pending_and_custom() {
         let dir = tempdir().expect("tempdir");
-        let bilge_path = dir
-            .path()
-            .join("ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf");
-        let f = fs::File::create(&bilge_path).expect("create");
-        f.set_len(12 * 1024 * 1024).expect("set_len");
+        let parsed = parse_catalog_json(EMBEDDED_CATALOG_JSON).expect("embedded catalog");
+        let bilge_spec = parsed
+            .models
+            .iter()
+            .find(|m| m.id == "bilge-5b-iq4xs")
+            .unwrap();
+        let rag_spec = parsed
+            .models
+            .iter()
+            .find(|m| m.id == "bilge-1b-rag-q4km")
+            .unwrap();
 
-        let rag_alias = dir.path().join("bilge-embedding-1b-Q4_K_M.gguf");
+        let bilge_path = dir.path().join(&bilge_spec.filename);
+        let f = fs::File::create(&bilge_path).expect("create");
+        f.set_len(bilge_spec.expected_bytes).expect("set_len");
+
+        let rag_alias_name = rag_spec.alias_filename.as_deref().unwrap();
+        let rag_alias = dir.path().join(rag_alias_name);
         let rf = fs::File::create(&rag_alias).expect("create rag");
-        rf.set_len(12 * 1024 * 1024).expect("set_len rag");
+        rf.set_len(rag_spec.expected_bytes).expect("set_len rag");
 
         let mgr = ModelManager::new_offline_for_test(
             dir.path().to_path_buf(),
@@ -854,14 +1323,50 @@ mod tests {
             6
         );
         assert!(snap.custom_llm_path.is_none());
+        assert!(snap.pending_llm_file.is_none());
+        assert!(snap.pending_rag_file.is_none());
 
         let bilge = snap.models.iter().find(|m| m.id == "bilge-5b-iq4xs").unwrap();
         assert!(bilge.installed);
         assert!(bilge.active);
+        assert!(!bilge.pending_restart);
 
         let rag = snap.models.iter().find(|m| m.id == "bilge-1b-rag-q4km").unwrap();
         assert!(rag.installed);
         assert!(rag.active);
+        assert!(!rag.pending_restart);
+
+        // Selecting a different model marks it pending_restart without overwriting running active
+        let kumru_spec = parsed
+            .models
+            .iter()
+            .find(|m| m.id == "kumru-2b-q4km")
+            .unwrap();
+        mgr.set_pending_llm_file(kumru_spec.filename.clone());
+        let snap_pending = mgr.snapshot();
+        assert_eq!(
+            snap_pending.pending_llm_file.as_deref(),
+            Some(kumru_spec.filename.as_str())
+        );
+        let bilge_after = snap_pending
+            .models
+            .iter()
+            .find(|m| m.id == "bilge-5b-iq4xs")
+            .unwrap();
+        assert!(bilge_after.active);
+        assert!(!bilge_after.pending_restart);
+        let kumru_after = snap_pending
+            .models
+            .iter()
+            .find(|m| m.id == "kumru-2b-q4km")
+            .unwrap();
+        assert!(!kumru_after.active);
+        assert!(kumru_after.pending_restart);
+
+        // Re-selecting the running active model clears pending_llm_file
+        mgr.set_pending_llm_file(bilge_spec.filename.clone());
+        let snap_cleared = mgr.snapshot();
+        assert!(snap_cleared.pending_llm_file.is_none());
 
         // Switching to a custom arbitrary local .gguf surfaces custom_llm_path cleanly
         let custom_path = dir.path().join("my-custom-qwen3.gguf");
@@ -872,5 +1377,155 @@ mod tests {
             snap2.custom_llm_path.as_deref(),
             Some(custom_path.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn truncated_gguf_files_are_not_treated_as_installed() {
+        let dir = tempdir().expect("tempdir");
+        let parsed = parse_catalog_json(EMBEDDED_CATALOG_JSON).expect("embedded catalog");
+        let bilge_spec = parsed
+            .models
+            .iter()
+            .find(|m| m.id == "bilge-5b-iq4xs")
+            .unwrap();
+        let rag_spec = parsed
+            .models
+            .iter()
+            .find(|m| m.id == "bilge-1b-rag-q4km")
+            .unwrap();
+
+        // 12 MiB truncated canonical and alias files must be rejected
+        let bilge_path = dir.path().join(&bilge_spec.filename);
+        let f = fs::File::create(&bilge_path).expect("create");
+        f.set_len(12 * 1024 * 1024).expect("set_len");
+
+        let rag_alias = dir
+            .path()
+            .join(rag_spec.alias_filename.as_deref().unwrap());
+        let rf = fs::File::create(&rag_alias).expect("create rag");
+        rf.set_len(12 * 1024 * 1024).expect("set_len rag");
+
+        let mgr = ModelManager::new_offline_for_test(
+            dir.path().to_path_buf(),
+            dir.path().join("llama-server.exe"),
+            &bilge_path,
+            &rag_alias,
+        );
+        assert!(!mgr.is_installed("bilge-5b-iq4xs"));
+        assert!(!mgr.is_installed("bilge-1b-rag-q4km"));
+    }
+
+    #[test]
+    fn catalog_validation_rejects_unsafe_paths_and_urls() {
+        for bad_name in [
+            "",
+            "   ",
+            "../evil.gguf",
+            "..\\evil.gguf",
+            "sub/model.gguf",
+            "sub\\model.gguf",
+            "C:model.gguf",
+            "C:\\Windows\\model.gguf",
+            "model.exe",
+            ".gguf",
+            "model.gguf.bak",
+            "model\n.gguf",
+        ] {
+            assert!(
+                validate_catalog_filename(bad_name).is_err(),
+                "expected filename rejection for {bad_name:?}"
+            );
+        }
+        assert!(validate_catalog_filename("valid-model-Q4_K_M.gguf").is_ok());
+
+        for bad_url in [
+            "",
+            "-o",
+            "--config=evil",
+            "http://huggingface.co/org/repo/resolve/main/a.gguf",
+            "file:///C:/Windows/win.ini",
+            "https://evil.example/model.gguf",
+            "https://huggingface.co@evil.example/model.gguf",
+            "https://huggingface.co/",
+            "https://huggingface.co/org/repo/model.gguf --output evil",
+            "https://huggingface.co/org/repo/model.gguf\n",
+        ] {
+            assert!(
+                validate_catalog_url(bad_url).is_err(),
+                "expected URL rejection for {bad_url:?}"
+            );
+        }
+        assert!(
+            validate_catalog_url(
+                "https://huggingface.co/ulanvamos/repo/resolve/main/model.gguf"
+            )
+            .is_ok()
+        );
+
+        // parse_catalog_json rejects malicious alias_filename and URL
+        let bad_json = EMBEDDED_CATALOG_JSON.replace(
+            "bilge-embedding-1b-Q4_K_M.gguf",
+            "..\\\\..\\\\evil.gguf",
+        );
+        assert!(parse_catalog_json(&bad_json).is_err());
+
+        let bad_url_json = EMBEDDED_CATALOG_JSON.replace(
+            "https://huggingface.co/",
+            "http://huggingface.co/",
+        );
+        assert!(parse_catalog_json(&bad_url_json).is_err());
+    }
+
+    #[test]
+    fn part_fingerprint_and_cleanup_handle_stale_and_delete_model() {
+        let dir = tempdir().expect("tempdir");
+        let parsed = parse_catalog_json(EMBEDDED_CATALOG_JSON).expect("embedded catalog");
+        let spec = parsed
+            .models
+            .iter()
+            .find(|m| m.id == "bilge-1b-rag-q4km")
+            .unwrap();
+
+        let fp1 = artifact_fingerprint(&spec.url, spec.expected_bytes);
+        let fp2 = artifact_fingerprint(&spec.url, spec.expected_bytes + 1);
+        assert_eq!(fp1.len(), 16);
+        assert_ne!(fp1, fp2);
+
+        let keep_name = part_filename_for(spec);
+        let keep_path = dir.path().join(&keep_name);
+        let stale_hashed = dir
+            .path()
+            .join(format!("{}.{fp2}.part", spec.filename));
+        let stale_legacy = dir.path().join(format!("{}.part", spec.filename));
+
+        fs::write(&keep_path, b"keep").unwrap();
+        fs::write(&stale_hashed, b"stale1").unwrap();
+        fs::write(&stale_legacy, b"stale2").unwrap();
+
+        cleanup_stale_part_files(dir.path(), &spec.filename, &keep_name).unwrap();
+        assert!(keep_path.exists());
+        assert!(!stale_hashed.exists());
+        assert!(!stale_legacy.exists());
+
+        // delete_model removes matching .part, stale .part, final file, and alias file
+        let final_path = dir.path().join(&spec.filename);
+        let alias_path = dir
+            .path()
+            .join(spec.alias_filename.as_deref().unwrap());
+        fs::write(&stale_legacy, b"stale").unwrap();
+        fs::write(&final_path, b"final").unwrap();
+        fs::write(&alias_path, b"alias").unwrap();
+
+        let mgr = ModelManager::new_offline_for_test(
+            dir.path().to_path_buf(),
+            dir.path().join("llama-server.exe"),
+            &final_path,
+            &alias_path,
+        );
+        mgr.delete_model(&spec.id).expect("delete_model succeeds");
+        assert!(!keep_path.exists());
+        assert!(!stale_legacy.exists());
+        assert!(!final_path.exists());
+        assert!(!alias_path.exists());
     }
 }

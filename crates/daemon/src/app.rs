@@ -38,8 +38,9 @@ use crate::models::ModelManager;
 use crate::notes::PersonalNotesStore;
 use crate::settings::{
     app_data_dir, clear_active_dashboard_url, friendly_model_label, is_windows_autostart_enabled,
-    resolve_app_path, resolve_llm_dir, set_windows_autostart, wake_existing_instance_dashboard,
-    write_active_dashboard_url, SingleInstanceGuard, UserSettings,
+    resolve_app_path, resolve_llm_dir, set_windows_autostart,
+    wait_for_existing_instance_dashboard, write_active_dashboard_url, SingleInstanceGuard,
+    UserSettings,
 };
 use crate::tray::{enable_per_monitor_v2_dpi_awareness, TrayCommand, TrayService};
 
@@ -323,6 +324,20 @@ fn resolve_best_embedding_model(args: &CliArgs, settings: &UserSettings) -> Path
     resolve_default_embedding_model_path()
 }
 
+fn resolve_gemini_api_key(args: &CliArgs) -> Option<String> {
+    args.gemini_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("GEMINI_API_KEY")
+                .ok()
+                .map(|k| k.trim().to_string())
+                .filter(|k| !k.is_empty())
+        })
+}
+
 fn show_error_dialog_if_gui(gui_mode: bool, msg: &str) {
     if !gui_mode {
         return;
@@ -352,9 +367,16 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         Ok(Some(guard)) => guard,
         Ok(None) => {
             if !args.minimized {
-                let _ = wake_existing_instance_dashboard();
+                let opened = wait_for_existing_instance_dashboard(
+                    Duration::from_secs(3),
+                    Duration::from_millis(100),
+                );
+                if opened {
+                    info!("TR Flow is already running; opened existing dashboard window");
+                } else {
+                    warn!("TR Flow is already running, but dashboard URL was not ready within 3s");
+                }
             }
-            info!("TR Flow is already running; opened existing dashboard window");
             return Ok(());
         }
         Err(err) => {
@@ -468,18 +490,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
 
     let (ac_timeout_ms, battery_timeout_ms) = if semantic_mode == SemanticMode::Gemini {
         let gemini_timeout_ms = args.semantic_timeout_ms.unwrap_or(DEFAULT_GEMINI_TIMEOUT_MS);
-        let resolved_key = args
-            .gemini_api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| {
-                std::env::var("GEMINI_API_KEY")
-                    .ok()
-                    .map(|k| k.trim().to_string())
-                    .filter(|k| !k.is_empty())
-            });
+        let resolved_key = resolve_gemini_api_key(&args);
 
         if let Some(api_key) = resolved_key {
             let gemini_cfg = GeminiConfig {
@@ -849,9 +860,95 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     }
                     DashboardCommand::SetSemanticMode(mode_key) => {
                         if let Some(mode) = parse_semantic_mode_key(&mode_key) {
-                            controller.set_semantic_mode(mode);
+                            match mode {
+                                SemanticMode::Off => {
+                                    controller.set_semantic_mode(SemanticMode::Off);
+                                    active_model_display = "Tier-1".to_string();
+                                }
+                                SemanticMode::Gemini => {
+                                    if controller.gemini_provider().is_some() {
+                                        controller.set_semantic_mode(SemanticMode::Gemini);
+                                        active_model_display = "Gemini".to_string();
+                                    } else {
+                                        controller.set_semantic_mode(SemanticMode::Off);
+                                        if let Some(api_key) = resolve_gemini_api_key(&args) {
+                                            let gemini_timeout_ms = args
+                                                .semantic_timeout_ms
+                                                .unwrap_or(DEFAULT_GEMINI_TIMEOUT_MS);
+                                            let gemini_cfg = GeminiConfig {
+                                                api_key,
+                                                model: args.gemini_model.clone(),
+                                                timeout: Duration::from_millis(gemini_timeout_ms),
+                                                min_request_interval: Duration::from_millis(
+                                                    args.gemini_min_interval_ms,
+                                                ),
+                                                ..GeminiConfig::default()
+                                            };
+                                            let gemini =
+                                                Arc::new(GeminiSemanticProvider::new(gemini_cfg));
+                                            controller = controller.with_gemini_provider(gemini);
+                                            active_model_display = "Gemini".to_string();
+                                        } else {
+                                            warn!("Dashboard switched to Gemini mode without GEMINI_API_KEY; keeping Tier-1");
+                                            active_model_display =
+                                                "Tier-1 (GEMINI_API_KEY yok)".to_string();
+                                        }
+                                    }
+                                }
+                                SemanticMode::Auto | SemanticMode::On => {
+                                    if controller.kumru_provider().is_some() {
+                                        if resolved_llm_model.is_file() && llm_server_path.is_file()
+                                        {
+                                            controller.set_semantic_mode(mode);
+                                            active_model_display =
+                                                friendly_model_label(&resolved_llm_model);
+                                        } else {
+                                            controller.set_semantic_mode(SemanticMode::Off);
+                                            active_model_display = "Tier-1".to_string();
+                                        }
+                                    } else {
+                                        controller.set_semantic_mode(SemanticMode::Off);
+                                        if resolved_llm_model.is_file() && llm_server_path.is_file()
+                                        {
+                                            let (ac_ms, bat_ms) = match args.semantic_timeout_ms {
+                                                Some(ms) => (ms, ms),
+                                                None => (
+                                                    DAEMON_DEFAULT_SEMANTIC_AC_TIMEOUT_MS,
+                                                    DEFAULT_BATTERY_HARD_TIMEOUT_MS,
+                                                ),
+                                            };
+                                            let llama_cfg = LlamaServerConfig {
+                                                server_path: llm_server_path.clone(),
+                                                model_path: resolved_llm_model.clone(),
+                                                ..LlamaServerConfig::default()
+                                            };
+                                            let kumru_cfg = KumruConfig {
+                                                mode,
+                                                hard_timeout: Duration::from_millis(ac_ms),
+                                                battery_hard_timeout: Duration::from_millis(bat_ms),
+                                                ..KumruConfig::default()
+                                            };
+                                            let provider = Arc::new(
+                                                KumruSemanticProvider::with_managed_server(
+                                                    llama_cfg, kumru_cfg,
+                                                ),
+                                            );
+                                            if let Some(ref rag) = rag_engine {
+                                                provider.set_rag_engine(Arc::clone(rag));
+                                            }
+                                            controller = controller.with_kumru_provider(provider);
+                                            active_model_display =
+                                                friendly_model_label(&resolved_llm_model);
+                                        } else {
+                                            active_model_display =
+                                                "Yeniden başlatma gerekli".to_string();
+                                        }
+                                    }
+                                }
+                            }
                             user_settings.semantic_mode = mode_key;
                             persist_settings(&user_settings);
+                            tray.set_semantic_backend_label(&active_model_display);
                             tray.set_semantic_enabled(controller.is_semantic_enabled());
                         }
                     }
@@ -877,9 +974,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         persist_settings(&user_settings);
                     }
                     DashboardCommand::SelectLlmModel(filename) => {
-                        user_settings.selected_llm_file = filename.clone();
-                        active_model_display = friendly_model_label(&PathBuf::from(&filename));
-                        tray.set_semantic_backend_label(&active_model_display);
+                        user_settings.selected_llm_file = filename;
                         persist_settings(&user_settings);
                     }
                     DashboardCommand::SelectRagModel(filename) => {

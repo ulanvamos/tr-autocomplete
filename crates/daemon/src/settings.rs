@@ -356,16 +356,58 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+fn read_valid_dashboard_url(path: &Path) -> Option<String> {
+    let url = fs::read_to_string(path).ok()?;
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://127.0.0.1:") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+fn wait_for_dashboard_url_file(
+    path: &Path,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> Option<String> {
+    if let Some(url) = read_valid_dashboard_url(path) {
+        return Some(url);
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let step = poll_interval.max(std::time::Duration::from_millis(10));
+    while std::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(step.min(remaining));
+        if let Some(url) = read_valid_dashboard_url(path) {
+            return Some(url);
+        }
+    }
+    None
+}
+
 /// If another instance is already running, opens its live dashboard URL and returns `true`.
 #[must_use]
 pub fn wake_existing_instance_dashboard() -> bool {
     let path = active_dashboard_url_file();
-    if let Ok(url) = fs::read_to_string(path) {
-        let trimmed = url.trim();
-        if trimmed.starts_with("http://127.0.0.1:") {
-            crate::dashboard::open_dashboard_window(trimmed);
-            return true;
-        }
+    if let Some(url) = read_valid_dashboard_url(&path) {
+        crate::dashboard::open_dashboard_window(&url);
+        return true;
+    }
+    false
+}
+
+/// Polls for an existing running instance's active dashboard URL up to `timeout`
+/// (checking every `poll_interval`), opening its dashboard window once ready.
+#[must_use]
+pub fn wait_for_existing_instance_dashboard(
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+) -> bool {
+    let path = active_dashboard_url_file();
+    if let Some(url) = wait_for_dashboard_url_file(&path, timeout, poll_interval) {
+        crate::dashboard::open_dashboard_window(&url);
+        return true;
     }
     false
 }
@@ -420,5 +462,35 @@ mod tests {
             )),
             "Kumru-15L"
         );
+    }
+
+    #[test]
+    fn wait_for_dashboard_url_file_polls_until_ready_and_times_out_cleanly() {
+        let dir = tempdir().expect("tempdir");
+        let url_path = dir.path().join("active_dashboard.url");
+
+        // Times out when file never appears
+        assert_eq!(
+            wait_for_dashboard_url_file(
+                &url_path,
+                std::time::Duration::from_millis(60),
+                std::time::Duration::from_millis(15),
+            ),
+            None
+        );
+
+        // Succeeds when another thread writes the URL shortly after
+        let writer_path = url_path.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let _ = fs::write(&writer_path, "http://127.0.0.1:45678/");
+        });
+        let found = wait_for_dashboard_url_file(
+            &url_path,
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_millis(15),
+        );
+        handle.join().unwrap();
+        assert_eq!(found.as_deref(), Some("http://127.0.0.1:45678/"));
     }
 }
