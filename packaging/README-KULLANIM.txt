@@ -6,10 +6,9 @@ TR Flow — Yerel Türkçe AI Otomatik Tamamlama
    çift tıklayın. İkinci kez çift tıklarsanız açık olan panel öne gelir.
 
 2. Kurulum
-   • İlk açılışta "Bilgisayarımı tara" ile donanımınıza göre önerilen 3 paketten
-     birini seçin. Model ve yerel AI motoru otomatik indirilir, doğrulanır ve
-     yeniden başlatmaya gerek kalmadan devreye girer.
-   • Diğer modeller "Modeller" bölümündedir.
+   • Kurulacak bir şey yok: öneriler uygulamayla gelen küçük modelle başlar.
+   • Daha güçlü bir model isterseniz "Modeller" bölümü bilgisayarınıza uygun
+     olanı önerir. Model ve yerel AI motoru tek tıkla birlikte indirilir.
    • Kendi API anahtarınızı kullanmak için: Ayarlar > Kendi API'm.
 
 3. Kullanım & Gizlilik
@@ -25,3 +24,4 @@ Kaynak Kod : https://github.com/ulanvamos/tr-autocomplete
 Lisans     : TR Flow & Kumru (Apache-2.0) · Bilge türevleri: Bilge ile
              geliştirilmiştir (https://bilge.gov.tr/license)
              Yerel AI motoru: llama.cpp (MIT)
+             Küçük model FineWeb-2 (ODC-BY 1.0) ve OPUS-100 ile eğitildi
