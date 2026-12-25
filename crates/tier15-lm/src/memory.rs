@@ -25,7 +25,7 @@ pub const MEMORY_MIN_SESSIONS_FOR_PROMOTION: usize = 3;
 const MEMORY_SCHEMA_VERSION: u32 = 1;
 const MAX_PROMOTED_ENTRIES: usize = 2_000;
 const MAX_STAGING_ENTRIES: usize = 512;
-const MAX_STAGING_HASHES: usize = 2_048;
+const MAX_STAGING_HASHES: usize = 16_384;
 const MAX_REJECT_ENTRIES: usize = 512;
 const MAX_PREV_WORDS_PER_ENTRY: usize = 8;
 const KNN_TEMPERATURE: f32 = 0.08;
@@ -557,7 +557,7 @@ impl ContextualWordMemory {
         } else {
             guard.staging_hashes.insert(hash_key, tracker);
             prune_map(&mut guard.staging_hashes, MAX_STAGING_HASHES, |t| {
-                (false, t.last_session, (t.seen_len as u32) * 100 + t.count)
+                (false, t.seen_len as u64, t.last_session.min(u32::MAX as u64) as u32)
             });
             prune_map(&mut guard.staging, MAX_STAGING_ENTRIES, |e| {
                 (false, e.last_session, e.count)
@@ -1137,12 +1137,15 @@ where
     K: Eq + std::hash::Hash + Clone,
     F: Fn(&V) -> (bool, u64, u32),
 {
-    if map.len() <= max_len {
+    // Batch-prune with 25% hysteresis (amortized O(1) instead of sorting on every insert).
+    let high_water = max_len + (max_len / 4).max(32);
+    if map.len() < high_water {
         return;
     }
     let mut victims: Vec<(K, (bool, u64, u32))> = map.iter().map(|(k, v)| (k.clone(), rank_fn(v))).collect();
-    victims.sort_by_key(|(_, rank)| *rank);
-    for (k, (pinned, _, _)) in victims.into_iter().take(map.len() - max_len) {
+    let drop_count = map.len() - max_len;
+    victims.select_nth_unstable_by_key(drop_count, |(_, rank)| *rank);
+    for (k, (pinned, _, _)) in victims.into_iter().take(drop_count) {
         if !pinned {
             map.remove(&k);
         }

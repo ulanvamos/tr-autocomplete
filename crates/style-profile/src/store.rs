@@ -31,7 +31,10 @@ pub const MIN_SESSIONS_FOR_PROMOTION: usize = 3;
 const LEGACY_PROFILE_SCHEMA_VERSION: u32 = 1;
 const PROFILE_SCHEMA_VERSION_V2: u32 = 2;
 const PROFILE_SCHEMA_VERSION: u32 = 3;
-const MAX_STAGING_HASHES: usize = 4_096;
+/// Dedicated unigram hash budget so heavy n-gram volume never crowds out single words.
+const MAX_STAGING_UNI_HASHES: usize = 16_384;
+/// Dedicated bigram/trigram hash budget.
+const MAX_STAGING_NGRAM_HASHES: usize = 16_384;
 const PROFILE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("style_profile_v1");
 const KEY_PROFILE_BLOB: &str = "encrypted_profile_blob";
 
@@ -624,6 +627,7 @@ impl LocalStyleProfile {
         promoted: &'a mut HashMap<K, PromotedEntry>,
         staging: &mut HashMap<K, CompactStagingEntry>,
         staging_hashes: &mut HashMap<[u8; 16], CompactStagingEntry>,
+        hash_limit: usize,
         unpromoted_rejects: &mut HashMap<K, u32>,
         key: K,
         hash_key: [u8; 16],
@@ -663,7 +667,7 @@ impl LocalStyleProfile {
         }
 
         staging_hashes.insert(hash_key, tracker);
-        prune_staging_hashes(staging_hashes);
+        prune_staging_hashes(staging_hashes, hash_limit);
         staging.insert(key, tracker);
         None
     }
@@ -694,6 +698,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.unigrams,
             &mut self.staging.unigrams,
             &mut self.staging_uni_hashes,
+            MAX_STAGING_UNI_HASHES,
             &mut self.staging.unpromoted_unigram_rejects,
             UnigramKey((app, norm_word.clone())),
             uni_hash,
@@ -714,6 +719,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.bigrams,
             &mut self.staging.bigrams,
             &mut self.staging_ngram_hashes,
+            MAX_STAGING_NGRAM_HASHES,
             &mut self.staging.unpromoted_bigram_rejects,
             BigramKey((app, prev1.clone(), norm_word.clone())),
             bi_hash,
@@ -729,6 +735,7 @@ impl StyleProfileStore for LocalStyleProfile {
                     &mut self.promoted.trigrams,
                     &mut self.staging.trigrams,
                     &mut self.staging_ngram_hashes,
+                    MAX_STAGING_NGRAM_HASHES,
                     &mut self.staging.unpromoted_trigram_rejects,
                     TrigramKey((app, prev2, prev1, norm_word)),
                     tri_hash,
@@ -753,6 +760,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.unigrams,
             &mut self.staging.unigrams,
             &mut self.staging_uni_hashes,
+            MAX_STAGING_UNI_HASHES,
             &mut self.staging.unpromoted_unigram_rejects,
             UnigramKey((app, norm_word.clone())),
             uni_hash,
@@ -777,6 +785,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.bigrams,
             &mut self.staging.bigrams,
             &mut self.staging_ngram_hashes,
+            MAX_STAGING_NGRAM_HASHES,
             &mut self.staging.unpromoted_bigram_rejects,
             BigramKey((app, prev1.clone(), norm_word.clone())),
             bi_hash,
@@ -796,6 +805,7 @@ impl StyleProfileStore for LocalStyleProfile {
                     &mut self.promoted.trigrams,
                     &mut self.staging.trigrams,
                     &mut self.staging_ngram_hashes,
+                    MAX_STAGING_NGRAM_HASHES,
                     &mut self.staging.unpromoted_trigram_rejects,
                     TrigramKey((app, prev2, prev1, norm_word)),
                     tri_hash,
@@ -1305,16 +1315,19 @@ fn hash_trigram(salt: &[u8; 16], app: AppCategory, prev2: &str, prev1: &str, wor
     hash_parts(salt, 3, app, &[prev2, prev1, word])
 }
 
-fn prune_staging_hashes(map: &mut HashMap<[u8; 16], CompactStagingEntry>) {
-    if map.len() <= MAX_STAGING_HASHES {
+/// Batch-prunes staging hashes only when exceeding `max_len` by 25% (amortized O(1)),
+/// evicting lowest `seen_len` first so 2-session candidates survive heavy 1-session traffic.
+fn prune_staging_hashes(map: &mut HashMap<[u8; 16], CompactStagingEntry>, max_len: usize) {
+    let high_water = max_len + (max_len / 4).max(64);
+    if map.len() < high_water {
         return;
     }
-    let mut victims: Vec<([u8; 16], (u64, u8, u32))> = map
+    let mut victims: Vec<([u8; 16], (u8, u64, u32))> = map
         .iter()
-        .map(|(&k, v)| (k, (v.latest_session(), v.seen_len, v.count)))
+        .map(|(&k, v)| (k, (v.seen_len, v.latest_session(), v.count)))
         .collect();
-    victims.sort_by_key(|(_, rank)| *rank);
-    let drop_count = map.len() - MAX_STAGING_HASHES;
+    let drop_count = map.len() - max_len;
+    victims.select_nth_unstable_by_key(drop_count, |(_, rank)| *rank);
     for (k, _) in victims.into_iter().take(drop_count) {
         map.remove(&k);
     }
@@ -1851,5 +1864,39 @@ mod tests {
         assert_eq!(loaded.current_session(), 5);
         assert!(loaded.is_persisted_word(AppCategory::General, "merhaba"));
         assert!(loaded.score_boost(AppCategory::General, &[], "merhaba") > 0.0);
+    }
+
+    #[test]
+    fn heavy_writer_promotes_unigram_across_sparse_sessions_without_sort_stall() {
+        let mut p = LocalStyleProfile::in_memory().expect("in-memory");
+        let name = |i: usize| -> String {
+            (0..6)
+                .map(|d| (b'a' + ((i / 10usize.pow(d)) % 10) as u8) as char)
+                .collect()
+        };
+        let mut n = 0usize;
+        let started = std::time::Instant::now();
+        for round in 0..5 {
+            // Simulate restart: volatile RAM staging is wiped every session.
+            p.staging.clear();
+            if round % 2 == 0 {
+                p.record_word(AppCategory::Chat, &[], "poyraz");
+            }
+            for _ in 0..2_000 {
+                let prev = [format!("k{}", name(n)), format!("k{}", name(n + 1))];
+                p.record_word(AppCategory::Chat, &prev, &format!("k{}", name(n + 2)));
+                n += 1;
+            }
+            p.start_new_session();
+        }
+        assert!(
+            p.is_persisted_word(AppCategory::Chat, "poyraz"),
+            "word seen in sessions 1, 3, and 5 must promote even with 2,000 new words/session"
+        );
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "heavy writer loop took {:?} (expected < 5s)",
+            started.elapsed()
+        );
     }
 }
