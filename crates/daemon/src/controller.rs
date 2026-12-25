@@ -2201,10 +2201,10 @@ mod tests {
         events: VecDeque<EditAction>,
         focus: FocusState,
         caret: CaretContext,
+        reading_allowed: Option<bool>,
         injections: Vec<InjectionCall>,
         cut_short: bool,
         undo_key_deletes: bool,
-        reading_allowed: Option<bool>,
         hwkb_enabled: bool,
     }
 
@@ -2236,10 +2236,10 @@ mod tests {
                     window_title: "Notlar - Notepad".into(),
                     is_chromium_or_electron: false,
                 },
+                reading_allowed: None,
                 injections: Vec::new(),
                 cut_short: false,
                 undo_key_deletes: false,
-                reading_allowed: None,
                 hwkb_enabled: false,
             }
         }
@@ -2256,6 +2256,10 @@ mod tests {
 
         fn query_caret(&self) -> Result<CaretContext, CoreError> {
             Ok(self.caret.clone())
+        }
+
+        fn set_reading_allowed(&mut self, allowed: bool) {
+            self.reading_allowed = Some(allowed);
         }
 
         fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
@@ -2283,10 +2287,6 @@ mod tests {
 
         fn undo_key_deletes(&self) -> bool {
             self.undo_key_deletes
-        }
-
-        fn set_reading_allowed(&mut self, allowed: bool) {
-            self.reading_allowed = Some(allowed);
         }
 
         fn is_hwkb_text_prediction_enabled(&self) -> bool {
