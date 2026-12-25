@@ -4,6 +4,8 @@
 pub mod common_words;
 pub mod error;
 pub mod input_state;
+pub mod keys;
+pub mod policy;
 pub mod tr_unicode;
 pub mod traits;
 pub mod snippet;

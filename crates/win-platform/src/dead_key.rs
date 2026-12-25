@@ -5,7 +5,7 @@
 //! local dead-key state machine for Turkish circumflex (`^` -> `â/Â/î/Î/û/Û`) and common
 //! Latin diacritics.
 
-use core_types::Modifiers;
+pub use core_types::keys::ModifierState;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyboardLayout, ToUnicodeEx, HKL, VK_CAPITAL, VK_CONTROL, VK_LCONTROL, VK_LMENU,
     VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
@@ -14,89 +14,47 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 /// Flag `0x04` for `ToUnicodeEx` (Windows 10 1607+): do not modify kernel keyboard state.
 pub const TO_UNICODE_NO_STATE_CHANGE: u32 = 0x04;
 
-/// Detailed keyboard modifier snapshot tracked lock-free by the keyboard hook.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ModifierState {
-    pub lshift: bool,
-    pub rshift: bool,
-    pub lctrl: bool,
-    pub rctrl: bool,
-    pub lalt: bool,
-    pub ralt: bool,
-    pub lwin: bool,
-    pub rwin: bool,
-    pub caps_lock: bool,
-}
+/// Synthesizes a 256-byte Win32 `key_state` array suitable for `ToUnicodeEx`.
+///
+/// High bit (`0x80`) indicates a key is currently pressed; low bit (`0x01`) indicates a
+/// toggled state (e.g. Caps Lock). When `ralt` is pressed without `lctrl`, `VK_CONTROL`
+/// and `VK_MENU` are both set to emulate standard Windows `AltGr` translation.
+pub fn synthesize_key_state(held: &ModifierState) -> [u8; 256] {
+    let mut state = [0u8; 256];
+    const DOWN: u8 = 0x80;
+    const TOGGLED: u8 = 0x01;
 
-impl ModifierState {
-    /// Converts this detailed snapshot into the shared [`Modifiers`] contract.
-    ///
-    /// On Windows Turkish Q/F layouts, `AltGr` is reported as `LCtrl + RAlt` (or `RAlt`
-    /// alone on some remappers).
-    #[inline]
-    pub fn to_modifiers(&self) -> Modifiers {
-        let alt_gr = (self.lctrl && self.ralt) || self.ralt;
-        let shift = self.lshift || self.rshift;
-        // When AltGr is held, Windows synthesizes LCtrl alongside RAlt; treat that as AltGr
-        // rather than a command Ctrl shortcut unless RCtrl is also pressed.
-        let ctrl = if self.lctrl && self.ralt && !self.rctrl {
-            false
-        } else {
-            self.lctrl || self.rctrl
-        };
-        let alt = self.lalt || (self.ralt && !alt_gr);
-        let win = self.lwin || self.rwin;
-        Modifiers {
-            shift,
-            ctrl,
-            alt,
-            alt_gr,
-            win,
-        }
+    if held.lshift {
+        state[VK_LSHIFT.0 as usize] = DOWN;
+        state[VK_SHIFT.0 as usize] = DOWN;
     }
-
-    /// Synthesizes a 256-byte Win32 `key_state` array suitable for `ToUnicodeEx`.
-    ///
-    /// High bit (`0x80`) indicates a key is currently pressed; low bit (`0x01`) indicates a
-    /// toggled state (e.g. Caps Lock). When `ralt` is pressed without `lctrl`, `VK_CONTROL`
-    /// and `VK_MENU` are both set to emulate standard Windows `AltGr` translation.
-    pub fn synthesize_key_state(&self) -> [u8; 256] {
-        let mut state = [0u8; 256];
-        const DOWN: u8 = 0x80;
-        const TOGGLED: u8 = 0x01;
-
-        if self.lshift {
-            state[VK_LSHIFT.0 as usize] = DOWN;
-            state[VK_SHIFT.0 as usize] = DOWN;
-        }
-        if self.rshift {
-            state[VK_RSHIFT.0 as usize] = DOWN;
-            state[VK_SHIFT.0 as usize] = DOWN;
-        }
-        if self.lctrl {
-            state[VK_LCONTROL.0 as usize] = DOWN;
-            state[VK_CONTROL.0 as usize] = DOWN;
-        }
-        if self.rctrl {
-            state[VK_RCONTROL.0 as usize] = DOWN;
-            state[VK_CONTROL.0 as usize] = DOWN;
-        }
-        if self.lalt {
-            state[VK_LMENU.0 as usize] = DOWN;
-            state[VK_MENU.0 as usize] = DOWN;
-        }
-        if self.ralt {
-            state[VK_RMENU.0 as usize] = DOWN;
-            state[VK_MENU.0 as usize] = DOWN;
-            // Windows AltGr is represented as LCtrl + RAlt in ToUnicodeEx state tables.
-            state[VK_LCONTROL.0 as usize] = DOWN;
-            state[VK_CONTROL.0 as usize] = DOWN;
-        }
-        if self.caps_lock {
-            state[VK_CAPITAL.0 as usize] = TOGGLED;
-        }
-        state
+    if held.rshift {
+        state[VK_RSHIFT.0 as usize] = DOWN;
+        state[VK_SHIFT.0 as usize] = DOWN;
     }
+    if held.lctrl {
+        state[VK_LCONTROL.0 as usize] = DOWN;
+        state[VK_CONTROL.0 as usize] = DOWN;
+    }
+    if held.rctrl {
+        state[VK_RCONTROL.0 as usize] = DOWN;
+        state[VK_CONTROL.0 as usize] = DOWN;
+    }
+    if held.lalt {
+        state[VK_LMENU.0 as usize] = DOWN;
+        state[VK_MENU.0 as usize] = DOWN;
+    }
+    if held.ralt {
+        state[VK_RMENU.0 as usize] = DOWN;
+        state[VK_MENU.0 as usize] = DOWN;
+        // Windows AltGr is represented as LCtrl + RAlt in ToUnicodeEx state tables.
+        state[VK_LCONTROL.0 as usize] = DOWN;
+        state[VK_CONTROL.0 as usize] = DOWN;
+    }
+    if held.caps_lock {
+        state[VK_CAPITAL.0 as usize] = TOGGLED;
+    }
+    state
 }
 
 /// Output produced by feeding a key event into [`DeadKeyDecoder`].
@@ -145,7 +103,7 @@ impl DeadKeyDecoder {
         modifiers: &ModifierState,
         foreground_thread_id: u32,
     ) -> DeadKeyOutcome {
-        let key_state = modifiers.synthesize_key_state();
+        let key_state = synthesize_key_state(modifiers);
         let hkl: HKL = unsafe { GetKeyboardLayout(foreground_thread_id) };
         let mut utf16_buf = [0u16; 8];
 
@@ -456,7 +414,7 @@ mod tests {
         assert!(!mods.ctrl);
         assert!(!mods.alt);
 
-        let key_state = m.synthesize_key_state();
+        let key_state = synthesize_key_state(&m);
         assert_eq!(key_state[VK_LCONTROL.0 as usize], 0x80);
         assert_eq!(key_state[VK_CONTROL.0 as usize], 0x80);
         assert_eq!(key_state[VK_RMENU.0 as usize], 0x80);

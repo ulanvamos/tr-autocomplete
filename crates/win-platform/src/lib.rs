@@ -2,6 +2,8 @@
 //! decoder, 2-stage fail-closed UIA focus gate & caret coordinates, `SendInput` Unicode injection,
 //! and `MockPlatformAdapter`).
 
+#![cfg(windows)]
+
 pub mod dead_key;
 pub mod hook;
 pub mod inject;
@@ -14,7 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use core_types::{is_apostrophe, CaretContext, CoreError, EditAction, FocusState, PlatformAdapter};
+use core_types::keys::emit_decoded_text_actions;
+use core_types::{CaretContext, CoreError, EditAction, FocusState, PlatformAdapter};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL,
     VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RCONTROL, VK_RETURN,
@@ -255,39 +258,6 @@ impl WinPlatformAdapter {
                 emit_decoded_text_actions(&text, timestamp_ms, &mut self.pending_actions);
             }
         }
-    }
-}
-
-/// Splits decoded UTF-8 text into [`EditAction::InsertText`] and [`EditAction::WordBoundary`]
-/// actions so word-internal Turkish characters & apostrophes stay contiguous while punctuation
-/// and whitespace emit explicit word boundaries.
-fn emit_decoded_text_actions(
-    text: &str,
-    timestamp_ms: u64,
-    out: &mut VecDeque<EditAction>,
-) {
-    let mut word_chunk = String::new();
-    for ch in text.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        if ch.is_alphanumeric() || is_apostrophe(ch) {
-            word_chunk.push(ch);
-        } else {
-            if !word_chunk.is_empty() {
-                out.push_back(EditAction::InsertText {
-                    text: std::mem::take(&mut word_chunk),
-                    timestamp_ms,
-                });
-            }
-            out.push_back(EditAction::WordBoundary { ch, timestamp_ms });
-        }
-    }
-    if !word_chunk.is_empty() {
-        out.push_back(EditAction::InsertText {
-            text: word_chunk,
-            timestamp_ms,
-        });
     }
 }
 

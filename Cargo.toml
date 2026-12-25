@@ -4,6 +4,7 @@ members = [
     "crates/core-types",
     "crates/model-format",
     "crates/win-platform",
+    "crates/mac-platform",
     "crates/nlp-engine",
     "crates/style-profile",
     "crates/overlay-ui",
@@ -65,10 +66,22 @@ windows = { version = "0.58", features = [
 windows-core = "0.58"
 webview2-com = "0.34"
 
+# macOS
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-web-kit = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
+libc = "0.2"
+chacha20poly1305 = "0.10"
+security-framework = "3"
+
 # Internal workspace crates
 core-types = { path = "crates/core-types" }
 model-format = { path = "crates/model-format" }
 win-platform = { path = "crates/win-platform" }
+mac-platform = { path = "crates/mac-platform" }
 nlp-engine = { path = "crates/nlp-engine" }
 style-profile = { path = "crates/style-profile" }
 overlay-ui = { path = "crates/overlay-ui" }
