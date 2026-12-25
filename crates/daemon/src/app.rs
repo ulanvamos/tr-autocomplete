@@ -1510,7 +1510,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                     .list();
                                 let tier15_mem = controller
                                     .builtin_provider()
-                                    .map(|b| b.memory_snapshot());
+                                    .map(|b| crate::word_memory::export(b));
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "stil_profili": style,
                                     "tier15_kelime_hafizasi": tier15_mem,
