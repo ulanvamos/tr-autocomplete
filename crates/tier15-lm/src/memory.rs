@@ -9,7 +9,7 @@
 //!   plaintext — only salted 128-bit hashes track cross-restart session counts inside the blob.
 
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
@@ -77,6 +77,11 @@ impl WordEntry {
         {
             self.prev_words[min_i] = (prev_low, 1);
         }
+    }
+
+    /// How often the word followed `prev`.
+    fn hits_after(&self, prev: &str) -> u32 {
+        self.prev_words.iter().find(|(w, _)| w == prev).map_or(0, |(_, hits)| *hits)
     }
 
     fn quality(&self, current_session: u64) -> f32 {
@@ -189,45 +194,26 @@ pub struct WordMemorySnapshot {
     pub session: Vec<WordMemorySummaryItem>,
 }
 
-/// Flat entry stored in [`SearchIndex`], sorted by `lower` for `O(log N)` prefix lookup.
-#[derive(Debug, Clone)]
-struct FlatEntry {
-    lower: String,
-    word: String,
-    app_tag: u8,
-    promoted: bool,
-    pinned: bool,
-    count: u32,
-    char_len: u16,
-    quality: f32,
-    prev_words: Vec<(String, u32)>,
-}
-
-/// Precomputed read-only search index rebuilt lazily only after writes (amortized O(1) queries).
-#[derive(Debug, Default)]
-struct SearchIndex {
-    valid: bool,
-    /// Sorted by `(lower, app_tag)` so `query_prefix` uses `O(log N)` `partition_point`.
-    entries: Vec<FlatEntry>,
-    /// Inverted index `prev_lower -> [(entry_idx, hits)]` for promoted/pinned entries with `hits >= 2`.
-    prev_index: HashMap<String, Vec<(usize, u32)>>,
-}
+/// The lowercased word and the kind of app. Maps with it are sorted, so words with the same
+/// beginning stand together.
+type WordKey = (String, u8);
 
 #[derive(Debug)]
 struct MemoryState {
     salt: [u8; 16],
     current_session: u64,
-    promoted: HashMap<(u8, String), WordEntry>,
+    promoted: BTreeMap<WordKey, WordEntry>,
     /// Volatile RAM-only staging entries for the current session (never persisted in plaintext).
-    staging: HashMap<(u8, String), WordEntry>,
+    staging: BTreeMap<WordKey, WordEntry>,
     /// Salted 128-bit hashes persisted inside the DPAPI blob so 3-session promotion survives restarts.
     staging_hashes: HashMap<[u8; 16], SessionTracker>,
     /// Rejections persisted by salted hash (for base-LM words not promoted into `promoted`).
     persisted_rejects: HashMap<[u8; 16], (u32, u64)>,
     /// Volatile plaintext lookup of rejected words from the current session.
-    session_rejects: HashMap<(u8, String), u32>,
-    /// Lazily rebuilt flat search index for microsecond-scale queries.
-    index: SearchIndex,
+    session_rejects: HashMap<WordKey, u32>,
+    /// Promoted words by the word they followed at least twice. Kept up while typing; an entry may
+    /// be outdated, so what it points to is checked again.
+    followers: HashMap<String, BTreeSet<WordKey>>,
 }
 
 impl MemoryState {
@@ -235,22 +221,52 @@ impl MemoryState {
         Self {
             salt: generate_salt(),
             current_session: 1,
-            promoted: HashMap::new(),
-            staging: HashMap::new(),
+            promoted: BTreeMap::new(),
+            staging: BTreeMap::new(),
             staging_hashes: HashMap::new(),
             persisted_rejects: HashMap::new(),
             session_rejects: HashMap::new(),
-            index: SearchIndex::default(),
+            followers: HashMap::new(),
         }
     }
 
-    #[inline]
-    fn invalidate_index(&mut self) {
-        self.index.valid = false;
+    /// Notes which words the promoted word `key` has followed.
+    fn index_followers(&mut self, key: &WordKey) {
+        let Some(entry) = self.promoted.get(key) else {
+            return;
+        };
+        for (prev, _) in entry.prev_words.iter().filter(|(_, hits)| *hits >= 2) {
+            match self.followers.get_mut(prev) {
+                Some(words) if words.contains(key) => {}
+                Some(words) => _ = words.insert(key.clone()),
+                None => _ = self.followers.insert(prev.clone(), BTreeSet::from([key.clone()])),
+            }
+        }
+    }
+
+    /// Starts the index over, after words were removed.
+    fn reindex(&mut self) {
+        self.followers.clear();
+        let keys: Vec<WordKey> = self.promoted.keys().cloned().collect();
+        for key in &keys {
+            self.index_followers(key);
+        }
+    }
+
+    fn limit_promoted(&mut self) {
+        let surplus = surplus(self.promoted.iter(), MAX_PROMOTED_ENTRIES, |e| {
+            (e.pinned, e.last_session, e.count + e.accepted * 2)
+        });
+        if !surplus.is_empty() {
+            for key in surplus {
+                self.promoted.remove(&key);
+            }
+            self.reindex();
+        }
     }
 
     /// Takes one rejection of a word back. Returns `true` if there was one.
-    fn forgive(&mut self, key: &(u8, String), hash_key: &[u8; 16]) -> bool {
+    fn forgive(&mut self, key: &WordKey, hash_key: &[u8; 16]) -> bool {
         let mut changed = false;
         if let Some(count) = self.session_rejects.get_mut(key) {
             *count = count.saturating_sub(1);
@@ -272,57 +288,7 @@ impl MemoryState {
                 changed = true;
             }
         }
-        if changed {
-            self.invalidate_index();
-        }
         changed
-    }
-
-    fn rebuild_index(&mut self) {
-        let mut entries: Vec<FlatEntry> =
-            Vec::with_capacity(self.promoted.len() + self.staging.len());
-        let cur_session = self.current_session;
-
-        for (is_promoted, entry) in self
-            .promoted
-            .values()
-            .map(|e| (true, e))
-            .chain(self.staging.values().map(|e| (false, e)))
-        {
-            if entry.is_heavily_rejected() {
-                continue;
-            }
-            entries.push(FlatEntry {
-                lower: entry.lower.clone(),
-                word: entry.word.clone(),
-                app_tag: entry.app_tag,
-                promoted: is_promoted,
-                pinned: entry.pinned,
-                count: entry.count,
-                char_len: entry.lower.chars().count().min(u16::MAX as usize) as u16,
-                quality: entry.quality(cur_session),
-                prev_words: entry.prev_words.clone(),
-            });
-        }
-        entries.sort_by(|a, b| a.lower.cmp(&b.lower).then(a.app_tag.cmp(&b.app_tag)));
-
-        let mut prev_index: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
-        for (idx, entry) in entries.iter().enumerate() {
-            if !entry.promoted && !entry.pinned {
-                continue;
-            }
-            for (prev, hits) in &entry.prev_words {
-                if *hits >= 2 {
-                    prev_index.entry(prev.clone()).or_default().push((idx, *hits));
-                }
-            }
-        }
-
-        self.index = SearchIndex {
-            valid: true,
-            entries,
-            prev_index,
-        };
     }
 }
 
@@ -383,7 +349,6 @@ impl WordMemory {
             return 1;
         };
         guard.current_session = guard.current_session.saturating_add(1).max(1);
-        guard.invalidate_index();
         self.dirty.store(true, Ordering::Release);
         guard.current_session
     }
@@ -454,7 +419,7 @@ impl WordMemory {
             if e.rejected > 0 {
                 any_rejects = true;
             }
-            guard.promoted.insert((e.app_tag, e.lower.clone()), e);
+            guard.promoted.insert((e.lower.clone(), e.app_tag), e);
         }
         guard.staging.clear();
         guard.session_rejects.clear();
@@ -464,7 +429,7 @@ impl WordMemory {
             .into_iter()
             .map(|(k, c, s)| (k, (c, s)))
             .collect();
-        guard.invalidate_index();
+        guard.reindex();
         self.has_rejections.store(any_rejects, Ordering::Release);
         self.dirty.store(false, Ordering::Release);
         Ok(())
@@ -487,7 +452,7 @@ impl WordMemory {
             return false;
         };
         let session = guard.current_session;
-        let key = (app_tag, lower.clone());
+        let key = (lower.clone(), app_tag);
         let hash_key = keyed_hash(&guard.salt, app_tag, &lower);
         if accepted && guard.forgive(&key, &hash_key) {
             self.dirty.store(true, Ordering::Release);
@@ -506,7 +471,7 @@ impl WordMemory {
                 entry.word = clean_word;
             }
             entry.add_prev_word(prev_word);
-            guard.invalidate_index();
+            guard.index_followers(&key);
             self.dirty.store(true, Ordering::Release);
             return true;
         }
@@ -543,26 +508,30 @@ impl WordMemory {
                 if let Some((r, _)) = guard.persisted_rejects.remove(&hash_key) {
                     promoted_entry.rejected = promoted_entry.rejected.max(r);
                 }
-                guard.promoted.insert(key, promoted_entry);
-                prune_map(&mut guard.promoted, MAX_PROMOTED_ENTRIES, |e| {
-                    (e.pinned, e.last_session, e.count + e.accepted * 2)
-                });
+                guard.promoted.insert(key.clone(), promoted_entry);
+                guard.index_followers(&key);
+                guard.limit_promoted();
             }
         } else {
             guard.staging_hashes.insert(hash_key, tracker);
-            prune_map(&mut guard.staging_hashes, MAX_STAGING_HASHES, |t| {
+            let old = surplus(guard.staging_hashes.iter(), MAX_STAGING_HASHES, |t| {
                 (
                     false,
                     t.seen_len as u64,
                     t.last_session.min(u32::MAX as u64) as u32,
                 )
             });
-            prune_map(&mut guard.staging, MAX_STAGING_ENTRIES, |e| {
+            for key in old {
+                guard.staging_hashes.remove(&key);
+            }
+            let old = surplus(guard.staging.iter(), MAX_STAGING_ENTRIES, |e| {
                 (false, e.last_session, e.count)
             });
+            for key in old {
+                guard.staging.remove(&key);
+            }
         }
 
-        guard.invalidate_index();
         self.dirty.store(true, Ordering::Release);
         true
     }
@@ -577,7 +546,7 @@ impl WordMemory {
             .write()
             .map_err(|_| "Kelime hafızası kilitlenemedi".to_string())?;
         let session = guard.current_session;
-        let key = (app_tag, lower.clone());
+        let key = (lower.clone(), app_tag);
         let hash_key = keyed_hash(&guard.salt, app_tag, &lower);
 
         guard.staging_hashes.remove(&hash_key);
@@ -585,7 +554,7 @@ impl WordMemory {
         guard.session_rejects.remove(&key);
         let staged = guard.staging.remove(&key);
 
-        let entry = guard.promoted.entry(key).or_insert_with(|| {
+        let entry = guard.promoted.entry(key.clone()).or_insert_with(|| {
             staged.map_or_else(
                 || WordEntry {
                     word: clean_word.clone(),
@@ -610,11 +579,9 @@ impl WordMemory {
         entry.rejected = 0;
         entry.last_session = session;
         entry.count = entry.count.max(1);
-        prune_map(&mut guard.promoted, MAX_PROMOTED_ENTRIES, |e| {
-            (e.pinned, e.last_session, e.count + e.accepted * 2)
-        });
+        guard.index_followers(&key);
+        guard.limit_promoted();
 
-        guard.invalidate_index();
         self.dirty.store(true, Ordering::Release);
         Ok(clean_word)
     }
@@ -627,11 +594,10 @@ impl WordMemory {
             return;
         };
         let session = guard.current_session;
-        let key = (app_tag, lower.clone());
+        let key = (lower.clone(), app_tag);
         if let Some(entry) = guard.promoted.get_mut(&key) {
             entry.rejected = entry.rejected.saturating_add(1);
             entry.last_session = session;
-            guard.invalidate_index();
             self.has_rejections.store(true, Ordering::Release);
             self.dirty.store(true, Ordering::Release);
             return;
@@ -645,10 +611,12 @@ impl WordMemory {
         let p = guard.persisted_rejects.entry(hash_key).or_insert((0, session));
         p.0 = p.0.saturating_add(1);
         p.1 = session;
-        prune_map(&mut guard.persisted_rejects, MAX_REJECT_ENTRIES, |&(c, s)| {
+        let old = surplus(guard.persisted_rejects.iter(), MAX_REJECT_ENTRIES, |&(c, s)| {
             (false, s, c)
         });
-        guard.invalidate_index();
+        for key in old {
+            guard.persisted_rejects.remove(&key);
+        }
         self.has_rejections.store(true, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
     }
@@ -662,7 +630,7 @@ impl WordMemory {
         let Ok(mut guard) = self.state.write() else {
             return;
         };
-        let key = (app_tag, lower.clone());
+        let key = (lower.clone(), app_tag);
         let hash_key = keyed_hash(&guard.salt, app_tag, &lower);
         if let Some(entry) = guard.staging.get_mut(&key) {
             if entry.count <= 1 {
@@ -680,12 +648,10 @@ impl WordMemory {
                     t.count = t.count.saturating_sub(1);
                 }
             }
-            guard.invalidate_index();
             self.dirty.store(true, Ordering::Release);
         } else if let Some(entry) = guard.promoted.get_mut(&key) {
             if !entry.pinned && entry.count > 1 {
                 entry.count -= 1;
-                guard.invalidate_index();
                 self.dirty.store(true, Ordering::Release);
             }
         }
@@ -702,13 +668,13 @@ impl WordMemory {
         };
         let mut removed = false;
         let before = guard.promoted.len();
-        guard.promoted.retain(|(_, w), _| w != &lower);
+        guard.promoted.retain(|(w, _), _| w != &lower);
         removed |= guard.promoted.len() < before;
         let before = guard.staging.len();
-        guard.staging.retain(|(_, w), _| w != &lower);
+        guard.staging.retain(|(w, _), _| w != &lower);
         removed |= guard.staging.len() < before;
         let before = guard.session_rejects.len();
-        guard.session_rejects.retain(|(_, w), _| w != &lower);
+        guard.session_rejects.retain(|(w, _), _| w != &lower);
         removed |= guard.session_rejects.len() < before;
         for entry in guard.promoted.values_mut() {
             let before_prev = entry.prev_words.len();
@@ -727,7 +693,7 @@ impl WordMemory {
             removed |= guard.persisted_rejects.remove(&h).is_some();
         }
         if removed {
-            guard.invalidate_index();
+            guard.reindex();
             self.dirty.store(true, Ordering::Release);
         }
         removed
@@ -740,34 +706,18 @@ impl WordMemory {
         prev_word: Option<&str>,
         limit: usize,
     ) -> MemoryQueryResult {
-        let needs_rebuild = {
-            let Ok(guard) = self.state.read() else {
-                return MemoryQueryResult::default();
-            };
-            if guard.promoted.is_empty()
-                && guard.staging.is_empty()
-                && guard.session_rejects.is_empty()
-            {
-                return MemoryQueryResult::default();
-            }
-            !guard.index.valid
-        };
-        if needs_rebuild {
-            if let Ok(mut wguard) = self.state.write() {
-                if !wguard.index.valid {
-                    wguard.rebuild_index();
-                }
-            }
-        }
-
         let Ok(guard) = self.state.read() else {
             return MemoryQueryResult::default();
         };
+        if guard.promoted.is_empty() && guard.staging.is_empty() && guard.session_rejects.is_empty()
+        {
+            return MemoryQueryResult::default();
+        }
         let prev_lower = prev_word.and_then(|p| sanitize_memory_word(p).map(|(_, l)| l));
 
         let mut rejections: HashMap<String, f32> = HashMap::new();
         if self.has_rejections() {
-            for ((ea, lower), &rej) in &guard.session_rejects {
+            for ((lower, ea), &rej) in &guard.session_rejects {
                 if *ea == app_tag || *ea == 0 {
                     let m = (1.0 / (1.0 + 0.65 * rej as f32)).clamp(0.15, 1.0);
                     rejections
@@ -776,7 +726,7 @@ impl WordMemory {
                         .or_insert(m);
                 }
             }
-            for ((ea, lower), entry) in &guard.promoted {
+            for ((lower, ea), entry) in &guard.promoted {
                 if (*ea == app_tag || *ea == 0) && entry.rejected > 0 {
                     let m = entry.reject_multiplier();
                     if m < 1.0 {
@@ -790,10 +740,10 @@ impl WordMemory {
         }
 
         if typed_lower.is_empty() {
-            self.query_next_word(&guard.index, app_tag, prev_lower.as_deref(), limit, rejections)
+            self.query_next_word(&guard, app_tag, prev_lower.as_deref(), limit, rejections)
         } else {
             self.query_prefix(
-                &guard.index,
+                &guard,
                 app_tag,
                 typed_lower,
                 prev_lower.as_deref(),
@@ -807,10 +757,10 @@ impl WordMemory {
         let Ok(guard) = self.state.read() else {
             return 1.0;
         };
-        if let Some(e) = guard.promoted.get(&(app_tag, lower.to_string())) {
+        if let Some(e) = guard.promoted.get(&(lower.to_string(), app_tag)) {
             return e.reject_multiplier();
         }
-        if let Some(&r) = guard.session_rejects.get(&(app_tag, lower.to_string())) {
+        if let Some(&r) = guard.session_rejects.get(&(lower.to_string(), app_tag)) {
             return (1.0 / (1.0 + 0.65 * r as f32)).clamp(0.15, 1.0);
         }
         if !guard.persisted_rejects.is_empty() {
@@ -824,7 +774,7 @@ impl WordMemory {
 
     fn query_next_word(
         &self,
-        index: &SearchIndex,
+        state: &MemoryState,
         app_tag: u8,
         prev_lower: Option<&str>,
         limit: usize,
@@ -837,7 +787,7 @@ impl WordMemory {
                 rejections,
             };
         };
-        let Some(postings) = index.prev_index.get(prev) else {
+        let Some(postings) = state.followers.get(prev) else {
             return MemoryQueryResult {
                 lambda: 0.0,
                 candidates: Vec::new(),
@@ -854,8 +804,11 @@ impl WordMemory {
 
         // Map lower -> (display, score, weight, promoted, count, pinned)
         let mut hits: HashMap<&str, (&str, f32, f32, bool, u32, bool)> = HashMap::new();
-        for &(entry_idx, lex_hits) in postings {
-            let entry = &index.entries[entry_idx];
+        for entry in postings.iter().filter_map(|key| state.promoted.get(key)) {
+            let lex_hits = entry.hits_after(prev);
+            if lex_hits < 2 || entry.is_heavily_rejected() {
+                continue;
+            }
             let score = (MIN_BIGRAM_SCORE + 0.08 * (lex_hits as f32).ln()).min(0.84);
             let app_mul = if entry.app_tag == app_tag {
                 1.0
@@ -864,7 +817,7 @@ impl WordMemory {
             } else {
                 0.68
             };
-            let weight = app_mul * entry.quality;
+            let weight = app_mul * entry.quality(state.current_session);
             hits.entry(entry.lower.as_str())
                 .and_modify(|cur| {
                     if score > cur.1 || (score == cur.1 && entry.app_tag == app_tag) {
@@ -872,7 +825,6 @@ impl WordMemory {
                         cur.1 = score;
                     }
                     cur.2 += weight;
-                    cur.3 |= entry.promoted;
                     cur.4 = cur.4.max(entry.count);
                     cur.5 |= entry.pinned;
                 })
@@ -880,7 +832,7 @@ impl WordMemory {
                     entry.word.as_str(),
                     score,
                     weight,
-                    entry.promoted,
+                    true,
                     entry.count,
                     entry.pinned,
                 ));
@@ -952,9 +904,9 @@ impl WordMemory {
         }
     }
 
-    fn query_prefix(
+    fn query_prefix<'a>(
         &self,
-        index: &SearchIndex,
+        state: &'a MemoryState,
         app_tag: u8,
         typed_lower: &str,
         prev_lower: Option<&str>,
@@ -962,54 +914,41 @@ impl WordMemory {
         rejections: HashMap<String, f32>,
     ) -> MemoryQueryResult {
         let typed_chars = typed_lower.chars().count();
-        if typed_chars < 2 || limit == 0 || index.entries.is_empty() {
+        if typed_chars < 2 || limit == 0 {
             return MemoryQueryResult {
                 lambda: 0.0,
                 candidates: Vec::new(),
                 rejections,
             };
         }
-
-        // O(log N) binary search directly to entries starting with `typed_lower`.
-        let start = index
-            .entries
-            .partition_point(|e| e.lower.as_str() < typed_lower);
-        if start >= index.entries.len() || !index.entries[start].lower.starts_with(typed_lower) {
-            return MemoryQueryResult {
-                lambda: 0.0,
-                candidates: Vec::new(),
-                rejections,
-            };
-        }
+        let from = (typed_lower.to_string(), 0);
+        let same_beginning = |map: &'a BTreeMap<WordKey, WordEntry>| {
+            map.range(from.clone()..)
+                .map(|(_, entry)| entry)
+                .take_while(|entry| entry.lower.starts_with(typed_lower))
+        };
+        let entries = same_beginning(&state.promoted)
+            .map(|e| (true, e))
+            .chain(same_beginning(&state.staging).map(|e| (false, e)));
 
         let prev_is_informative = prev_lower.is_some_and(|p| !is_common_word(p));
 
         // Map lower -> (display, mass, count, promoted, pinned)
         let mut matches: HashMap<&str, (&str, f32, u32, bool, bool)> = HashMap::new();
-        const MAX_PREFIX_SCAN: usize = 64;
-        for entry in index.entries[start..].iter().take(MAX_PREFIX_SCAN) {
-            if !entry.lower.starts_with(typed_lower) {
-                break;
-            }
-            if entry.lower.as_str() == typed_lower {
+        for (promoted, entry) in entries {
+            if entry.lower == typed_lower || entry.is_heavily_rejected() {
                 continue;
             }
-            let lex_hits = prev_lower.map_or(0, |p| {
-                entry
-                    .prev_words
-                    .iter()
-                    .find(|(w, _)| w == p)
-                    .map_or(0, |(_, c)| *c)
-            });
-            let coverage = (typed_chars as f32) / (entry.char_len.max(typed_chars as u16) as f32);
+            let coverage = (typed_chars as f32) / (entry.lower.chars().count() as f32);
             if !entry.pinned {
-                if entry.promoted && (typed_chars < 3 || coverage < 0.45) {
+                if promoted && (typed_chars < 3 || coverage < 0.45) {
                     continue;
                 }
-                if !entry.promoted && (entry.count < 4 || typed_chars < 4 || coverage < 0.50) {
+                if !promoted && (entry.count < 4 || typed_chars < 4 || coverage < 0.50) {
                     continue;
                 }
             }
+            let lex_hits = prev_lower.map_or(0, |p| entry.hits_after(p));
             let app_mul = if entry.app_tag == app_tag {
                 1.0
             } else if entry.app_tag == 0 || entry.pinned {
@@ -1025,7 +964,7 @@ impl WordMemory {
                 };
             let base_mass = if entry.pinned {
                 0.045
-            } else if entry.promoted {
+            } else if promoted {
                 0.028
             } else {
                 0.018
@@ -1033,7 +972,7 @@ impl WordMemory {
             let mass = base_mass
                 * app_mul
                 * ctx_mul
-                * entry.quality.min(3.5)
+                * entry.quality(state.current_session).min(3.5)
                 * (0.65 + 0.70 * coverage);
             matches
                 .entry(entry.lower.as_str())
@@ -1043,14 +982,14 @@ impl WordMemory {
                         cur.1 = mass;
                     }
                     cur.2 = cur.2.max(entry.count);
-                    cur.3 |= entry.promoted;
+                    cur.3 |= promoted;
                     cur.4 |= entry.pinned;
                 })
                 .or_insert((
                     entry.word.as_str(),
                     mass,
                     entry.count,
-                    entry.promoted,
+                    promoted,
                     entry.pinned,
                 ));
         }
@@ -1083,7 +1022,7 @@ impl WordMemory {
         let Ok(guard) = self.state.read() else {
             return WordMemorySnapshot::default();
         };
-        let aggregate = |entries: &HashMap<(u8, String), WordEntry>,
+        let aggregate = |entries: &BTreeMap<WordKey, WordEntry>,
                          promoted_flag: bool|
          -> Vec<WordMemorySummaryItem> {
             let mut by_lower: HashMap<&str, WordMemorySummaryItem> = HashMap::new();
@@ -1207,25 +1146,27 @@ fn keyed_hash(salt: &[u8; 16], app_tag: u8, lower: &str) -> [u8; 16] {
     out
 }
 
-fn prune_map<K, V, F>(map: &mut HashMap<K, V>, max_len: usize, rank_fn: F)
+/// The lowest ranked keys that are too many, none of them pinned (the first part of the rank).
+/// Empty until there are 25% too many, so that not every new word costs a pass over all.
+fn surplus<'a, K, V, F>(
+    items: impl ExactSizeIterator<Item = (&'a K, &'a V)>,
+    max_len: usize,
+    rank_fn: F,
+) -> Vec<K>
 where
-    K: Eq + std::hash::Hash + Clone,
+    K: Clone + 'a,
+    V: 'a,
     F: Fn(&V) -> (bool, u64, u32),
 {
-    // Batch-prune with 25% hysteresis (amortized O(1) instead of sorting on every insert).
-    let high_water = max_len + (max_len / 4).max(32);
-    if map.len() < high_water {
-        return;
+    let len = items.len();
+    if len < max_len + (max_len / 4).max(32) {
+        return Vec::new();
     }
-    let mut victims: Vec<(K, (bool, u64, u32))> =
-        map.iter().map(|(k, v)| (k.clone(), rank_fn(v))).collect();
-    let drop_count = map.len() - max_len;
-    victims.select_nth_unstable_by_key(drop_count, |(_, rank)| *rank);
-    for (k, (pinned, _, _)) in victims.into_iter().take(drop_count) {
-        if !pinned {
-            map.remove(&k);
-        }
-    }
+    let mut ranked: Vec<_> = items.map(|(k, v)| (k, rank_fn(v))).collect();
+    let drop_count = len - max_len;
+    ranked.select_nth_unstable_by_key(drop_count, |(_, rank)| *rank);
+    ranked.truncate(drop_count);
+    ranked.into_iter().filter(|(_, rank)| !rank.0).map(|(k, _)| k.clone()).collect()
 }
 
 #[cfg(test)]
@@ -1378,8 +1319,6 @@ mod tests {
             }
             m.start_new_session();
         }
-        // Warm index once.
-        let _ = m.query(1, "", Some("rapor"), 16);
         let mut next_ms: Vec<f64> = (0..200)
             .map(|_| {
                 let a = std::time::Instant::now();
@@ -1446,5 +1385,44 @@ mod tests {
             mem.observe_word("zorbukale", None, 1, false);
         }
         assert_eq!(mem.snapshot(|_| false).promoted[0].rejected, 1);
+    }
+
+    #[test]
+    fn a_word_added_by_hand_is_found_among_many_neighbours() {
+        let mem = WordMemory::new();
+        for i in 0..70 {
+            let tail: String = [i / 10, i % 10].map(|d| (b'a' + d as u8) as char).iter().collect();
+            mem.pin_word(&format!("karabasan{tail}"), 1).unwrap();
+        }
+        mem.pin_word("Karsuna", 1).unwrap();
+        let found = mem.query(1, "kar", None, 100).candidates;
+        assert!(found.iter().any(|c| c.word == "Karsuna"));
+    }
+
+    #[test]
+    fn typing_with_a_full_memory_stays_fast() {
+        let mem = WordMemory::new();
+        let word = |i: usize| -> String {
+            let tag = (0..4).map(|d| (b'a' + ((i / 10usize.pow(d)) % 10) as u8) as char);
+            format!("kelime{}x", tag.collect::<String>())
+        };
+        for _ in 0..3 {
+            for i in 0..2000 {
+                mem.observe_word(&word(i), Some(&word(i % 50)), 1, false);
+            }
+            mem.start_new_session();
+        }
+        // Every word learned is followed by a question about the next one.
+        let mut took: Vec<_> = (0..200)
+            .map(|i| {
+                let started = std::time::Instant::now();
+                mem.observe_word(&word(i * 7), Some("rapor"), 1, false);
+                std::hint::black_box(mem.query(1, "", Some(&word(3)), 16));
+                started.elapsed()
+            })
+            .collect();
+        took.sort();
+        eprintln!("median {:?}, slowest {:?}", took[100], took[199]);
+        assert!(took[100].as_micros() < 150, "median {:?}", took[100]);
     }
 }
