@@ -216,7 +216,10 @@ pub enum DashboardCommand {
     },
     SelectLlmModel(String),
     SelectRagModel(String),
-    ResetProfile,
+    /// Forgets everything learned from typing.
+    ResetProfile {
+        reply: Sender<Result<(), String>>,
+    },
     NotesUpdated,
     PreviewSuggestion {
         text: String,
@@ -1537,13 +1540,9 @@ fn handle_connection(
             }
         }
         ("POST", "/api/profile/reset") => {
-            let _ = cmd_tx.send(DashboardCommand::ResetProfile);
-            write_response(
-                &mut stream,
-                "200 OK",
-                "application/json; charset=utf-8",
-                r#"{"ok":true}"#,
-            )
+            let (tx, rx) = bounded(1);
+            let _ = cmd_tx.send(DashboardCommand::ResetProfile { reply: tx });
+            write_result(&mut stream, wait_reply(&rx))
         }
         ("GET", "/api/memory/words") => {
             let (tx, rx) = bounded(1);

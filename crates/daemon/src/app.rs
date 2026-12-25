@@ -34,6 +34,7 @@ use win_platform::{AcceptKey, ListOpenKey, WinPlatformAdapter};
 
 use crate::apps::{AppInfo, RecentApps};
 use crate::snippets::SnippetStore;
+use crate::word_memory::{self, WordMemoryFile};
 use crate::config::{
     DaemonConfig, DEFAULT_GEMINI_PAUSE_DELAY_MS, DEFAULT_SEMANTIC_PAUSE_DELAY_MS,
 };
@@ -71,55 +72,30 @@ const IDLE_SESSION_GAP: Duration = Duration::from_secs(30 * 60);
 /// Periodic interval for flushing dirty DPAPI-encrypted memory files to disk.
 const MEMORY_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
-fn tier15_memory_default_path() -> PathBuf {
-    app_data_dir().join("tier15_word_memory.dat")
-}
-
-/// Loads encrypted Tier-1.5 contextual word memory from `path`.
-///
-/// Returns `true` when persistence is safe to write back to `path`, and `false` if an existing
-/// file could not be unlocked (e.g., locked OS keystore / Keychain) so we neither treat it as
-/// corrupt nor overwrite it.
-fn load_tier15_memory(model: &BuiltinProvider, path: &Path) -> bool {
-    match crate::secure_file::read(path) {
-        Ok(None) => true,
-        Ok(Some(crate::secure_file::Stored::Encrypted(bytes))) => {
-            if let Err(err) = model.load_memory_bytes(&bytes) {
-                warn!(error = %err, "Tier-1.5 word memory payload is corrupt; setting aside");
-                let _ = crate::secure_file::set_aside(path);
-            }
-            true
-        }
-        Ok(Some(crate::secure_file::Stored::Plain(_))) => {
-            warn!("Tier-1.5 word memory file is not encrypted; setting aside");
-            let _ = crate::secure_file::set_aside(path);
-            true
-        }
-        Err(err) => {
-            warn!(error = %err, "Tier-1.5 word memory could not be unlocked; leaving file untouched");
-            false
-        }
+/// Forgets all learned words, in memory and on disk. What can be deleted is, even if a part fails.
+fn reset_learned<P, E, S, R>(
+    controller: &mut DaemonController<P, E, S, R>,
+    word_file: &mut Option<WordMemoryFile>,
+) -> Result<(), String>
+where
+    P: PlatformAdapter,
+    E: SuggestionEngine,
+    S: StyleProfileStore,
+    R: OverlayRenderer,
+{
+    let mut errors = Vec::new();
+    if let Err(err) = controller.reset_style_profile() {
+        errors.push(format!("Stil profili: {err}"));
     }
-}
-
-/// Persists dirty Tier-1.5 contextual word memory encrypted via `secure_file` (DPAPI on Windows).
-fn flush_tier15_memory_if_dirty(
-    model: &BuiltinProvider,
-    path: &Path,
-    writable: bool,
-) -> Result<(), String> {
-    if !writable || !model.is_memory_dirty() {
-        return Ok(());
+    let removed = match word_file {
+        Some(file) => file.delete(),
+        // The built-in model is not there, but its file from before may be.
+        None => WordMemoryFile::delete_at(&WordMemoryFile::default_path()),
+    };
+    if let Err(err) = removed {
+        errors.push(format!("Kelime hafızası: {err}"));
     }
-    let bytes = model.export_memory_bytes()?;
-    crate::secure_file::write_encrypted(path, &bytes)?;
-    model.mark_memory_clean();
-    Ok(())
-}
-
-/// Permanently deletes the Tier-1.5 word memory file and any set-aside copies on disk.
-fn remove_tier15_memory_files(path: &Path) -> Result<(), String> {
-    crate::secure_file::remove(path).and(crate::secure_file::remove_set_aside(path))
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
 }
 
 /// Dashboard values that do not come from the controller.
@@ -816,11 +792,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         .with_snippets(snippet_store.shared());
     let snippet_store = Arc::new(Mutex::new(snippet_store));
     let builtin_path = resolve_cli_path(&args.builtin_model);
-    let tier15_memory_path = tier15_memory_default_path();
-    let mut tier15_memory_writable = true;
+    let mut word_file: Option<WordMemoryFile> = None;
     let builtin = match BuiltinProvider::open(&builtin_path, BUILTIN_RULES) {
         Ok(model) => {
-            tier15_memory_writable = load_tier15_memory(&model, &tier15_memory_path);
+            word_file = Some(WordMemoryFile::open(WordMemoryFile::default_path(), &model));
             Some(Arc::new(model))
         }
         Err(err) => {
@@ -1222,13 +1197,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     tray.show_status_dialog(&summary);
                 }
                 TrayCommand::ResetProfile => {
-                    if let Err(err) = controller.reset_style_profile() {
-                        warn!(error = %err, "Failed to reset style profile");
-                    }
-                    if let Err(err) = remove_tier15_memory_files(&tier15_memory_path) {
-                        warn!(error = %err, "Failed to remove Tier-1.5 word memory file");
-                    } else {
-                        tier15_memory_writable = true;
+                    if let Err(err) = reset_learned(&mut controller, &mut word_file) {
+                        warn!(error = %err, "Failed to reset what was learned");
+                        tray.show_note("Yazma stili tam silinemedi", &err);
                     }
                 }
                 TrayCommand::Exit => {
@@ -1442,15 +1413,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         };
                         let _ = reply.send(resp);
                     }
-                    DashboardCommand::ResetProfile => {
-                        if let Err(err) = controller.reset_style_profile() {
-                            warn!(error = %err, "Failed to reset style profile from dashboard");
+                    DashboardCommand::ResetProfile { reply } => {
+                        let result = reset_learned(&mut controller, &mut word_file);
+                        if let Err(ref err) = result {
+                            warn!(error = %err, "Failed to reset what was learned");
                         }
-                        if let Err(err) = remove_tier15_memory_files(&tier15_memory_path) {
-                            warn!(error = %err, "Failed to remove Tier-1.5 word memory file from dashboard");
-                        } else {
-                            tier15_memory_writable = true;
-                        }
+                        let _ = reply.send(result);
                     }
                     DashboardCommand::NotesUpdated => {
                         if let Some(ref rag) = rag_engine {
@@ -1510,7 +1478,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                     .list();
                                 let tier15_mem = controller
                                     .builtin_provider()
-                                    .map(|b| crate::word_memory::export(b));
+                                    .map(|b| word_memory::export(b));
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "stil_profili": style,
                                     "tier15_kelime_hafizasi": tier15_mem,
@@ -1539,6 +1507,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                 serde_json::to_string(&serde_json::json!({
                                     "tier15_active": tier15_active,
                                     "tier15": tier15,
+                                    "problem": word_file.as_ref().and_then(WordMemoryFile::problem),
                                     "style": style,
                                 }))
                                 .map_err(|e| format!("Kelime hafızası hazırlanamadı: {e}"))
@@ -1546,18 +1515,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         let _ = reply.send(res);
                     }
                     DashboardCommand::PinWord { word, reply } => {
-                        let res = match controller.builtin_provider() {
-                            Some(model) => model
-                                .pin_word(&word, core_types::AppCategory::General)
-                                .and_then(|clean| {
-                                    flush_tier15_memory_if_dirty(
-                                        model,
-                                        &tier15_memory_path,
-                                        tier15_memory_writable,
-                                    )?;
-                                    Ok(clean)
-                                }),
-                            None => Err("Yerleşik model hazır değil.".to_string()),
+                        let res = match (controller.builtin_provider(), &word_file) {
+                            (Some(model), Some(file)) => file.add(model, &word),
+                            _ => Err("Yerleşik model hazır değil.".to_string()),
                         };
                         let _ = reply.send(res);
                     }
@@ -1567,12 +1527,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if let Err(e) = controller.style().flush_if_dirty() {
                             err_msg = Some(format!("Stil profili güncellenemedi: {e}"));
                         }
-                        if let Some(model) = controller.builtin_provider() {
-                            if let Err(e) = flush_tier15_memory_if_dirty(
-                                model,
-                                &tier15_memory_path,
-                                tier15_memory_writable,
-                            ) {
+                        if let (Some(model), Some(file)) =
+                            (controller.builtin_provider(), &word_file)
+                        {
+                            if let Err(e) = file.save_forgotten(model) {
                                 err_msg = Some(e);
                             }
                         }
@@ -1583,13 +1541,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     }
                     DashboardCommand::ResetAllData { reply } => {
                         let mut errors: Vec<String> = Vec::new();
-                        if let Err(e) = controller.reset_style_profile() {
-                            errors.push(format!("Stil profili: {e}"));
-                        }
-                        if let Err(e) = remove_tier15_memory_files(&tier15_memory_path) {
-                            errors.push(format!("Kelime hafızası: {e}"));
-                        } else {
-                            tier15_memory_writable = true;
+                        if let Err(e) = reset_learned(&mut controller, &mut word_file) {
+                            errors.push(e);
                         }
                         if let Err(e) = controller.forget_typing_context() {
                             errors.push(format!("Yazma bağlamı: {e}"));
@@ -1758,12 +1711,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             if let Err(err) = controller.style().flush_if_dirty() {
                 warn!(error = %err, "Failed periodic flush of style profile");
             }
-            if let Some(model) = controller.builtin_provider() {
-                if let Err(err) = flush_tier15_memory_if_dirty(
-                    model,
-                    &tier15_memory_path,
-                    tier15_memory_writable,
-                ) {
+            if let (Some(model), Some(file)) = (controller.builtin_provider(), &word_file) {
+                if let Err(err) = file.save(model) {
                     warn!(error = %err, "Failed periodic flush of Tier-1.5 word memory");
                 }
             }
@@ -1876,12 +1825,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     if let Err(err) = controller.style().flush_if_dirty() {
         warn!(error = %err, "Failed to flush style profile on shutdown");
     }
-    if let Some(model) = controller.builtin_provider() {
-        if let Err(err) = flush_tier15_memory_if_dirty(
-            model,
-            &tier15_memory_path,
-            tier15_memory_writable,
-        ) {
+    if let (Some(model), Some(file)) = (controller.builtin_provider(), &word_file) {
+        if let Err(err) = file.save(model) {
             warn!(error = %err, "Failed to flush Tier-1.5 word memory on shutdown");
         }
     }
@@ -2023,44 +1968,5 @@ mod tests {
     #[test]
     fn default_settle_delay_constant_is_150ms() {
         assert_eq!(DEFAULT_SETTLE_DELAY_MS, 150);
-    }
-
-    #[test]
-    fn tier15_memory_persists_encrypted_and_clears_on_remove() {
-        let file = "artifacts/tier15/trflow-30m-q8_0.gguf";
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let Some(model_path) = root.ancestors().map(|d| d.join(file)).find(|p| p.is_file()) else {
-            return;
-        };
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mem_path = dir.path().join("tier15_word_memory.dat");
-
-        {
-            let m1 = BuiltinProvider::open(&model_path, BUILTIN_RULES).expect("model loads");
-            assert!(load_tier15_memory(&m1, &mem_path));
-            m1.pin_word("PoyrazAPI", core_types::AppCategory::Tech).expect("pin");
-            m1.record_word("", None, "GeciciKelime", core_types::AppCategory::Chat);
-            flush_tier15_memory_if_dirty(&m1, &mem_path, true).expect("flush");
-        }
-
-        // Raw file on disk must be DPAPI-encrypted with zero plaintext leakage!
-        let raw = std::fs::read(&mem_path).expect("read encrypted file");
-        assert!(raw.starts_with(b"TRFLOW-DPAPI-1\n"));
-        assert!(!raw.windows(b"PoyrazAPI".len()).any(|w| w == b"PoyrazAPI"));
-        assert!(!raw.windows(b"GeciciKelime".len()).any(|w| w == b"GeciciKelime"));
-
-        // Reload into a fresh model instance: pinned word survives, unpromoted staging does not
-        {
-            let m2 = BuiltinProvider::open(&model_path, BUILTIN_RULES).expect("model loads");
-            assert!(load_tier15_memory(&m2, &mem_path));
-            let snap = m2.memory_snapshot();
-            assert_eq!(snap.promoted_count, 1);
-            assert_eq!(snap.promoted[0].word, "PoyrazAPI");
-            assert_eq!(snap.session_count, 0);
-        }
-
-        // Delete removes file cleanly
-        remove_tier15_memory_files(&mem_path).expect("remove");
-        assert!(!mem_path.exists());
     }
 }
