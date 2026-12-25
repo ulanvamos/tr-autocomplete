@@ -99,12 +99,16 @@ Kendi sisteminizde ölçmek için: `cargo run --release -p semantic-llm --bin ku
 ## Kurulum ve Çalıştırma
 
 ### Hazır Sürüm (Önerilen)
-[Releases](https://github.com/ulanvamos/tr-autocomplete/releases/latest) sayfasından `TRFlow-v<sürüm>-win64.zip` paketini indirip açın ve `TRFlow.exe` dosyasına çift tıklayın (konsol penceresi açılmaz).
+[Releases](https://github.com/ulanvamos/tr-autocomplete/releases/latest) sayfasından `TRFlow-v<sürüm>-Kurulum.exe` dosyasını indirip çalıştırın. Yönetici izni gerekmez, Başlat menüsüne eklenir ve Windows'un uygulama listesinden kaldırılabilir.
+
+Kurmadan kullanmak için `TRFlow-v<sürüm>-win64.zip` paketini yazılabilir bir klasöre açıp `TRFlow.exe` dosyasına çift tıklayın. İki yolda da yeni sürüm çıkınca uygulamanın içindeki düğmeyle güncellenir; indirilen paket SHA-256 ile doğrulanmadan açılmaz.
 
 - Model listesi [catalog/models.json](./catalog/models.json) üzerinden otomatik güncellenir; yeni model/quantization eklendiğinde `.exe` yeniden derlenmez.
 - Kendi bilgisayarınızdaki herhangi bir `.gguf` modelini (LLM veya RAG) Modeller bölümündeki **Dosyadan seç** düğmesiyle doğrudan seçebilirsiniz.
 - Yerel model yerine kendi API anahtarınızı kullanabilirsiniz (**Ayarlar → Kendi API'm**): Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok ve Ollama, LM Studio gibi OpenAI uyumlu her adres. Anahtar şifreli saklanır; tamamlanan cümle seçtiğiniz servise gönderilir.
 - **Hafıza** bölümünde TR Flow'un kaydettiği her şeyi (notlar, hatırlanan cümleler, öğrenilen kelimeler) okuyabilirsiniz; not ve cümleler tek tek silinebilir.
+- **Kısayollar:** Hafıza bölümünde `adres` adıyla bir metin kaydedin, herhangi bir yerde `;adres` yazınca önerilir.
+- **Uygulamaya göre kapatma:** Ayarlar bölümünden veya sistem tepsisi menüsünden TR Flow'u tek bir uygulamada susturabilirsiniz.
 - Yerel AI motoru (`llama-server`) ilk model seçildiğinde **otomatik kurulur**: ekran kartı varsa Vulkan (~37 MB), yoksa CPU sürümü (~24 MB). llama.cpp'nin resmî GitHub sürümünden indirilir, SHA-256 ile doğrulanır ve uygulama yeniden başlatılmadan devreye girer.
 - NVIDIA kartlarda biraz daha düşük gecikme için CUDA derlemesini `./artifacts/llm/llama/` klasörüne kendiniz de koyabilirsiniz; klasörde `llama-server.exe` varsa otomatik kurulum yapılmaz.
 

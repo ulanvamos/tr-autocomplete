@@ -8,7 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
-use core_types::{EditAction, PlatformAdapter, StyleProfileStore, Suggestion, SuggestionSource};
+use core_types::{
+    EditAction, OverlayRenderer, PlatformAdapter, StyleProfileStore, Suggestion, SuggestionEngine,
+    SuggestionSource,
+};
 use nlp_engine::TurkishNlpEngine;
 use overlay_ui::{
     app_category_short_tr, Direct2DOverlayRenderer, DockState, FloatingDockWindow,
@@ -28,6 +31,8 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use win_platform::{AcceptKey, WinPlatformAdapter};
 
+use crate::apps::{AppInfo, RecentApps};
+use crate::snippets::SnippetStore;
 use crate::config::{
     DaemonConfig, DEFAULT_GEMINI_PAUSE_DELAY_MS, DEFAULT_SEMANTIC_PAUSE_DELAY_MS,
 };
@@ -46,12 +51,13 @@ use crate::settings::{
     wait_for_existing_instance_dashboard, write_active_dashboard_url, SingleInstanceGuard,
     UserSettings,
 };
-use crate::update::{UpdateChecker, UpdateStatus};
+use crate::update::{Updater, UpdateStatus};
 use crate::usage::{local_day, UsageStore, UsageSummary};
 use crate::tray::{enable_per_monitor_v2_dpi_awareness, TrayCommand, TrayService};
 
 /// Default AC-power `/completion` timeout (ms) used by the daemon when `--semantic-timeout-ms` is omitted.
-const DAEMON_DEFAULT_SEMANTIC_AC_TIMEOUT_MS: u64 = 150;
+/// Bilge-5B needs about 120 ms for four tokens on a 6 GB laptop GPU once warm, so 150 ms left no room.
+const DAEMON_DEFAULT_SEMANTIC_AC_TIMEOUT_MS: u64 = 250;
 
 /// `/completion` timeout (ms) without a GPU. A CPU answers in about 180-210 ms, so the GPU budget
 /// would throw most suggestions away.
@@ -65,6 +71,7 @@ struct SnapshotExtras {
     usage: UsageSummary,
     update: UpdateStatus,
     cloud: CloudStatus,
+    recent_apps: Vec<AppInfo>,
 }
 
 /// CLI value selector for the suggestion accept shortcut (`--accept-key`).
@@ -198,6 +205,26 @@ pub struct CliArgs {
     /// Disable automatic sentence capture into local RAG memory.
     #[arg(long, default_value_t = false)]
     pub no_auto_rag: bool,
+
+    /// Wait for this process to end before starting (used after an update).
+    #[arg(long, hide = true)]
+    pub after: Option<u32>,
+
+    /// Install the package this program was started from.
+    #[arg(long, hide = true)]
+    pub install: bool,
+
+    /// Remove the installed TR Flow.
+    #[arg(long, hide = true)]
+    pub uninstall: bool,
+
+    /// Second step of `--uninstall`, started from outside the installation folder.
+    #[arg(long, hide = true)]
+    pub finish_uninstall: Option<u32>,
+
+    /// Delete the user's data too, with `--finish-uninstall`.
+    #[arg(long, hide = true)]
+    pub with_data: bool,
 }
 
 fn accept_key_id(key: AcceptKey) -> &'static str {
@@ -246,6 +273,7 @@ fn suggestion_source_label(source: SuggestionSource, semantic_backend_label: &st
         SuggestionSource::Deasciifier => "Deasciify".to_string(),
         SuggestionSource::StyleProfile => "Stil".to_string(),
         SuggestionSource::Semantic => semantic_backend_label.to_string(),
+        SuggestionSource::Snippet => "Kısayol".to_string(),
     }
 }
 
@@ -458,6 +486,40 @@ fn update_cloud_settings(
     Ok(service)
 }
 
+/// Tells the tray which program its "Öneriler (…)" entry switches.
+fn show_last_app(tray: &TrayService, recent: &RecentApps, settings: &UserSettings) {
+    tray.set_last_app(recent.latest().map(|app| {
+        let enabled = !settings.disabled_apps.contains(app);
+        (AppInfo::new(app).name, enabled)
+    }));
+}
+
+/// Switches suggestions on or off for one program and remembers it.
+fn set_app_enabled<P, E, S, R>(
+    controller: &mut DaemonController<P, E, S, R>,
+    settings: &mut UserSettings,
+    tray: &TrayService,
+    recent: &RecentApps,
+    app: &str,
+    enabled: bool,
+) where
+    P: PlatformAdapter,
+    E: SuggestionEngine,
+    S: StyleProfileStore,
+    R: OverlayRenderer,
+{
+    let id = AppInfo::new(app).id;
+    if let Err(err) = controller.set_app_enabled(&id, enabled) {
+        warn!(error = %err, "Failed to switch suggestions for a program");
+    }
+    if enabled {
+        settings.disabled_apps.remove(&id);
+    } else {
+        settings.disabled_apps.insert(id);
+    }
+    show_last_app(tray, recent, settings);
+}
+
 fn semantic_timeouts(args: &CliArgs, server_path: &Path) -> (u64, u64) {
     match args.semantic_timeout_ms {
         Some(ms) => (ms, ms),
@@ -643,13 +705,19 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         semantic_pause_delay_ms,
         ..DaemonConfig::default()
     };
+    for app in &user_settings.disabled_apps {
+        config.set_process_enabled(app, false);
+    }
 
+    let snippet_store = SnippetStore::open(SnippetStore::default_path());
     let mut controller = DaemonController::new(platform, engine, style, renderer, config.clone())
         .with_tab_swallow_flag(tab_swallow_flag)
         .with_style_aware_suggester(|eng, state, app, deasciify, style, limit| {
             eng.suggest_candidates_with_style(state, app, deasciify, Some(style), limit)
         })
-        .with_render_mode_decider(overlay_ui::decide_render_mode);
+        .with_render_mode_decider(overlay_ui::decide_render_mode)
+        .with_snippets(snippet_store.shared());
+    let snippet_store = Arc::new(Mutex::new(snippet_store));
 
     let llm_server_path = resolve_cli_path(&args.llm_server);
     let mut resolved_llm_model = resolve_best_local_llm(&args, &user_settings);
@@ -752,12 +820,17 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let mut last_reload_check = Instant::now();
 
     let mut usage = UsageStore::open(UsageStore::default_path());
-    let update_checker = UpdateChecker::start();
-    let snapshot_extras = |usage: &UsageStore, cloud: &CloudChoice| SnapshotExtras {
+    let updater = Updater::start();
+    crate::install::remember_app_dir();
+    #[cfg(windows)]
+    crate::install::refresh_registration();
+    let snapshot_extras = |usage: &UsageStore, cloud: &CloudChoice, apps: &RecentApps| SnapshotExtras {
         usage: usage.summary(local_day()),
-        update: update_checker.status(),
+        update: updater.status(),
         cloud: cloud.status(),
+        recent_apps: apps.list(),
     };
+    let mut recent_apps = RecentApps::default();
 
     let format_rag_status = |rag_opt: &Option<Arc<TurkishRagEngine>>| -> String {
         match rag_opt {
@@ -847,6 +920,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             usage: extras.usage.clone(),
             update: extras.update.clone(),
             cloud: extras.cloud.clone(),
+            recent_apps: extras.recent_apps.clone(),
+            disabled_apps: settings.disabled_apps.iter().map(|a| AppInfo::new(a)).collect(),
         }
     };
 
@@ -876,9 +951,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             auto_rag_count_of(&notes_store),
             &user_settings,
             &active_model_display,
-            &snapshot_extras(&usage, &cloud),
+            &snapshot_extras(&usage, &cloud, &recent_apps),
         ),
         Arc::clone(&notes_store),
+        Arc::clone(&snippet_store),
         Some(Arc::clone(&model_manager)),
     ) {
         Ok((srv, rx)) => {
@@ -921,8 +997,22 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let poll_timeout = Duration::from_millis(15);
     let mut last_dashboard_sync = Instant::now();
 
+    let mut restart: Option<PathBuf> = None;
+    #[cfg(windows)]
+    let quit_requested = crate::install::listen_for_quit();
+
     'event_loop: loop {
         let mut ui_dirty = false;
+
+        #[cfg(windows)]
+        if quit_requested.load(std::sync::atomic::Ordering::Acquire) {
+            info!("Exit requested by an installation");
+            break 'event_loop;
+        }
+        if let Some(exe) = updater.take_ready() {
+            restart = Some(exe);
+            break 'event_loop;
+        }
 
         while let Ok(cmd) = tray_rx.try_recv() {
             ui_dirty = true;
@@ -939,7 +1029,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             auto_rag_count_of(&notes_store),
                             &user_settings,
                             &active_model_display,
-                            &snapshot_extras(&usage, &cloud),
+                            &snapshot_extras(&usage, &cloud, &recent_apps),
                         ));
                         srv.open_window();
                     }
@@ -976,6 +1066,13 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         .renderer_mut()
                         .set_badge_label(active_accept_key.badge_label());
                     tray.set_accept_key_label(active_accept_key.display_name_tr());
+                }
+                TrayCommand::ToggleLastApp => {
+                    if let Some(app) = recent_apps.latest().map(ToOwned::to_owned) {
+                        let enabled = user_settings.disabled_apps.contains(&app);
+                        set_app_enabled(&mut controller, &mut user_settings, &tray, &recent_apps, &app, enabled);
+                        persist_settings(&user_settings);
+                    }
                 }
                 TrayCommand::ShowStatus => {
                     let summary = format!(
@@ -1122,6 +1219,13 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         user_settings.theme = theme;
                         persist_settings(&user_settings);
                     }
+                    DashboardCommand::InstallUpdate { reply } => {
+                        let _ = reply.send(updater.install());
+                    }
+                    DashboardCommand::SetAppEnabled { app, enabled } => {
+                        set_app_enabled(&mut controller, &mut user_settings, &tray, &recent_apps, &app, enabled);
+                        persist_settings(&user_settings);
+                    }
                     DashboardCommand::DismissOnboarding => {
                         user_settings.onboarding_dismissed = true;
                         persist_settings(&user_settings);
@@ -1237,6 +1341,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "stil_profili": style,
                                     "notlar_ve_yakalanan_cumleler": notes,
+                                    "kisayollar": snippet_store.lock().map(|s| s.list()).unwrap_or_default(),
                                     "kullanim_istatistikleri": usage.export(),
                                     "ayarlar": &user_settings,
                                 }))
@@ -1256,6 +1361,13 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         let cleared = notes_store
                             .lock()
                             .map_err(|_| "Not deposu kilitlenemedi".to_string())
+                            .and_then(|mut s| s.clear_all());
+                        if let Err(e) = cleared {
+                            errors.push(e);
+                        }
+                        let cleared = snippet_store
+                            .lock()
+                            .map_err(|_| "Kısayol deposu kilitlenemedi".to_string())
                             .and_then(|mut s| s.clear_all());
                         if let Err(e) = cleared {
                             errors.push(e);
@@ -1294,6 +1406,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         if let Some(action) = controller.platform_mut().recv_event_timeout(poll_timeout) {
             if auto_rag_enabled
                 && !controller.is_paused()
+                && !controller
+                    .config()
+                    .is_process_disabled(&controller.focus_state().process_name)
                 && controller.focus_state().can_suggest()
             {
                 if let EditAction::WordBoundary { ch, .. } = &action {
@@ -1324,7 +1439,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             }
 
             let started = Instant::now();
-            match controller.handle_action(action) {
+            let handled = controller.handle_action(action);
+            if recent_apps.note(&controller.focus_state().process_name) {
+                show_last_app(&tray, &recent_apps, &user_settings);
+            }
+            match handled {
                 Ok(outcome) => {
                     let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
                     match outcome {
@@ -1333,14 +1452,26 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             ui_dirty = true;
                         }
                         ActionOutcome::Accepted(ref sugg) => {
-                            let saved = sugg.display_text().chars().count();
+                            let snippet = sugg.source() == SuggestionSource::Snippet;
+                            let saved = match sugg {
+                                Suggestion::ReplaceCurrentWord {
+                                    replacement,
+                                    backspaces,
+                                    ..
+                                } if snippet => {
+                                    replacement.chars().count().saturating_sub(*backspaces)
+                                }
+                                _ => sugg.display_text().chars().count(),
+                            };
+                            // Shortcuts often hold an address or a number; they are counted, not listed.
+                            let shown = if snippet { "" } else { sugg.display_text() };
                             if controller.active_suggestion().is_some() {
                                 metrics.record_shown_async();
                             }
                             let src =
                                 suggestion_source_label(sugg.source(), &active_model_display);
                             let cat = app_category_short_tr(controller.focus_state().app_category);
-                            metrics.record_accepted(sugg.display_text(), &src, cat, saved);
+                            metrics.record_accepted(shown, &src, cat, saved);
                             ui_dirty = true;
                         }
                         ActionOutcome::Undone(ref edit) => {
@@ -1452,7 +1583,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     auto_rag_count_of(&notes_store),
                     &user_settings,
                     &active_model_display,
-                    &snapshot_extras(&usage, &cloud),
+                    &snapshot_extras(&usage, &cloud, &recent_apps),
                 ));
                 last_dashboard_sync = Instant::now();
             }
@@ -1467,6 +1598,14 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         warn!(error = %err, "Failed to flush style profile on shutdown");
     }
     tray.shutdown();
+    if let Some(exe) = restart {
+        let started = std::process::Command::new(&exe)
+            .args(["--open-dashboard", "--after", &std::process::id().to_string()])
+            .spawn();
+        if let Err(err) = started {
+            return Err(format!("TR Flow güncellendi ama açılamadı: {err}"));
+        }
+    }
     info!("TR Flow stopped cleanly");
     Ok(())
 }
@@ -1477,6 +1616,29 @@ pub fn run_app(gui_mode: bool) -> ExitCode {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let args = CliArgs::parse();
+    #[cfg(windows)]
+    {
+        let setup = if args.install {
+            Some(crate::install::install())
+        } else if args.uninstall {
+            Some(crate::install::uninstall())
+        } else {
+            args.finish_uninstall
+                .map(|parent| crate::install::finish_uninstall(parent, args.with_data))
+        };
+        if let Some(result) = setup {
+            return match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    crate::install::show_error(&msg);
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        if let Some(pid) = args.after {
+            crate::install::wait_for_exit(pid);
+        }
+    }
     match run_daemon(args, gui_mode) {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {

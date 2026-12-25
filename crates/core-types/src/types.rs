@@ -183,6 +183,8 @@ pub enum SuggestionSource {
     Deasciifier,
     StyleProfile,
     Semantic,
+    /// A text shortcut the user defined.
+    Snippet,
 }
 
 /// Actionable autocomplete suggestion returned by a [`crate::SuggestionEngine`].

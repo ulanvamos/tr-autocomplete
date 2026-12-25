@@ -78,13 +78,14 @@ impl Default for DaemonConfig {
 
 impl DaemonConfig {
     /// Normalizes a process name using Turkish-aware lowercasing and extracts the executable name.
+    /// Both kinds of i are one letter here: Windows reports `WINWORD.EXE` and `winword.exe`.
     pub fn normalize_process_name(process_name: &str) -> String {
         let base = process_name
             .rsplit(['\\', '/'])
             .next()
             .unwrap_or(process_name)
             .trim();
-        tr_to_lowercase(base)
+        tr_to_lowercase(base).replace('ı', "i")
     }
 
     /// Returns `true` if the user has explicitly disabled suggestions for `process_name`.
@@ -136,6 +137,8 @@ mod tests {
     fn process_override_uses_turkish_lowercasing() {
         let mut cfg = DaemonConfig::default();
         assert!(!cfg.is_process_disabled("İletişim.exe"));
+        cfg.set_process_enabled("winword.exe", false);
+        assert!(cfg.is_process_disabled("WINWORD.EXE"));
 
         cfg.set_process_enabled("C:\\Apps\\İletişim.exe", false);
         assert!(cfg.is_process_disabled("iletişim.exe"));

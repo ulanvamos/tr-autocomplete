@@ -1,7 +1,7 @@
 //! Persistent desktop user settings, executable-relative asset resolution,
 //! Windows Start-at-Login registry integration, and single-instance mutex guard.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -42,6 +42,8 @@ pub struct UserSettings {
     pub auto_rag_enabled: bool,
     /// Suggest the next word right after accepting one.
     pub chain_suggestions: bool,
+    /// Lowercase executable names TR Flow stays silent in.
+    pub disabled_apps: BTreeSet<String>,
     /// Dashboard visual theme (`"light"` or `"dark"`).
     pub theme: String,
     /// Whether TR Flow launches minimized automatically on Windows sign-in.
@@ -66,6 +68,7 @@ impl Default for UserSettings {
             inline_ghost_enabled: true,
             auto_rag_enabled: true,
             chain_suggestions: true,
+            disabled_apps: BTreeSet::new(),
             theme: "light".to_string(),
             launch_at_startup: false,
             onboarding_dismissed: false,
@@ -242,6 +245,16 @@ pub fn is_windows_autostart_enabled() -> bool {
 
 /// Enables or disables automatic Windows startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\TRFlow`).
 pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Uygulama yolu okunamadı: {e}"))?;
+    write_autostart(enabled.then_some(exe.as_path()))
+}
+
+/// Makes Windows start the program at `exe` on sign-in.
+pub fn set_autostart_for(exe: &Path) -> Result<(), String> {
+    write_autostart(Some(exe))
+}
+
+fn write_autostart(exe: Option<&Path>) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows::core::w;
@@ -265,9 +278,7 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
             return Err(format!("Windows Run kayıt defteri açılamadı: {open_res:?}"));
         }
 
-        let result = if enabled {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("Uygulama yolu okunamadı: {e}"))?;
+        let result = if let Some(exe) = exe {
             let cmd = format!("\"{}\" --minimized", exe.display());
             let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
             let bytes: &[u8] = unsafe {
@@ -299,7 +310,7 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = enabled;
+        let _ = exe;
         Ok(())
     }
 }
@@ -453,6 +464,7 @@ mod tests {
             selected_rag_file: "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf".to_string(),
             settle_delay_ms: 210,
             chain_suggestions: false,
+            disabled_apps: BTreeSet::from(["chrome.exe".to_string()]),
             dock_visible: false,
             deasciify_enabled: true,
             inline_ghost_enabled: false,

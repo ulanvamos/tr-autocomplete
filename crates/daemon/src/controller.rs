@@ -13,10 +13,11 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use core_types::snippet::{match_snippet, SnippetMap, SnippetMatch};
 use core_types::{
     tr_to_lowercase, AcceptedEdit, AppCategory, CaretContext, CoreError, EditAction, FocusState,
     InputState, NoOpSemanticProvider, OverlayRenderer, PlatformAdapter, RenderCommand, RenderMode,
-    SemanticProvider, StyleProfileStore, Suggestion, SuggestionEngine,
+    SemanticProvider, StyleProfileStore, Suggestion, SuggestionEngine, SuggestionSource,
 };
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use semantic_llm::{
@@ -346,6 +347,7 @@ where
     chain_state: Option<InputState>,
     async_suggestion_shown: bool,
     tab_swallow_ready: Arc<AtomicBool>,
+    snippets: SnippetMap,
 }
 
 impl<P, E, S, R> DaemonController<P, E, S, R>
@@ -382,6 +384,7 @@ where
             last_accepted_meta: None,
             chain_state: None,
             async_suggestion_shown: false,
+            snippets: SnippetMap::default(),
             tab_swallow_ready: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -404,6 +407,18 @@ where
         flag.store(false, Ordering::Release);
         self.tab_swallow_ready = flag;
         self
+    }
+
+    /// Offers the user's text shortcuts (`;adres`).
+    pub fn with_snippets(mut self, snippets: SnippetMap) -> Self {
+        self.snippets = snippets;
+        self
+    }
+
+    fn snippet_match(&self, state: &InputState) -> SnippetMatch {
+        self.snippets
+            .read()
+            .map_or(SnippetMatch::None, |map| match_snippet(state, &map))
     }
 
     /// Attaches a unified Phase-2 [`SemanticBackend`] (Kumru or Gemini) with full shortlist
@@ -730,6 +745,11 @@ where
         }
         let started = Instant::now();
         let state = InputState::from_text(text);
+        match self.snippet_match(&state) {
+            SnippetMatch::Found(s) => return Some((s, started.elapsed().as_secs_f32() * 1000.0)),
+            SnippetMatch::Pending => return None,
+            SnippetMatch::None => {}
+        }
         let app = AppCategory::General;
         let sug = if let Some(suggester) = self.style_suggest_fn {
             suggester(
@@ -879,7 +899,11 @@ where
             EditAction::DismissEscape { .. } => {
                 self.cancel_pending_semantic_requests();
                 self.pending_semantic_pause = false;
-                if let Some(target) = self.active_target_word.take() {
+                let is_snippet = self
+                    .active_suggestion
+                    .as_ref()
+                    .is_some_and(|s| s.source() == SuggestionSource::Snippet);
+                if let Some(target) = self.active_target_word.take().filter(|_| !is_snippet) {
                     if self.refresh_focus_and_check_hard_gate()? && self.focus.can_suggest() {
                         let prev = chain.as_ref().unwrap_or(&self.input_state).previous_words(3);
                         self.style
@@ -1085,7 +1109,8 @@ where
         // Only schedule a pause-triggered LLM query if we have semantic enabled and no cached
         // shortlist already matched the current mid-word prefix.
         let has_cached_hit = self.select_cached_semantic_suggestion().is_some();
-        self.pending_semantic_pause = !has_cached_hit && self.has_semantic_backend();
+        let in_snippet = self.snippet_match(&self.input_state) != SnippetMatch::None;
+        self.pending_semantic_pause = !in_snippet && !has_cached_hit && self.has_semantic_backend();
     }
 
     #[inline]
@@ -1316,7 +1341,15 @@ where
             return Ok(ActionOutcome::Suppressed);
         }
 
-        let Some((suggestion, target_word)) = self.select_best_suggestion() else {
+        let best = match self.snippet_match(&self.input_state) {
+            SnippetMatch::Found(s) => {
+                let target = s.display_text().to_string();
+                Some((s, target))
+            }
+            SnippetMatch::Pending => None,
+            SnippetMatch::None => self.select_best_suggestion(),
+        };
+        let Some((suggestion, target_word)) = best else {
             self.clear_and_hide()?;
             return Ok(ActionOutcome::NoSuggestion);
         };
@@ -1559,6 +1592,13 @@ where
                 };
                 self.input_state.record_accepted(edit);
             }
+        }
+
+        // A shortcut's text says nothing about how the user writes, so nothing is learned from it.
+        if suggestion.source() == SuggestionSource::Snippet {
+            self.last_accepted_meta = None;
+            self.clear_and_hide()?;
+            return Ok(ActionOutcome::Accepted(suggestion));
         }
 
         // Read back from the buffer so phrases and chained words get the right context.
@@ -2287,6 +2327,32 @@ mod tests {
         assert!(provider.0.load(Ordering::Acquire) > 0);
         assert_eq!(ctrl.active_suggestion().unwrap().display_text(), " ler");
         assert_eq!(ctrl.suggestion_shown_at_ms(), Some(300));
+    }
+
+    #[test]
+    fn a_shortcut_is_offered_inserted_undone_and_never_learned() {
+        let map = SnippetMap::default();
+        map.write()
+            .unwrap()
+            .insert("adres".into(), "Atatürk Cad. 12".into());
+        let mut ctrl = make_controller().with_snippets(map);
+        type_text(&mut ctrl, "Buyur ;ad", 1_000);
+        assert_eq!(
+            ctrl.active_suggestion().map(Suggestion::display_text),
+            Some("Atatürk Cad. 12")
+        );
+        let learned = ctrl.style().accepted.len();
+        let out = ctrl
+            .handle_action(EditAction::AcceptTab { timestamp_ms: 2_000 })
+            .unwrap();
+        assert!(matches!(out, ActionOutcome::Accepted(_)));
+        assert_eq!(ctrl.input_state().buffer(), "Buyur Atatürk Cad. 12");
+        assert_eq!(ctrl.style().accepted.len(), learned);
+        assert!(ctrl.active_suggestion().is_none());
+
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 2_100 })
+            .unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "Buyur ;ad");
     }
 
     #[test]

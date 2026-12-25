@@ -1,0 +1,14 @@
+[package]
+name = "setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "TRFlow-Kurulum"
+path = "src/main.rs"
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

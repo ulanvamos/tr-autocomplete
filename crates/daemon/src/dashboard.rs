@@ -23,6 +23,8 @@ use crate::metrics::MetricsSnapshot;
 use crate::models::{pick_local_gguf_dialog, ModelManager, ModelRole};
 use crate::notes::PersonalNotesStore;
 use crate::update::UpdateStatus;
+use crate::apps::AppInfo;
+use crate::snippets::SnippetStore;
 use crate::usage::UsageSummary;
 use semantic_llm::CLOUD_SERVICES;
 
@@ -98,6 +100,10 @@ pub struct DashboardStateSnapshot {
     pub usage: UsageSummary,
     pub update: UpdateStatus,
     pub cloud: CloudStatus,
+    /// Programs TR Flow was used in lately.
+    pub recent_apps: Vec<AppInfo>,
+    /// Programs the user switched TR Flow off for.
+    pub disabled_apps: Vec<AppInfo>,
 }
 
 /// The user's own cloud API as chosen in the settings (never contains a key).
@@ -150,6 +156,8 @@ impl Default for DashboardStateSnapshot {
             usage: UsageSummary::default(),
             update: UpdateStatus::default(),
             cloud: CloudStatus::default(),
+            recent_apps: Vec::new(),
+            disabled_apps: Vec::new(),
         }
     }
 }
@@ -190,6 +198,14 @@ pub enum DashboardCommand {
     SetLaunchAtStartup(bool),
     SetTheme(String),
     DismissOnboarding,
+    /// Downloads and installs the newer version.
+    InstallUpdate {
+        reply: Sender<Result<(), String>>,
+    },
+    SetAppEnabled {
+        app: String,
+        enabled: bool,
+    },
     SelectLlmModel(String),
     SelectRagModel(String),
     ResetProfile,
@@ -274,6 +290,19 @@ struct CreateNoteBody {
     content: String,
 }
 
+#[derive(Deserialize)]
+struct AppEnabledBody {
+    app: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct SnippetBody {
+    key: String,
+    #[serde(default)]
+    text: String,
+}
+
 /// Running local HTTP dashboard server (`127.0.0.1:<port>`).
 pub struct DashboardServer {
     port: u16,
@@ -288,14 +317,16 @@ impl DashboardServer {
     pub fn start(
         initial_state: DashboardStateSnapshot,
         notes: Arc<Mutex<PersonalNotesStore>>,
+        snippets: Arc<Mutex<SnippetStore>>,
     ) -> Result<(Self, Receiver<DashboardCommand>), String> {
-        Self::start_with_models(initial_state, notes, None)
+        Self::start_with_models(initial_state, notes, snippets, None)
     }
 
     /// Starts the local loopback HTTP server with an optional [`ModelManager`] for the Model Hub.
     pub fn start_with_models(
         initial_state: DashboardStateSnapshot,
         notes: Arc<Mutex<PersonalNotesStore>>,
+        snippets: Arc<Mutex<SnippetStore>>,
         models: Option<Arc<ModelManager>>,
     ) -> Result<(Self, Receiver<DashboardCommand>), String> {
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -325,6 +356,7 @@ impl DashboardServer {
                     thread_token,
                     thread_state,
                     notes,
+                    snippets,
                     models,
                     cmd_tx,
                     thread_shutdown,
@@ -618,6 +650,7 @@ fn run_server_loop(
     session_token: Arc<String>,
     shared_state: Arc<Mutex<DashboardStateSnapshot>>,
     notes: Arc<Mutex<PersonalNotesStore>>,
+    snippets: Arc<Mutex<SnippetStore>>,
     models: Option<Arc<ModelManager>>,
     cmd_tx: Sender<DashboardCommand>,
     shutdown: Arc<AtomicBool>,
@@ -645,6 +678,7 @@ fn run_server_loop(
                 let conn_token = Arc::clone(&session_token);
                 let conn_state = Arc::clone(&shared_state);
                 let conn_notes = Arc::clone(&notes);
+                let conn_snippets = Arc::clone(&snippets);
                 let conn_models = models.as_ref().map(Arc::clone);
                 let conn_cmd_tx = cmd_tx.clone();
 
@@ -657,6 +691,7 @@ fn run_server_loop(
                             conn_token.as_str(),
                             &conn_state,
                             &conn_notes,
+                            &conn_snippets,
                             conn_models.as_deref(),
                             &conn_cmd_tx,
                         ) {
@@ -684,6 +719,7 @@ fn handle_connection(
     session_token: &str,
     shared_state: &Arc<Mutex<DashboardStateSnapshot>>,
     notes: &Arc<Mutex<PersonalNotesStore>>,
+    snippets: &Arc<Mutex<SnippetStore>>,
     models: Option<&ModelManager>,
     cmd_tx: &Sender<DashboardCommand>,
 ) -> std::io::Result<()> {
@@ -1350,6 +1386,42 @@ fn handle_connection(
             let _ = cmd_tx.send(DashboardCommand::ResetAllData { reply: tx });
             write_result(&mut stream, wait_reply(&rx))
         }
+        ("POST", "/api/update/install") => {
+            let (tx, rx) = bounded(1);
+            let _ = cmd_tx.send(DashboardCommand::InstallUpdate { reply: tx });
+            write_result(&mut stream, wait_reply(&rx))
+        }
+        ("POST", "/api/apps") => match serde_json::from_str::<AppEnabledBody>(&body_str) {
+            Ok(body) if !body.app.trim().is_empty() => {
+                let _ = cmd_tx.send(DashboardCommand::SetAppEnabled {
+                    app: body.app,
+                    enabled: body.enabled,
+                });
+                write_result(&mut stream, Ok(()))
+            }
+            _ => write_result(&mut stream, Err("Geçersiz istek".to_string())),
+        },
+        ("POST", "/api/snippets/list") => {
+            let list = snippets.lock().map(|s| s.list()).unwrap_or_default();
+            let json = serde_json::json!({ "snippets": list }).to_string();
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
+        }
+        ("POST", "/api/snippets" | "/api/snippets/delete") => {
+            let deleting = path.ends_with("/delete");
+            let res = serde_json::from_str::<SnippetBody>(&body_str)
+                .map_err(|_| "Geçersiz istek".to_string())
+                .and_then(|body| {
+                    let mut store = snippets
+                        .lock()
+                        .map_err(|_| "Kısayol deposu kilitlenemedi".to_string())?;
+                    if deleting {
+                        store.remove(&body.key).map(|_| ())
+                    } else {
+                        store.set(&body.key, &body.text)
+                    }
+                });
+            write_result(&mut stream, res)
+        }
         ("GET", "/api/cloud/services") => {
             let services: Vec<_> = CLOUD_SERVICES
                 .iter()
@@ -1512,6 +1584,10 @@ fn percent_decode(input: &str) -> String {
 mod tests {
     use super::*;
 
+    fn test_snippets(dir: &tempfile::TempDir) -> Arc<Mutex<SnippetStore>> {
+        Arc::new(Mutex::new(SnippetStore::open(dir.path().join("snippets.dat"))))
+    }
+
     fn http_request(port: u16, raw: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream.write_all(raw.as_bytes()).unwrap();
@@ -1528,7 +1604,7 @@ mod tests {
             dir.path().join("notes.json"),
         )));
         let (server, cmd_rx) =
-            DashboardServer::start(DashboardStateSnapshot::default(), Arc::clone(&notes)).unwrap();
+            DashboardServer::start(DashboardStateSnapshot::default(), Arc::clone(&notes), test_snippets(&dir)).unwrap();
         let port = server.port();
         let token = server.session_token().to_string();
         assert_eq!(token.len(), 32);
@@ -1554,6 +1630,26 @@ mod tests {
         );
         let forbidden = http_request(port, &post_no_token);
         assert!(forbidden.starts_with("HTTP/1.1 403 Forbidden"));
+
+        let post = |path: &str, body: &str| {
+            http_request(
+                port,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-TRFlow-Token: {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        assert!(post("/api/snippets", r#"{"key":"adres","text":"Cadde 12"}"#).contains(" 200 "));
+        assert!(post("/api/snippets", r#"{"key":"iki kelime","text":"x"}"#).contains(" 400 "));
+        assert!(post("/api/snippets/list", "{}").contains(r#"{"adres":"Cadde 12"}"#));
+        assert!(post("/api/snippets/delete", r#"{"key":"adres"}"#).contains(" 200 "));
+        assert!(post("/api/snippets/list", "{}").contains(r#""snippets":{}"#));
+        assert!(post("/api/apps", r#"{"app":"chrome.exe","enabled":false}"#).contains(" 200 "));
+        assert!(matches!(
+            cmd_rx.recv_timeout(Duration::from_secs(1)),
+            Ok(DashboardCommand::SetAppEnabled { enabled: false, .. })
+        ));
 
         let del_wrong_token = "DELETE /api/notes/1 HTTP/1.1\r\nHost: localhost\r\nX-TRFlow-Token: wrong\r\n\r\n";
         let forbidden_del = http_request(port, del_wrong_token);
@@ -1607,7 +1703,7 @@ mod tests {
             dir.path().join("notes.dat"),
         )));
         let (server, cmd_rx) =
-            DashboardServer::start(DashboardStateSnapshot::default(), notes).unwrap();
+            DashboardServer::start(DashboardStateSnapshot::default(), notes, test_snippets(&dir)).unwrap();
         let port = server.port();
         let token = server.session_token().to_string();
 
@@ -1677,6 +1773,7 @@ mod tests {
         let (server, cmd_rx) = DashboardServer::start_with_models(
             DashboardStateSnapshot::default(),
             Arc::clone(&notes),
+            test_snippets(&dir),
             Some(Arc::clone(&mgr)),
         )
         .unwrap();

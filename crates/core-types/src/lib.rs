@@ -5,6 +5,7 @@ pub mod error;
 pub mod input_state;
 pub mod tr_unicode;
 pub mod traits;
+pub mod snippet;
 pub mod types;
 
 pub use error::CoreError;

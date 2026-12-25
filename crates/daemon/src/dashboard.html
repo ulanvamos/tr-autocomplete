@@ -170,9 +170,15 @@
     .try { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 26px; font-size: 15px; }
     .try .key { margin-right: 4px; font-size: 15px; }
     .try > span { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; }
+    #coach { align-items: center; justify-content: space-between; gap: 24px; margin-bottom: 18px; padding: 14px 16px 14px 20px; border-radius: 14px; background: var(--card); font: 600 20px/1.35 var(--display); letter-spacing: -0.3px; animation: rise 0.36s var(--out); }
     .foot { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 56px; align-items: end; padding-top: 20px; border-top: 2px solid var(--ink); }
     #saved-line { font: 600 28px/1.25 var(--display); letter-spacing: -0.7px; text-wrap: balance; }
     #saved-line b { font-weight: 700; }
+    /* Two weeks of saved keystrokes as short marker strokes; today is the last one. */
+    #history { display: flex; align-items: flex-end; gap: 5px; height: 34px; margin-top: 8px; }
+    #history i { width: 15px; min-height: 3px; border-radius: 3px 5px 2px 4px; background: color-mix(in oklab, var(--ink) 26%, transparent); transform-origin: 50% 100%; animation: grow 0.5s var(--out) both; animation-delay: calc(var(--i) * 22ms); }
+    #history i.today { background: var(--ink); }
+    @keyframes grow { from { transform: scaleY(0); } }
     #timeline { display: flex; flex-wrap: wrap; gap: 2px 18px; max-height: 62px; margin-top: 4px; overflow: hidden; font-size: 17px; line-height: 1.8; }
     #timeline .empty-state { padding: 0; font-size: 16px; line-height: 1.5; }
 
@@ -194,6 +200,9 @@
     .words { display: flex; flex-wrap: wrap; gap: 3px 18px; padding: 8px 0 18px; font-size: 18px; }
     .words small { color: var(--soft); font-size: 13px; margin-left: 4px; }
     #notes-list h3 { margin-top: 14px; font: 600 19px/1.35 var(--display); }
+
+    #snippet-form { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 8px; width: 100%; margin: 14px 0 2px; }
+    .shortcut { font-weight: 700; }
 
     /* ---------- Models ---------- */
     #tab-models { overflow-y: auto; align-content: start; gap: 12px; }
@@ -247,6 +256,13 @@
     .set:has(:checked) .sw::after { background: var(--mark); transform: translateX(22px); }
     input[type="range"] { width: 170px; accent-color: var(--ink); cursor: pointer; }
 
+    #apps { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    #apps button { display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px; border-radius: 9px; box-shadow: inset 0 0 0 1.5px var(--line); font-weight: 600; transition: background-color 0.2s; }
+    #apps button:hover { background: var(--fill); }
+    #apps button::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--ink); }
+    #apps [aria-pressed="false"] { text-decoration: line-through; text-decoration-thickness: 2px; color: var(--soft); }
+    #apps [aria-pressed="false"]::before { background: none; box-shadow: inset 0 0 0 2px var(--soft); }
+
     .see { position: relative; align-self: stretch; min-height: 380px; padding: 14px 14px 0; border-radius: 18px; background: #17211b; overflow: hidden; }
     .see-win { height: 100%; padding: 14px 20px; border-radius: 10px 10px 0 0; background: var(--card); }
     .see small { display: block; margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1.5px solid var(--line); color: var(--soft); font-size: 14px; }
@@ -282,19 +298,12 @@
     .hw-error-banner { display: none; flex-direction: column; gap: 4px; padding: 12px 16px; border-radius: 12px; background: var(--card); color: var(--danger); }
     .icon-btn { display: grid; place-items: center; flex-shrink: 0; width: 38px; height: 38px; border-radius: 10px; }
     .icon-btn:hover { background: var(--fill); }
-    .choice-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
-    .choice-card { display: flex; flex-direction: column; gap: 13px; padding: 20px; border-radius: 16px; background: var(--card); text-align: left; transition: transform 0.3s var(--out); }
-    .choice-card:hover { transform: translateY(-4px); }
-    .choice-card.recommended { box-shadow: 0 0 0 3px var(--ink); }
-    .choice-title { font: 700 24px/1.2 var(--display); letter-spacing: -0.6px; }
-    .choice-tagline, .choice-specs, .choice-model-role { color: var(--soft); font-size: 14.5px; }
-    .choice-models { display: grid; gap: 7px; padding: 12px 0; border-block: 1.5px solid var(--line); font-size: 15px; }
-    .choice-model-role { display: block; }
-    .choice-model-name { font-weight: 600; }
-    .choice-specs { flex: 1; display: grid; gap: 5px; align-content: start; padding-left: 17px; }
-    .choice-fit { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; margin-bottom: 10px; font-size: 14.5px; }
-    .choice-cta { display: grid; place-items: center; height: 42px; border-radius: 12px; box-shadow: inset 0 0 0 2px var(--ink); font-weight: 600; }
-    .choice-card.recommended .choice-cta { background: var(--ink); color: var(--on-ink); }
+    .best { display: grid; gap: 14px; justify-items: start; }
+    .best p { max-width: 56ch; font-size: 18px; }
+    .others { display: none; }
+    .others.open { display: block; }
+    .others .row { padding: 14px 0; }
+    .others .btn-secondary { min-width: 108px; }
     .legal-text { display: grid; gap: 16px; padding-right: 12px; }
     .legal-text h3 { margin-bottom: 4px; font: 700 18px/1.3 var(--display); }
     .toast { position: fixed; left: 50%; bottom: 26px; z-index: 120; max-width: 80vw; padding: 12px 20px; border-radius: 12px; background: var(--ink); color: var(--on-ink); font-weight: 600; opacity: 0; transform: translate(-50%, 24px); pointer-events: none; transition: opacity 0.2s, transform 0.4s cubic-bezier(0.3, 1.3, 0.5, 1); }
@@ -315,7 +324,7 @@
       header { flex-wrap: wrap; }
       .nav { order: 3; width: 100%; overflow-x: auto; scrollbar-width: none; }
       .view { overflow-y: auto; }
-      #tab-notes, #tab-privacy, #tab-style, .family, .foot, .choice-grid { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+      #tab-notes, #tab-privacy, #tab-style, .family, .foot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
       #tab-notes > .col { min-height: 420px; }
       .see { display: none; }
       .models-top { flex-direction: column; align-items: flex-start; }
@@ -351,7 +360,7 @@
       <button class="nav-item" data-tab="privacy">Gizlilik</button>
     </nav>
     <div class="end">
-      <a id="update-link" class="btn-secondary sm" style="display:none;" target="_blank" rel="noopener"></a>
+      <button id="btn-update" class="btn-secondary sm" style="display:none;"></button>
       <span id="engine-name">Hazırlanıyor…</span>
       <button id="btn-pause" class="btn-primary sm" title="Ctrl + Alt + P her yerde çalışır">Duraklat</button>
       <button id="btn-theme" class="btn-secondary sm square" title="Açık veya koyu tema" aria-label="Açık veya koyu tema">
@@ -370,6 +379,7 @@
         </div>
       </div>
       <div>
+        <div id="coach" role="status" style="display:none;"><span id="coach-text"></span><button id="btn-coach" class="btn-primary sm">Geç</button></div>
         <div class="try" style="margin-bottom:18px;">
           <span>
             <button class="link starter-chip" data-sample="Ekteki raporu bilgilerinize ">Ekteki raporu bilgilerinize</button>
@@ -382,6 +392,7 @@
           <div>
             <p id="saved-line">Bu hafta henüz tuş kazanmadın.</p>
             <p id="saved-more" class="soft"></p>
+            <div id="history" role="img" aria-label="Son iki haftada kazanılan tuşlar"></div>
           </div>
           <div>
             <p class="soft">Son tamamlananlar</p>
@@ -410,7 +421,13 @@
           <button data-mem="notes" class="active">Notların <span id="notes-count">0</span></button>
           <button data-mem="auto">Hatırlanan cümleler <span id="auto-count">0</span></button>
           <button data-mem="words">Öğrenilen kelimeler</button>
+          <button data-mem="snippets">Kısayollar <span id="snippet-count">0</span></button>
         </div>
+        <form id="snippet-form" style="display:none;">
+          <input id="snippet-key" class="field" maxlength="25" spellcheck="false" autocomplete="off" placeholder=";adres" aria-label="Kısayol adı" />
+          <input id="snippet-text" class="field" maxlength="1000" autocomplete="off" placeholder="Yazılacak metin" aria-label="Yazılacak metin" />
+          <button class="btn-primary sm" style="height:38px;">Ekle</button>
+        </form>
         <div class="finder">
           <input id="note-search" class="field" type="search" placeholder="Ara" aria-label="Kayıtlarda ara" />
           <button id="btn-clear-auto" class="btn-danger-quiet" style="display:none;">Hepsini unut</button>
@@ -494,6 +511,11 @@
         <label class="set"><span class="t">Öneriyi satırın içinde <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-ghost" type="checkbox" checked aria-label="Öneriyi satırın içinde göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Ekranın altında durum kapsülünü <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-dock" type="checkbox" checked aria-label="Ekranın altında durum kapsülünü göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Windows açılınca kendiliğinden <span class="verb">başla<span class="neg"><span>ma</span></span></span></span><input id="sw-startup" type="checkbox" aria-label="Windows açılınca kendiliğinden başla" /><span class="sw"></span></label>
+        <div class="ask" style="padding-top:16px;">
+          <b>Hangi uygulamalarda çalışayım?</b>
+          <div id="apps"></div>
+          <p id="apps-note"></p>
+        </div>
         <div class="set" style="cursor:default;">
           <label class="t" for="settle-slider">Yanlış basmayayım diye ilk <span id="settle-val">150</span> ms bekle</label>
           <input id="settle-slider" type="range" min="50" max="400" step="10" value="150" />
@@ -521,10 +543,10 @@
         <p class="small">TR Flow ve Kumru: Apache-2.0. llama.cpp: MIT. Ulanvamos-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong>: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir. <span id="app-version"></span></p>
       </div>
       <div>
-        <div class="row"><div><b>Ne kaydettiğini gör</b><p>Notların, hatırlanan cümleler ve öğrenilen kelimeler.</p></div><button id="btn-see-memory" class="btn-primary sm">Göster</button></div>
+        <div class="row"><div><b>Ne kaydettiğini gör</b><p>Notların, hatırlanan cümleler, öğrenilen kelimeler ve kısayolların.</p></div><button id="btn-see-memory" class="btn-primary sm">Göster</button></div>
         <div class="row"><div><b>Verilerimi indir</b><p>Hepsi tek dosyada. Dosya şifresizdir.</p></div><button id="btn-export" class="btn-secondary sm">İndir</button></div>
         <div class="row"><div><b>Yazma stilimi unut</b><p>Öğrenilen kelimeler silinir, notların kalır.</p></div><button id="btn-reset" class="btn-danger-quiet">Unut</button></div>
-        <div class="row"><div><b>Her şeyi sil</b><p>Stil, notlar, cümleler, istatistikler ve API anahtarların. Geri alınamaz.</p></div><button id="btn-reset-all" class="btn-danger-quiet">Sil</button></div>
+        <div class="row"><div><b>Her şeyi sil</b><p>Stil, notlar, cümleler, kısayollar, istatistikler ve API anahtarların. Geri alınamaz.</p></div><button id="btn-reset-all" class="btn-danger-quiet">Sil</button></div>
       </div>
     </section>
   </main>
@@ -554,7 +576,7 @@
       <div id="hw-stage-cards" style="display:none;flex-direction:column;gap:18px;">
         <div class="hw-header">
           <div>
-            <h2>Bilgisayarına uygun üç seçenek</h2>
+            <h2 id="hw-best-title"></h2>
             <div id="hw-ribbon" class="hw-ribbon"></div>
           </div>
           <button id="btn-close-hw" class="icon-btn" title="Kapat" aria-label="Kapat">
@@ -562,10 +584,17 @@
           </button>
         </div>
         <div id="hw-bundle-error" class="hw-error-banner" role="alert"></div>
-        <div id="choice-grid" class="choice-grid"></div>
+        <div class="best">
+          <p id="hw-best-text"></p>
+          <div class="tools">
+            <button id="btn-hw-best" class="btn-primary"></button>
+            <button id="btn-hw-others" class="btn-secondary" aria-expanded="false" aria-controls="hw-others">Diğer seçenekler</button>
+          </div>
+        </div>
+        <div id="hw-others" class="others"></div>
         <div class="modal-footer">
           <span>Bilge modelleri Bilge ile geliştirilmiştir (<a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>). Seçimini sonra değiştirebilirsin.</span>
-          <button id="btn-hw-later" class="btn-secondary sm">Kendim seçeceğim</button>
+          <button id="btn-hw-later" class="link">Şimdilik atla</button>
         </div>
       </div>
     </div>
@@ -821,6 +850,8 @@
     const sandboxMirror = document.getElementById("sandbox-mirror");
     const previewTelemetry = document.getElementById("preview-telemetry");
 
+    const SOURCE_NAMES = { "Tier-1": "Hafif motor", "Deasciify": "Harf düzeltme", "Stil": "Yazma stilin" };
+
     /** Parts of the text TR Flow wrote: `{ start, text, fresh }`. They stay marked while unchanged. */
     let written = [];
 
@@ -872,7 +903,7 @@
       }
       sandboxMirror.replaceChildren(...nodes);
       setTextIfChanged(previewTelemetry, p
-        ? (p.source === "Tier-1" ? "Hafif motor" : p.source) + ", " + p.latency_ms.toFixed(1).replace(".", ",") + " ms"
+        ? (SOURCE_NAMES[p.source] || p.source) + ", " + p.latency_ms.toFixed(1).replace(".", ",") + " ms"
         : "");
 
       // The longest text that still fits is shown at the largest size.
@@ -947,6 +978,11 @@
         sandbox.selectionStart = sandbox.selectionEnd = sandbox.value.length;
         activePreview = null;
         renderSandboxMirror();
+        if (coachStep >= 0) {
+          const next = coachStep + 1;
+          setTimeout(() => coach(next), 1100);
+          return;
+        }
         scheduleSandboxPreview();
       }
     });
@@ -975,6 +1011,7 @@
     const btnRunScan = document.getElementById("btn-run-hw-scan");
     const btnSkipScan = document.getElementById("btn-skip-hw-scan");
     let requireFirstRunConsent = false;
+    let firstRun = false;
     let hwModalOpener = null;
     let legalModalOpener = null;
 
@@ -1082,6 +1119,7 @@
       }
       clearHwBundleError();
       requireFirstRunConsent = !!isFirstRun;
+      firstRun = !!isFirstRun;
       consentBox.style.display = requireFirstRunConsent ? "flex" : "none";
       if (!requireFirstRunConsent) chkLegal.checked = true;
       syncConsentButtons();
@@ -1106,7 +1144,12 @@
       hwModal.classList.remove("open");
       const opener = hwModalOpener;
       hwModalOpener = null;
-      restoreFocus(opener);
+      if (firstRun) {
+        firstRun = false;
+        coach(0);
+      } else {
+        restoreFocus(opener);
+      }
       if (dismissPermanent && state && !state.onboarding_dismissed) {
         patchSettings({ onboarding_dismissed: true }).catch(() => {});
       }
@@ -1179,91 +1222,102 @@
       ];
       ribbon.textContent = facts.join(", ");
 
-      const grid = document.getElementById("choice-grid");
-      grid.innerHTML = "";
+      const installed = new Set(((modelsSnap && modelsSnap.models) || []).filter((m) => m.installed).map((m) => m.id));
+      const isReady = (card) => [card.llm_id, card.rag_id].every((id) => !id || installed.has(id));
+      const runtime = modelsSnap && !modelsSnap.llama_server_present && modelsSnap.runtime;
+      const download = (card) => isReady(card) ? "" : fmtSize(card.total_mb + (card.llm_id && runtime ? runtime.package_mb : 0));
+      const family = (card) => {
+        const model = findModelById(card.llm_id);
+        return model ? model.family_id : "";
+      };
+      const name = (card) => card.llm_id ? modelName(card.llm_label).split(" WSP")[0] : "Hafif motor";
+      const note = (card) => !card.llm_id
+        ? "İndirme gerekmez, en az pili harcar."
+        : FAMILY_NOTES[family(card)] || "";
 
-      const installedSet = new Set(
-        ((modelsSnap && modelsSnap.models) || []).filter((m) => m.installed).map((m) => m.id)
-      );
+      const cards = report.cards || [];
+      const best = cards.find((c) => c.recommended) || cards[0];
+      document.getElementById("hw-best-title").innerHTML = 'Sana <span class="m go">' + escapeHtml(name(best)) + "</span> uygun";
+      document.getElementById("hw-best-text").textContent = note(best).replace("İyi bir ekran kartı ister.", "Ekran kartın bunun için yeterli.") + " " + (best.rag_id
+        ? "Notlarını hatırlayan küçük hafıza modeliyle birlikte kurulur. "
+        : "") + "İnerken yazmaya başlayabilirsin.";
+      const bestBtn = document.getElementById("btn-hw-best");
+      bestBtn.textContent = isReady(best) ? "Bunu kullan" : "Kur (" + download(best) + " iner)";
+      bestBtn.onclick = () => applyChoice(best, name(best));
 
-      for (const card of report.cards || []) {
-        const el = document.createElement("button");
-        el.type = "button";
-        el.className = "choice-card " + card.id + (card.recommended ? " recommended" : "");
+      const others = document.getElementById("hw-others");
+      others.classList.remove("open");
+      document.getElementById("btn-hw-others").setAttribute("aria-expanded", "false");
+      others.replaceChildren(...cards.filter((c) => c !== best).map((card) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        const size = download(card);
+        row.innerHTML = "<div><b>" + (card.id === "push" ? "Daha yüksek kalite: " : "Daha hafif: ") + escapeHtml(name(card)) + (card.llm_id && family(card) === family(best) ? ", daha büyük boyut" : "") +
+          "</b><p>" + escapeHtml(note(card) + (size ? " " + size + " iner." : "")) + "</p></div>";
+        const btn = document.createElement("button");
+        btn.className = "btn-secondary sm";
+        btn.textContent = isReady(card) ? "Bunu kullan" : "Bunu kur";
+        btn.addEventListener("click", () => applyChoice(card, name(card)));
+        row.appendChild(btn);
+        return row;
+      }));
+    }
 
-        const needLlm = card.llm_id && !installedSet.has(card.llm_id);
-        const needRag = card.rag_id && !installedSet.has(card.rag_id);
-        const allReady = !needLlm && !needRag;
-        const ctaLabel = allReady
-          ? "Etkinleştir"
-          : "İndir ve kur";
+    document.getElementById("btn-hw-others").addEventListener("click", (e) => {
+      const open = document.getElementById("hw-others").classList.toggle("open");
+      e.currentTarget.setAttribute("aria-expanded", String(open));
+    });
 
-        const topBadge = card.recommended
-          ? '<span class="tag m">Önerilen</span>'
-          : '<span class="tag soft">' + (card.id === "push" ? "En yüksek kalite" : "En hafif") + "</span>";
-
-        const specsHtml = (card.specs || []).map((s) => "<li>" + escapeHtml(plain(s)) + "</li>").join("");
-        const dlText = card.total_mb === 0
-          ? "İndirme yok"
-          : (allReady ? "İndirilmiş" : "İndirme " + fmtSize(card.total_mb))
-            + (card.llm_id && modelsSnap && !modelsSnap.llama_server_present && modelsSnap.runtime
-              ? ", motor " + fmtSize(modelsSnap.runtime.package_mb) : "");
-
-        el.innerHTML =
-          '<div class="choice-badge">' + topBadge + '</div>' +
-          '<div>' +
-            '<div class="choice-title">' + escapeHtml(card.title) + '</div>' +
-            '<div class="choice-tagline">' + escapeHtml(plain(card.tagline)) + '</div>' +
-          '</div>' +
-          '<div class="choice-models">' +
-            '<div><span class="choice-model-role">Tamamlama modeli</span><span class="choice-model-name">' + escapeHtml(modelName(card.llm_label)) + '</span></div>' +
-            '<div><span class="choice-model-role">Hafıza modeli</span><span class="choice-model-name">' + escapeHtml(modelName(card.rag_label)) + '</span></div>' +
-          '</div>' +
-          '<ul class="choice-specs">' + specsHtml + '</ul>' +
-          '<div>' +
-            '<div class="choice-fit"><span>' + escapeHtml(dlText) + '</span><span>Bellek ' + card.vram_est_gb.toFixed(1).replace(".", ",") + ' GB</span></div>' +
-            '<div class="choice-cta">' + escapeHtml(ctaLabel) + '</div>' +
-          '</div>';
-
-        el.addEventListener("click", async () => {
-          clearHwBundleError();
-          try {
-            const res = await postJson("/api/models/apply-bundle", {
-              llm_id: card.llm_id || null,
-              rag_id: card.rag_id || null
-            });
-            const errs = Array.isArray(res && res.errors) ? res.errors.filter(Boolean) : [];
-            const started = Array.isArray(res && res.started_downloads) ? res.started_downloads : [];
-            if (started.length > 0) {
-              toast(started.length + " model indirilmeye başlandı");
-            }
-            if (!res || res.ok === false || errs.length > 0) {
-              const headline = started.length > 0
-                ? "Paketin bazı bileşenleri uygulanamadı:"
-                : "Paket bileşenleri uygulanamadı:";
-              showHwBundleError(headline, errs.length > 0 ? errs : ["Bilinmeyen bir hata oluştu."]);
-              refreshModels();
-              setTimeout(refreshState, 90);
-              return;
-            }
-            closeScannerModal(false);
-            if (started.length > 0) {
-              switchTab("models");
-            } else {
-              toast(card.title + " paketi seçildi");
-            }
-            refreshModels();
-            setTimeout(refreshState, 90);
-          } catch (err) {
-            const msg = (err && err.message) ? err.message : "Bilinmeyen hata";
-            showHwBundleError("Paket uygulanamadı:", [msg]);
-            toast("Paket uygulanamadı: " + msg);
-          }
-        });
-
-        grid.appendChild(el);
+    async function applyChoice(card, name) {
+      clearHwBundleError();
+      try {
+        const res = await postJson("/api/models/apply-bundle", { llm_id: card.llm_id || null, rag_id: card.rag_id || null });
+        const errors = (res && res.errors || []).filter(Boolean);
+        const downloading = (res && res.started_downloads || []).length > 0;
+        refreshModels();
+        setTimeout(refreshState, 90);
+        if (!res || res.ok === false || errors.length) {
+          showHwBundleError(downloading ? "Bir kısmı kurulamadı:" : "Kurulamadı:", errors.length ? errors : ["Bilinmeyen bir hata oluştu."]);
+          return;
+        }
+        const wasFirstRun = firstRun;
+        closeScannerModal(false);
+        toast(downloading ? name + " iniyor, bitince kendiliğinden devreye girer" : name + " seçildi");
+        if (!wasFirstRun && downloading) switchTab("models");
+      } catch (err) {
+        showHwBundleError("Kurulamadı:", [errorText(err)]);
       }
     }
+
+    // ==================== FIRST STEPS ====================
+    // After the first setup: accept one suggestion, fix one word, done.
+    let coachStep = -1;
+    const COACH = [
+      { text: "Çok teşekkür ", say: (key) => "Soluk yazı TR Flow’un önerisi. Kabul etmek için " + key + " tuşuna bas." },
+      { text: "cok guzel", say: (key) => "Boyanan yeri TR Flow yazdı. Harfleri yanlış yazsan da düzeltir, yine " + key + " tuşuna bas." },
+      { say: () => "Bu kadar. Şimdi WhatsApp’ta, Word’de ya da tarayıcıda yazmayı dene." }
+    ];
+
+    function coach(step) {
+      coachStep = step < COACH.length ? step : -1;
+      const box = document.getElementById("coach");
+      setDisplayIfChanged(box, coachStep < 0 ? "none" : "flex");
+      if (coachStep < 0) return;
+      const { text, say } = COACH[coachStep];
+      document.getElementById("coach-text").textContent = say((state && state.accept_badge) || "→");
+      document.getElementById("btn-coach").textContent = text ? "Geç" : "Tamam";
+      if (!text) return;
+      switchTab("flow");
+      sandbox.value = text;
+      written = [];
+      lastAcceptedUndo = activePreview = null;
+      sandbox.focus();
+      sandbox.setSelectionRange(text.length, text.length);
+      renderSandboxMirror();
+      requestSandboxPreview();
+    }
+
+    document.getElementById("btn-coach").addEventListener("click", () => coach(COACH.length));
 
     function escapeHtml(s) {
       return String(s || "")
@@ -1398,12 +1452,14 @@
             ? "Motor: " + rt.stage + " %" + Math.round(rt.progress_pct || 0)
             : rt.error
               ? "Motor kurulamadı: " + rt.error
-              : "Yerel AI motoru kurulu değil";
+              : rt.update_needed
+                ? "Yerel AI motoru eski, Bilge modelleri için güncellenmeli"
+                : "Yerel AI motoru kurulu değil";
         setTextIfChanged(rtBadge, rtText);
         rtBadge.title = rtText;
         const rtBtn = document.getElementById("btn-install-runtime");
         setDisplayIfChanged(rtBtn, snap.llama_server_present || rt.installing ? "none" : "inline-flex");
-        setTextIfChanged(rtBtn, (rt.error ? "Tekrar dene" : "Motoru kur") + " (" + fmtSize(rt.package_mb) + ")");
+        setTextIfChanged(rtBtn, (rt.error ? "Tekrar dene" : rt.update_needed ? "Motoru güncelle" : "Motoru kur") + " (" + fmtSize(rt.package_mb) + ")");
       }
       if (customChip) {
         if (snap.custom_llm_path) {
@@ -1991,6 +2047,86 @@
       });
     }
 
+    let updateError = null;
+    function renderUpdate(upd) {
+      const btn = document.getElementById("btn-update");
+      setDisplayIfChanged(btn, upd.latest_version ? "inline-flex" : "none");
+      btn.disabled = !!upd.installing;
+      setTextIfChanged(btn, upd.installing
+        ? (upd.progress_pct < 95 ? "İndiriliyor, %" + upd.progress_pct : "Kuruluyor…")
+        : upd.can_install ? upd.latest_version + " sürümüne güncelle" : upd.latest_version + " sürümünü indir");
+      if (upd.error && upd.error !== updateError) toast("Güncellenemedi: " + upd.error);
+      updateError = upd.error;
+    }
+
+    document.getElementById("btn-update").addEventListener("click", async () => {
+      const upd = (state && state.update) || {};
+      if (!upd.can_install) {
+        window.open(upd.url, "_blank", "noopener");
+        return;
+      }
+      if (!confirm("TR Flow " + upd.latest_version + " indirilip kurulsun mu? Uygulama kısa süre kapanıp kendiliğinden açılır. Notların, ayarların ve modellerin korunur.")) return;
+      try {
+        await postJson("/api/update/install", {});
+        await refreshState();
+      } catch (err) {
+        toast("Güncellenemedi: " + errorText(err));
+      }
+    });
+
+    let historySig = null;
+    function renderHistory(days) {
+      const sig = days.join();
+      if (sig === historySig) return;
+      historySig = sig;
+      const box = document.getElementById("history");
+      const most = Math.max(...days, 0);
+      setDisplayIfChanged(box, most ? "flex" : "none");
+      box.replaceChildren(...days.map((saved, i) => {
+        const age = days.length - 1 - i;
+        const date = new Date();
+        date.setDate(date.getDate() - age);
+        const bar = document.createElement("i");
+        bar.style.height = Math.round((saved / (most || 1)) * 100) + "%";
+        bar.style.setProperty("--i", i);
+        bar.className = age ? "" : "today";
+        bar.title = (age ? date.toLocaleDateString("tr-TR", { day: "numeric", month: "long" }) : "Bugün") + ": " + saved.toLocaleString("tr-TR") + " tuş";
+        return bar;
+      }));
+    }
+
+    /** Programs used lately, plus the ones that are switched off; a click switches one. */
+    let appsSig = null;
+    function renderApps(s) {
+      const off = new Set((s.disabled_apps || []).map((a) => a.id));
+      const all = [...(s.recent_apps || []), ...(s.disabled_apps || [])];
+      const apps = all.filter((a, i) => all.findIndex((b) => b.id === a.id) === i);
+      const sig = JSON.stringify([apps, [...off]]);
+      if (sig === appsSig) return;
+      appsSig = sig;
+      document.getElementById("apps").replaceChildren(...apps.map((app) => {
+        const btn = document.createElement("button");
+        const on = !off.has(app.id);
+        btn.type = "button";
+        btn.textContent = app.name;
+        btn.title = app.id;
+        btn.setAttribute("aria-pressed", String(on));
+        btn.addEventListener("click", async () => {
+          try {
+            await postJson("/api/apps", { app: app.id, enabled: !on });
+            toast(app.name + (on ? ": öneriler kapalı" : ": öneriler açık"));
+            setTimeout(refreshState, 60);
+          } catch (err) {
+            toast("Değiştirilemedi: " + errorText(err));
+          }
+        });
+        return btn;
+      }));
+      document.getElementById("apps-note").textContent = apps.length
+        ? "Kapatmak istediğine tıkla. Parola yöneticileri, kod editörleri ve terminaller zaten kapalıdır."
+        : "Bir uygulamada yazmaya başladığında burada görünür, istersen orada kapatabilirsin.";
+    }
+
     function renderRecent(items) {
       const sig = JSON.stringify(items);
       if (sig === recentSig) return;
@@ -2177,23 +2313,23 @@
       renderSavedLine(usage.week_saved || 0);
       const more = ["Bugün " + num(usage.today_saved), "toplam " + num(usage.total_saved) + " tuş"];
       if (m.suggestions_shown) more.push("100 öneriden " + Math.round(m.acceptance_rate_pct) + " tanesi kabul edildi");
+      renderHistory(usage.history || []);
       setTextIfChanged(document.getElementById("saved-more"), usage.total_saved || m.suggestions_shown ? more.join(", ") : "Bir öneriyi kabul ettiğinde burada saymaya başlar.");
       const upd = s.update || {};
-      const updLink = document.getElementById("update-link");
-      setDisplayIfChanged(updLink, upd.latest_version ? "inline-flex" : "none");
-      if (upd.latest_version) {
-        updLink.href = upd.url;
-        setTextIfChanged(updLink, upd.latest_version + " sürümünü indir");
-      }
+      renderUpdate(upd);
       setTextIfChanged(document.getElementById("app-version"), upd.current_version ? "Sürüm " + upd.current_version + "." : "");
       renderCloud(s);
+      renderApps(s);
       document.getElementById("sw-chain").checked = !!s.chain_suggestions;
       const engine = s.active_model_name || "Tier-1";
       const light = engine === "Tier-1";
       const engineLabel = light ? "Hafif motor" : engine;
       document.getElementById("btn-pause").textContent = s.paused ? "Devam et" : "Duraklat";
       const engineName = document.getElementById("engine-name");
-      setTextIfChanged(engineName, s.paused ? "Duraklatıldı" : engineLabel + " çalışıyor");
+      const incoming = ((modelsSnap && modelsSnap.models) || []).find((d) => d.role === "llm" && d.downloading);
+      setTextIfChanged(engineName, s.paused ? "Duraklatıldı"
+        : incoming ? "Model iniyor, %" + Math.floor(incoming.progress_pct)
+        : engineLabel + " çalışıyor");
       engineName.title = "Şu an: " + (s.active_process ? s.active_process + ", " : "") + s.active_app_category;
       renderModelsTitle(s.paused ? "duraklatıldı" : light ? "hafif motor" : engine, s.paused);
       document.getElementById("hero-kbd").textContent = s.accept_badge;
@@ -2241,6 +2377,7 @@
     let memoryTab = "notes";
     let allNotes = [];
     let learned = null;
+    let snippets = {};
 
     const fold = (text) => String(text).toLocaleLowerCase("tr");
 
@@ -2291,6 +2428,55 @@
       return row;
     }
 
+    function snippetRow(key) {
+      const row = document.createElement("div");
+      row.className = "note";
+      const body = document.createElement("div");
+      const name = document.createElement("b");
+      name.textContent = ";" + key;
+      const text = document.createElement("p");
+      text.textContent = snippets[key];
+      body.append(name, text);
+      const del = document.createElement("button");
+      del.className = "btn-danger-quiet";
+      del.textContent = "Sil";
+      del.addEventListener("click", async () => {
+        try {
+          await postJson("/api/snippets/delete", { key });
+          await refreshSnippets();
+        } catch (err) {
+          toast("Silinemedi: " + errorText(err));
+        }
+      });
+      row.append(body, del);
+      return row;
+    }
+
+    async function refreshSnippets() {
+      try {
+        snippets = (await postJson("/api/snippets/list", {})).snippets || {};
+        renderMemory();
+      } catch (_) {}
+    }
+
+    document.getElementById("snippet-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const key = document.getElementById("snippet-key");
+      const text = document.getElementById("snippet-text");
+      if (!key.value.trim() || !text.value.trim()) {
+        (key.value.trim() ? text : key).focus();
+        return;
+      }
+      try {
+        await postJson("/api/snippets", { key: key.value, text: text.value });
+        key.value = text.value = "";
+        key.focus();
+        await refreshSnippets();
+      } catch (err) {
+        toast(errorText(err));
+      }
+    });
+
     function emptyState(text) {
       const el = document.createElement("div");
       el.className = "empty-state";
@@ -2327,10 +2513,20 @@
       setTextIfChanged(document.getElementById("notes-count"), String(manual.length));
       setTextIfChanged(document.getElementById("auto-count"), String(auto.length));
       document.querySelectorAll("#mem-tabs button").forEach((b) => setPressed(b, b.dataset.mem === memoryTab));
+      setTextIfChanged(document.getElementById("snippet-count"), String(Object.keys(snippets).length));
+      setDisplayIfChanged(document.getElementById("snippet-form"), memoryTab === "snippets" ? "grid" : "none");
       setDisplayIfChanged(document.getElementById("btn-clear-auto"), memoryTab === "auto" && auto.length ? "inline-flex" : "none");
 
       const list = document.getElementById("notes-list");
       const query = fold(document.getElementById("note-search").value.trim());
+      if (memoryTab === "snippets") {
+        const names = Object.keys(snippets);
+        const found = names.filter((k) => fold(k + " " + snippets[k]).includes(query));
+        list.replaceChildren(...(found.length ? found.map(snippetRow) : [emptyState(names.length
+          ? "Aradığın bulunamadı."
+          : "Sık yazdığın metinlere kısa bir ad ver. Örneğin adını adres koyarsan, ;adres yazınca adresin önerilir ve kabul tuşuyla yazılır.")]));
+        return;
+      }
       if (memoryTab === "words") {
         if (!learned) {
           list.replaceChildren(emptyState("Yükleniyor…"));
@@ -2387,6 +2583,7 @@
 
     function refreshMemory() {
       refreshNotes();
+      refreshSnippets();
       if (memoryTab === "words") refreshLearned();
     }
 
@@ -2491,7 +2688,7 @@
     });
 
     document.getElementById("btn-reset-all").addEventListener("click", async () => {
-      if (!confirm("Stil profilin, tüm notların, yakalanan cümleler, istatistikler ve API anahtarların kalıcı olarak silinecek. Bu işlem geri alınamaz. Devam edilsin mi?")) return;
+      if (!confirm("Stil profilin, tüm notların, yakalanan cümleler, kısayolların, istatistikler ve API anahtarların kalıcı olarak silinecek. Bu işlem geri alınamaz. Devam edilsin mi?")) return;
       try {
         await postJson("/api/data/reset", {});
         toast("Tüm kişisel verilerin silindi");
@@ -2499,7 +2696,7 @@
         toast("Bazı veriler silinemedi: " + errorText(err));
       }
       learned = null;
-      refreshNotes();
+      refreshMemory();
       setTimeout(refreshState, 80);
     });
 

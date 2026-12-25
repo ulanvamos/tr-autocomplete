@@ -9,12 +9,13 @@ members = [
     "crates/overlay-ui",
     "crates/semantic-llm",
     "crates/daemon",
+    "crates/setup",
     "benches/replay_eval",
     "tools/corpus-builder",
 ]
 
 [workspace.package]
-version = "1.2.1"
+version = "1.3.0"
 edition = "2021"
 license = "Apache-2.0"
 

@@ -30,6 +30,13 @@ const BACKUP_DIR: &str = "previous";
 /// Integrated GPUs report little dedicated memory and are served better by the CPU build.
 const MIN_VULKAN_VRAM_MB: u64 = 2_048;
 
+/// First llama.cpp build that reads the `bilge` pre-tokenizer of the Bilge models
+/// (ggml-org/llama.cpp#34408). An older runtime the app installed is replaced.
+pub const MIN_SUPPORTED_BUILD: u32 = 13_209;
+
+/// How long `llama-server.exe --version` may take before the version counts as unknown.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// A pinned official llama.cpp Windows build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimePackage {
@@ -44,18 +51,18 @@ pub struct RuntimePackage {
 pub const VULKAN_PACKAGE: RuntimePackage = RuntimePackage {
     variant: "vulkan",
     label: "GPU (Vulkan)",
-    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12600/llama-b12600-bin-win-vulkan-x64.zip",
-    bytes: 38_857_771,
-    sha256: "cca8bf28bf4193d0b7d674e8498bec8c8b82fb8fbd09a97759b79f542d984906",
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b13263/llama-b13263-bin-win-vulkan-x64.zip",
+    bytes: 40_553_462,
+    sha256: "ebd543294e247ce71fec48639a8243be2e6aa8f2c1ede1b4a2fe7c4254657eae",
 };
 
 /// CPU build for machines without a dedicated GPU.
 pub const CPU_PACKAGE: RuntimePackage = RuntimePackage {
     variant: "cpu",
     label: "İşlemci (CPU)",
-    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12600/llama-b12600-bin-win-cpu-x64.zip",
-    bytes: 25_012_254,
-    sha256: "a31a14f1630408422228d02ff2a3fc41c06a6b3b3849d8d2782c37f0f6e30951",
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b13263/llama-b13263-bin-win-cpu-x64.zip",
+    bytes: 27_232_571,
+    sha256: "e4d2fa1446471d3abc1de468a91744075b8ad0be3e180469526b57afde387777",
 };
 
 /// Picks the right build for the detected dedicated VRAM.
@@ -79,6 +86,64 @@ pub fn runtime_uses_gpu(server_path: &Path) -> bool {
         .any(|dll| dir.join(dll).is_file())
 }
 
+/// Returns `true` for a runtime built for a vendor toolkit (CUDA, ROCm, SYCL). The app never
+/// installs one, so it was put there by hand and is left alone.
+fn is_vendor_runtime(dir: &Path) -> bool {
+    ["ggml-cuda.dll", "ggml-hip.dll", "ggml-sycl.dll"]
+        .iter()
+        .any(|dll| dir.join(dll).is_file())
+}
+
+/// Reads the build number from `llama-server --version` output (`version: … (build 13263, …)`).
+fn parse_build_number(output: &str) -> Option<u32> {
+    let rest = &output[output.find("build ")? + "build ".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Runs `llama-server.exe --version` and returns its build number, `None` if it cannot be read.
+fn installed_build(server_path: &Path) -> Option<u32> {
+    let mut cmd = Command::new(server_path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + VERSION_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut text = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut text);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut text);
+    }
+    parse_build_number(&text)
+}
+
+/// Returns `true` when `server_path` holds a runtime the app installed that is too old for the
+/// current models. A hand-placed vendor build and an unreadable version are left alone.
+fn runtime_needs_update(server_path: &Path) -> bool {
+    let Some(dir) = server_path.parent() else {
+        return false;
+    };
+    server_path.is_file()
+        && !is_vendor_runtime(dir)
+        && installed_build(server_path).is_some_and(|b| b < MIN_SUPPORTED_BUILD)
+}
+
 /// Live installer status exposed in `GET /api/models`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RuntimeStatus {
@@ -90,6 +155,9 @@ pub struct RuntimeStatus {
     pub package_label: String,
     pub package_mb: u64,
     pub error: Option<String>,
+    /// An older runtime is installed and gets replaced by the pinned build.
+    #[serde(default)]
+    pub update_needed: bool,
 }
 
 /// Installs `llama-server.exe` in the background.
@@ -98,6 +166,8 @@ pub struct RuntimeManager {
     package: RuntimePackage,
     status: Arc<Mutex<RuntimeStatus>>,
     cancel: Arc<AtomicBool>,
+    /// Cached result of [`runtime_needs_update`]; `None` until first asked, cleared by an install.
+    outdated: Arc<Mutex<Option<bool>>>,
 }
 
 impl RuntimeManager {
@@ -109,13 +179,24 @@ impl RuntimeManager {
             package: package_for_vram(vram_mb),
             status: Arc::new(Mutex::new(RuntimeStatus::default())),
             cancel: Arc::new(AtomicBool::new(false)),
+            outdated: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Returns whether `llama-server.exe` is installed.
+    /// Returns whether a usable `llama-server.exe` is installed. An outdated one does not count,
+    /// so [`Self::ensure_installed`] replaces it.
     #[must_use]
     pub fn is_present(&self) -> bool {
-        self.server_path.is_file()
+        self.server_path.is_file() && !self.needs_update()
+    }
+
+    /// Returns `true` when the installed runtime is older than [`MIN_SUPPORTED_BUILD`].
+    #[must_use]
+    pub fn needs_update(&self) -> bool {
+        let Ok(mut cached) = self.outdated.lock() else {
+            return false;
+        };
+        *cached.get_or_insert_with(|| runtime_needs_update(&self.server_path))
     }
 
     /// Returns the current installer status.
@@ -123,6 +204,7 @@ impl RuntimeManager {
     pub fn status(&self) -> RuntimeStatus {
         let mut s = self.status.lock().map(|g| g.clone()).unwrap_or_default();
         s.present = self.is_present();
+        s.update_needed = self.server_path.is_file() && self.needs_update();
         s.package_label = self.package.label.to_string();
         s.package_mb = self.package.bytes / (1024 * 1024);
         s
@@ -153,6 +235,7 @@ impl RuntimeManager {
         let server_path = self.server_path.clone();
         let status = Arc::clone(&self.status);
         let cancel = Arc::clone(&self.cancel);
+        let outdated = Arc::clone(&self.outdated);
         let spawned = thread::Builder::new()
             .name("trflow-runtime-install".to_string())
             .spawn(move || {
@@ -162,6 +245,9 @@ impl RuntimeManager {
                     match res {
                         Ok(()) => {
                             info!(variant = package.variant, "Local AI runtime installed");
+                            if let Ok(mut o) = outdated.lock() {
+                                *o = Some(false);
+                            }
                             g.stage = "Hazır".to_string();
                             g.progress_pct = 100.0;
                             g.error = None;
@@ -310,7 +396,7 @@ fn download(
     Ok(())
 }
 
-fn extract_zip(work_root: &Path, zip_name: &str, staging_name: &str) -> Result<(), String> {
+pub(crate) fn extract_zip(work_root: &Path, zip_name: &str, staging_name: &str) -> Result<(), String> {
     // Full path: a `tar` from Git or MSYS earlier on PATH cannot read zip files.
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let tar = PathBuf::from(system_root).join("System32").join("tar.exe");
@@ -396,7 +482,7 @@ fn is_needed_runtime_file(name: &str) -> bool {
     lower == "llama-server.exe" || lower.ends_with(".dll") || lower.starts_with("license")
 }
 
-fn spawn_hidden(cmd: &mut Command) -> std::io::Result<Child> {
+pub(crate) fn spawn_hidden(cmd: &mut Command) -> std::io::Result<Child> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -444,6 +530,45 @@ mod tests {
             assert!(p.url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
             assert_eq!(p.sha256.len(), 64);
         }
+    }
+
+    #[test]
+    fn reads_build_number_from_version_output() {
+        let out = "version: 1.1.1-dev (build 13263, commit 0c3b20525)\nbuilt with Clang";
+        assert_eq!(parse_build_number(out), Some(13_263));
+        assert_eq!(
+            parse_build_number("version: 1.0.0-dev (build 12600, commit 29b52d398)"),
+            Some(12_600)
+        );
+        assert_eq!(parse_build_number("garbage"), None);
+        for p in [VULKAN_PACKAGE, CPU_PACKAGE] {
+            let pinned = parse_build_number(p.url.replace("/b", "build ").as_str());
+            assert!(
+                pinned.is_some_and(|b| b >= MIN_SUPPORTED_BUILD),
+                "pinned build must read Bilge"
+            );
+        }
+    }
+
+    #[test]
+    fn hand_placed_vendor_build_is_never_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("llama-server.exe");
+        fs::write(&server, b"not a real exe").unwrap();
+        fs::write(dir.path().join("ggml-cuda.dll"), b"").unwrap();
+        assert!(!runtime_needs_update(&server));
+        let mgr = RuntimeManager::new(server, 6_141);
+        assert!(mgr.is_present());
+        assert!(!mgr.status().update_needed);
+    }
+
+    #[test]
+    fn unreadable_version_keeps_the_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("llama-server.exe");
+        fs::write(&server, b"not a real exe").unwrap();
+        assert!(!runtime_needs_update(&server));
+        assert!(!runtime_needs_update(&dir.path().join("missing.exe")));
     }
 
     #[test]
@@ -562,6 +687,48 @@ mod tests {
         assert_eq!(mgr.status().error, None);
         assert!(mgr.status().present);
         let out = Command::new(&server).arg("--version").output().unwrap();
-        assert!(String::from_utf8_lossy(&out.stderr).contains("12600"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("13263"));
+    }
+
+    #[test]
+    #[ignore = "needs network"]
+    fn replaces_an_outdated_cpu_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let llama = dir.path().join("Kasım ş").join("llama");
+        fs::create_dir_all(&llama).unwrap();
+        let zip = dir.path().join("old.zip");
+        let ok = Command::new("curl.exe")
+            .args(["-sSfL", "-o"])
+            .arg(&zip)
+            .arg("https://github.com/ggml-org/llama.cpp/releases/download/b12600/llama-b12600-bin-win-cpu-x64.zip")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        let tar = PathBuf::from(system_root).join("System32").join("tar.exe");
+        let extracted = Command::new(tar)
+            .arg("-xf")
+            .arg(&zip)
+            .arg("-C")
+            .arg(&llama)
+            .status()
+            .unwrap();
+        assert!(extracted.success());
+        let server = llama.join("llama-server.exe");
+        assert_eq!(installed_build(&server), Some(12_600));
+
+        let mgr = RuntimeManager::new(server.clone(), 0);
+        assert!(mgr.status().update_needed);
+        assert!(!mgr.is_present());
+        mgr.ensure_installed().unwrap();
+        while mgr.status().installing {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(mgr.status().error, None);
+        assert!(mgr.is_present());
+        assert!(!mgr.status().update_needed);
+        assert_eq!(installed_build(&server), Some(13_263));
+        assert!(!runtime_needs_update(&server));
     }
 }

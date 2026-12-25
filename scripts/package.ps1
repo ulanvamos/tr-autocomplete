@@ -1,4 +1,5 @@
-# Builds dist\TRFlow-v<version>-win64.zip from a release build and the Tier-1 model.
+# Builds dist\TRFlow-v<version>-win64.zip from a release build and the Tier-1 model, and the
+# single-file installer dist\TRFlow-v<version>-Kurulum.exe that carries the same zip.
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\package.ps1 [-SkipBuild]
 param([switch]$SkipBuild)
 
@@ -33,8 +34,18 @@ try {
     & "$env:SystemRoot\System32\tar.exe" -a -c -f $zip -C $stageRoot TRFlow
     if ($LASTEXITCODE -ne 0) { throw 'Zip failed' }
 
-    $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-    Write-Output "$zip"
-    Write-Output "SHA-256: $hash"
+    $env:TRFLOW_PACKAGE = $zip
+    try {
+        cargo build --release --locked -p setup
+        if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+    }
+    finally { Remove-Item Env:TRFLOW_PACKAGE }
+    $setup = Join-Path $root "dist\TRFlow-v$version-Kurulum.exe"
+    Copy-Item 'target\release\TRFlow-Kurulum.exe' $setup -Force
+
+    foreach ($file in $zip, $setup) {
+        Write-Output "$file"
+        Write-Output "SHA-256: $((Get-FileHash $file -Algorithm SHA256).Hash.ToLower())"
+    }
 }
 finally { Pop-Location }

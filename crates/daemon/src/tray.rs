@@ -23,6 +23,8 @@ pub enum TrayCommand {
     ToggleSemantic,
     /// Cycle the active suggestion accept shortcut (`→`, `Ctrl+Space`, `Tab`, `Tab / →`).
     CycleAcceptKey,
+    /// Allow or silence suggestions in the program used last.
+    ToggleLastApp,
     /// Display the active application & style profile status.
     ShowStatus,
     /// Reset the local user style profile.
@@ -40,6 +42,8 @@ struct TraySharedState {
     semantic_enabled: bool,
     semantic_backend_label: String,
     accept_key_label: String,
+    /// Name of the program used last and whether suggestions are on there.
+    last_app: Option<(String, bool)>,
     pending_balloon: Option<(String, String)>,
     pending_status_dialog: Option<String>,
 }
@@ -139,6 +143,7 @@ mod win_impl {
     const MENU_TOGGLE_SEMANTIC: usize = 1007;
     const MENU_OPEN_DASHBOARD: usize = 1008;
     const MENU_TOGGLE_DOCK: usize = 1009;
+    const MENU_TOGGLE_APP: usize = 1010;
 
     static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -161,6 +166,7 @@ mod win_impl {
             semantic_enabled: true,
             semantic_backend_label: "Kumru".to_string(),
             accept_key_label: initial_accept_key_label.to_string(),
+            last_app: None,
             pending_balloon: None,
             pending_status_dialog: None,
         }));
@@ -409,6 +415,7 @@ mod win_impl {
                     MENU_CYCLE_ACCEPT_KEY => Some(TrayCommand::CycleAcceptKey),
                     MENU_SHOW_STATUS => Some(TrayCommand::ShowStatus),
                     MENU_RESET_PROFILE => Some(TrayCommand::ResetProfile),
+                    MENU_TOGGLE_APP => Some(TrayCommand::ToggleLastApp),
                     MENU_EXIT => Some(TrayCommand::Exit),
                     _ => None,
                 };
@@ -559,6 +566,11 @@ mod win_impl {
             MENU_TOGGLE_PAUSE,
             PCWSTR(pause_label.as_ptr()),
         );
+        if let Some((name, enabled)) = shared.lock().ok().and_then(|g| g.last_app.clone()) {
+            let state = if enabled { "Açık" } else { "Kapalı" };
+            let label = to_wide_null(&format!("Öneriler ({name}): {state}"));
+            let _ = AppendMenuW(hmenu, MF_STRING, MENU_TOGGLE_APP, PCWSTR(label.as_ptr()));
+        }
         let _ = AppendMenuW(
             hmenu,
             MF_STRING | if dock_visible { MF_CHECKED } else { MF_UNCHECKED },
@@ -637,6 +649,7 @@ impl TrayService {
                         semantic_enabled: true,
                         semantic_backend_label: "Kumru".to_string(),
                         accept_key_label: initial_accept_key_label.to_string(),
+                        last_app: None,
                         pending_balloon: None,
                         pending_status_dialog: None,
                     })),
@@ -683,6 +696,13 @@ impl TrayService {
         }
         #[cfg(windows)]
         win_impl::post_tray_message(self.hwnd_raw, win_impl::WM_SYNC_STATE);
+    }
+
+    /// Sets the program the "Öneriler (…)" menu entry switches.
+    pub fn set_last_app(&self, app: Option<(String, bool)>) {
+        if let Ok(mut guard) = self.shared.lock() {
+            guard.last_app = app;
+        }
     }
 
     /// Updates the displayed accept-key shortcut label in the tray context menu and tooltip.

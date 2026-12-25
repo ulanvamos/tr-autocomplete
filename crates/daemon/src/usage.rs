@@ -13,6 +13,8 @@ use crate::metrics::SessionMetrics;
 use crate::secure_file;
 
 const MAX_DAYS: usize = 400;
+/// Days shown in the dashboard's history.
+const HISTORY_DAYS: usize = 14;
 const SAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +47,8 @@ pub struct UsageSummary {
     pub total_saved: u64,
     pub week_accepted: u64,
     pub total_accepted: u64,
+    /// Saved keystrokes per day, oldest first; the last entry is today.
+    pub history: Vec<u64>,
 }
 
 /// Persistent usage counters (`usage_stats.json`).
@@ -143,9 +147,14 @@ impl UsageStore {
         let mut s = UsageSummary {
             total_saved: self.data.total.saved,
             total_accepted: self.data.total.accepted,
+            history: vec![0; HISTORY_DAYS],
             ..UsageSummary::default()
         };
         for d in &self.data.days {
+            let age = usize::try_from(today - d.day).unwrap_or(usize::MAX);
+            if age < HISTORY_DAYS {
+                s.history[HISTORY_DAYS - 1 - age] += d.counters.saved;
+            }
             if d.day == today {
                 s.today_saved += d.counters.saved;
             }
@@ -318,8 +327,12 @@ mod tests {
         let s = store.summary(107);
         assert_eq!((s.today_saved, s.week_saved, s.total_saved), (5, 5, 11));
         assert_eq!(s.total_accepted, 2);
+        assert_eq!(s.history.last(), Some(&5));
+        assert_eq!(s.history.iter().sum::<u64>(), 11);
         store.clear(&mut m).unwrap();
         assert!(!path.exists());
-        assert_eq!(store.summary(107), UsageSummary::default());
+        let empty = store.summary(107);
+        assert_eq!((empty.total_saved, empty.total_accepted), (0, 0));
+        assert_eq!(empty.history, [0; HISTORY_DAYS]);
     }
 }

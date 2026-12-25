@@ -17,22 +17,17 @@ pub struct HardwareProfile {
     pub tier_label: String,
 }
 
-/// One of the 3 adaptive setup cards presented after hardware scanning.
+/// One of the 3 model choices offered after hardware scanning. The dashboard words them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresetCard {
     pub id: String,
-    pub eyebrow: String,
-    pub title: String,
-    pub tagline: String,
     pub llm_id: Option<String>,
     pub llm_label: String,
     pub rag_id: Option<String>,
     pub rag_label: String,
     pub total_mb: u64,
     pub vram_est_gb: f32,
-    pub fit_note: String,
     pub recommended: bool,
-    pub specs: Vec<String>,
 }
 
 /// Complete response for `GET /api/hardware`.
@@ -53,69 +48,38 @@ pub fn scan_system_and_recommend() -> HardwareScanReport {
 /// Computes the 3 adaptive cards (`push`, `recommended`, `light`) for any [`HardwareProfile`].
 #[must_use]
 pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
-    let vram_gb = p.vram_mb as f32 / 1024.0;
-    let ram_gb = p.total_ram_mb as f32 / 1024.0;
-    let short_gpu = shorten_gpu_name(&p.gpu_name);
-
     // 1) High-end GPU (>= 7.5 GB VRAM, e.g. RTX 4060 8GB / RTX 3060 12GB / 4070+)
     if p.vram_mb >= 7_600 {
         return vec![
             PresetCard {
                 id: "push".to_string(),
-                eyebrow: "Sınırları Zorla".to_string(),
-                title: "Maksimum Hassasiyet".to_string(),
-                tagline: "En keskin 4-bit Bilge-5B + kayıpsız 8-bit RAG hafızası.".to_string(),
                 llm_id: Some("bilge-5b-q4km".to_string()),
                 llm_label: "Ulanvamos-Bilge-5B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q8".to_string()),
                 rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q8_0".to_string(),
                 total_mb: 3_080 + 1_106,
                 vram_est_gb: 4.8,
-                fit_note: format!("{short_gpu} ({vram_gb:.0} GB VRAM) ile tam hızda çalışır"),
                 recommended: false,
-                specs: vec![
-                    "144K Bilge sözlüğü · Tek tokende tam Türkçe kelime".to_string(),
-                    "Q4_K_M + Q8_0 RAG ile en yüksek doğruluk".to_string(),
-                    "~4.8 GB toplam VRAM".to_string(),
-                ],
             },
             PresetCard {
                 id: "recommended".to_string(),
-                eyebrow: "Önerilen · Dengeli".to_string(),
-                title: "Pro Akış + Auto-RAG".to_string(),
-                tagline: "Hız, zeka ve kişisel hafızanın ideal dengesi.".to_string(),
                 llm_id: Some("bilge-5b-iq4xs".to_string()),
                 llm_label: "Ulanvamos-Bilge-5B WSP · IQ4_XS".to_string(),
                 rag_id: Some("bilge-13l-rag-q4km".to_string()),
                 rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
                 total_mb: 2_821 + 687,
                 vram_est_gb: 3.9,
-                fit_note: format!("{short_gpu} için en akıcı günlük kurulum"),
                 recommended: true,
-                specs: vec![
-                    "Kumru-2B'ye göre 1.81× tek-token Türkçe başarısı".to_string(),
-                    "Kişisel notlar ve son cümlelerle Auto-RAG".to_string(),
-                    "~3.9 GB toplam VRAM · Düşük gecikme".to_string(),
-                ],
             },
             PresetCard {
                 id: "light".to_string(),
-                eyebrow: "Ultra Hafif".to_string(),
-                title: "Anlık & Pil Dostu".to_string(),
-                tagline: "En düşük bellek kullanımıyla kesintisiz arka plan akışı.".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
                 llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı (Sonradan açılabilir)".to_string(),
                 total_mb: 1_077,
                 vram_est_gb: 1.2,
-                fit_note: "Sadece ~1.2 GB VRAM · Diğer uygulamalara maksimum alan".to_string(),
                 recommended: false,
-                specs: vec![
-                    "15 katman budanmış + damıtılmış Kumru motoru".to_string(),
-                    "~1.05 GB tek indirme · Hızlı açılış".to_string(),
-                    "Oyun ve ağır işlerde sıfır yük".to_string(),
-                ],
             },
         ];
     }
@@ -125,60 +89,33 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
         return vec![
             PresetCard {
                 id: "push".to_string(),
-                eyebrow: "Sınırları Zorla".to_string(),
-                title: "Bilge-5B Q4_K_M Pro".to_string(),
-                tagline: "6 GB VRAM'in son damlasına kadar en yüksek Türkçe dil zekası.".to_string(),
                 llm_id: Some("bilge-5b-q4km".to_string()),
                 llm_label: "Ulanvamos-Bilge-5B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
                 rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 3_080 + 597,
                 vram_est_gb: 4.3,
-                fit_note: format!("{short_gpu} ({vram_gb:.1} GB) sınırını zorlar · Yüksek kalite"),
                 recommended: false,
-                specs: vec![
-                    "Bilge-5B'nin en yüksek 4-bit hassasiyeti (Q4_K_M)".to_string(),
-                    "Kompakt Q3_K_M Auto-RAG ile 6 GB içine sığar".to_string(),
-                    "~4.3 GB toplam VRAM".to_string(),
-                ],
             },
             PresetCard {
                 id: "recommended".to_string(),
-                eyebrow: "Önerilen · Dengeli".to_string(),
-                title: "Bilge-5B + Auto-RAG".to_string(),
-                tagline: "6 GB GPU'lar için özel optimize edilmiş altın denge.".to_string(),
                 llm_id: Some("bilge-5b-iq4xs".to_string()),
                 llm_label: "Ulanvamos-Bilge-5B WSP · IQ4_XS".to_string(),
                 rag_id: Some("bilge-13l-rag-q4km".to_string()),
                 rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
                 total_mb: 2_821 + 687,
                 vram_est_gb: 3.8,
-                fit_note: format!("{short_gpu} ({vram_gb:.1} GB) üzerinde yağ gibi çalışır"),
                 recommended: true,
-                specs: vec![
-                    "144K Bilge sözlüğü · 1.81× Kumru tek-token kalitesi".to_string(),
-                    "13 katmanlı Türkçe Auto-RAG (%100 Recall@3)".to_string(),
-                    "~3.8 GB VRAM · Tarayıcı ve ofis için bol boşluk".to_string(),
-                ],
             },
             PresetCard {
                 id: "light".to_string(),
-                eyebrow: "Ultra Hafif".to_string(),
-                title: "Kumru-Mini-15L Hızlı".to_string(),
-                tagline: "Minimum VRAM, serin fan ve pil dostu ultra hızlı tamamlama.".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
                 llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı (Sonradan açılabilir)".to_string(),
                 total_mb: 1_077,
                 vram_est_gb: 1.2,
-                fit_note: "Sadece ~1.2 GB VRAM · Laptop pilinde en verimli seçenek".to_string(),
                 recommended: false,
-                specs: vec![
-                    "1.05 GB tek dosya · Saniyeler içinde hazır".to_string(),
-                    "15 katman budanmış + damıtılmış Kumru".to_string(),
-                    "Sıfır ısınma · En düşük kaynak tüketimi".to_string(),
-                ],
             },
         ];
     }
@@ -188,60 +125,33 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
         return vec![
             PresetCard {
                 id: "push".to_string(),
-                eyebrow: "Sınırları Zorla".to_string(),
-                title: "Bilge-5B IQ3_M".to_string(),
-                tagline: "4 GB ekran kartında 5B parametre Bilge gücünü zorla.".to_string(),
                 llm_id: Some("bilge-5b-iq3m".to_string()),
                 llm_label: "Ulanvamos-Bilge-5B WSP · IQ3_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
                 rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 2_439 + 597,
                 vram_est_gb: 3.5,
-                fit_note: format!("{short_gpu} ({vram_gb:.1} GB) VRAM sınırında Bilge-5B deneyimi"),
                 recommended: false,
-                specs: vec![
-                    "144K Bilge sözlüğü 3-bit imatrix ile sıkıştırıldı".to_string(),
-                    "Kompakt Q3_K_M RAG dahil".to_string(),
-                    "~3.5 GB toplam VRAM".to_string(),
-                ],
             },
             PresetCard {
                 id: "recommended".to_string(),
-                eyebrow: "Önerilen · Dengeli".to_string(),
-                title: "Kumru-2B + Auto-RAG".to_string(),
-                tagline: "4 GB GPU için yüksek hız ve kişisel RAG hafızası.".to_string(),
                 llm_id: Some("kumru-2b-q4km".to_string()),
                 llm_label: "Kumru-2B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q4km".to_string()),
                 rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
                 total_mb: 1_391 + 687,
                 vram_est_gb: 2.3,
-                fit_note: format!("{short_gpu} ({vram_gb:.1} GB) için en akıcı ikili"),
                 recommended: true,
-                specs: vec![
-                    "18 katmanlı tam Kumru-2B WSP (imatrix)".to_string(),
-                    "Kişisel notlar ve Auto-RAG tam destek".to_string(),
-                    "~2.3 GB toplam VRAM · Çok hızlı yanıt".to_string(),
-                ],
             },
             PresetCard {
                 id: "light".to_string(),
-                eyebrow: "Ultra Hafif".to_string(),
-                title: "Kumru-Mini-15L".to_string(),
-                tagline: "En küçük ayak izi ile anında sistem geneli tamamlama.".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
                 llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı (Sonradan açılabilir)".to_string(),
                 total_mb: 1_077,
                 vram_est_gb: 1.2,
-                fit_note: "Sadece ~1.2 GB VRAM · Düşük güç tüketimi".to_string(),
                 recommended: false,
-                specs: vec![
-                    "1.05 GB indirme · 15 katman budanmış".to_string(),
-                    "Akıcı ve hafif arka plan çalışması".to_string(),
-                    "Tier-1 + Kumru hibrit motor".to_string(),
-                ],
             },
         ];
     }
@@ -251,60 +161,33 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
         return vec![
             PresetCard {
                 id: "push".to_string(),
-                eyebrow: "Sınırları Zorla".to_string(),
-                title: "Kumru-2B WSP (CPU/RAM)".to_string(),
-                tagline: "Harici GPU olmadan yüksek kaliteli yerel Türkçe AI.".to_string(),
                 llm_id: Some("kumru-2b-q4km".to_string()),
                 llm_label: "Kumru-2B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
                 rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 1_391 + 597,
                 vram_est_gb: 2.2,
-                fit_note: format!("{ram_gb:.0} GB RAM + {} çekirdek CPU üzerinde çalışır", p.cpu_cores),
                 recommended: false,
-                specs: vec![
-                    "Tam 18 katmanlı Kumru-2B + Kompakt Auto-RAG".to_string(),
-                    "Sistem RAM'inde %100 offline çalışır".to_string(),
-                    "~2.2 GB RAM kullanımı".to_string(),
-                ],
             },
             PresetCard {
                 id: "recommended".to_string(),
-                eyebrow: "Önerilen · Dengeli".to_string(),
-                title: "Kumru-Mini-15L + RAG".to_string(),
-                tagline: "Dahili GPU / CPU sistemlerde en hızlı yerel AI + hafıza.".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
                 llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
                 rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 1_077 + 597,
                 vram_est_gb: 1.8,
-                fit_note: format!("{ram_gb:.0} GB RAM için dengeli CPU/iGPU kurulumu"),
                 recommended: true,
-                specs: vec![
-                    "Budanmış 15 katmanlı model ile hızlı CPU yanıtı".to_string(),
-                    "Q3_K_M Bilge Auto-RAG hafızası dahil".to_string(),
-                    "~1.8 GB RAM kullanımı".to_string(),
-                ],
             },
             PresetCard {
                 id: "light".to_string(),
-                eyebrow: "Ultra Hafif".to_string(),
-                title: "Saf Tier-1 Motoru".to_string(),
-                tagline: "Sıfır indirme, <1 ms hız, 50 MB RAM ile saf Türkçe tamamlama.".to_string(),
                 llm_id: None,
                 llm_label: "Tier-1 Türkçe FST + 4-Gram".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı".to_string(),
                 total_mb: 0,
                 vram_est_gb: 0.05,
-                fit_note: "Anında hazır · 0 GB indirme · 0% GPU kullanımı".to_string(),
                 recommended: false,
-                specs: vec![
-                    "<1 ms P95 gecikme · Anlık hayalet metin".to_string(),
-                    "Türkçe ses olayları, kesme eki & Deasciifier".to_string(),
-                    "Sadece ~50 MB RAM".to_string(),
-                ],
             },
         ];
     }
@@ -313,77 +196,35 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
     vec![
         PresetCard {
             id: "push".to_string(),
-            eyebrow: "Sınırları Zorla".to_string(),
-            title: "Kumru-Mini-15L".to_string(),
-            tagline: "En küçük yerel Türkçe LLM modelini RAM'de çalıştır.".to_string(),
             llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
             llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
             rag_id: None,
             rag_label: "Kapalı (Düşük RAM koruması)".to_string(),
             total_mb: 1_077,
             vram_est_gb: 1.2,
-            fit_note: format!("{ram_gb:.0} GB RAM üzerinde hafif yerel AI"),
             recommended: false,
-            specs: vec![
-                "1.05 GB en kompakt Türkçe LLM".to_string(),
-                "~1.2 GB RAM ayak izi".to_string(),
-                "15 katman budanmış + damıtılmış".to_string(),
-            ],
         },
         PresetCard {
             id: "recommended".to_string(),
-            eyebrow: "Önerilen · Dengeli".to_string(),
-            title: "Kumru-Mini + Tier-1".to_string(),
-            tagline: "Düşük bellekli cihazlarda hafif yapay zeka + anlık Tier-1.".to_string(),
             llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
             llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
             rag_id: Some("bilge-13l-rag-q3km".to_string()),
             rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
             total_mb: 1_077 + 597,
             vram_est_gb: 1.8,
-            fit_note: "Hafif yerel AI + kompakt Auto-RAG".to_string(),
             recommended: true,
-            specs: vec![
-                "En hafif LLM + en kompakt RAG ikilisi".to_string(),
-                "Pilde otomatik <1 ms Tier-1'e geçer".to_string(),
-                "~1.8 GB toplam bellek".to_string(),
-            ],
         },
         PresetCard {
             id: "light".to_string(),
-            eyebrow: "Ultra Hafif".to_string(),
-            title: "Saf Tier-1 (<1 ms)".to_string(),
-            tagline: "İndirme olmadan anında çalışır, neredeyse hiç RAM kullanmaz.".to_string(),
             llm_id: None,
             llm_label: "Tier-1 Türkçe FST + 4-Gram".to_string(),
             rag_id: None,
             rag_label: "Kapalı".to_string(),
             total_mb: 0,
             vram_est_gb: 0.05,
-            fit_note: "Her bilgisayarda <1 ms · 50 MB RAM".to_string(),
             recommended: false,
-            specs: vec![
-                "0 GB indirme · Anında aktif".to_string(),
-                "Tam Türkçe morfoloji ve Deasciifier".to_string(),
-                "Sıfır pil ve GPU tüketimi".to_string(),
-            ],
         },
     ]
-}
-
-fn shorten_gpu_name(name: &str) -> String {
-    let trimmed = name
-        .replace("NVIDIA GeForce ", "")
-        .replace("AMD Radeon(TM) ", "Radeon ")
-        .replace("AMD Radeon ", "Radeon ")
-        .replace("Intel(R) ", "Intel ")
-        .replace(" Laptop GPU", "");
-    let s = trimmed.trim();
-    if s.is_empty() {
-        "GPU".to_string()
-    } else {
-        s.to_string()
-    }
 }
 
 fn classify_tier_label(vram_mb: u64, total_ram_mb: u64, has_cuda: bool) -> String {

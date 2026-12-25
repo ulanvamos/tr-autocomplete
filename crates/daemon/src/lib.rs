@@ -1,10 +1,12 @@
 //! System-wide Turkish autocomplete daemon orchestration, configuration, and Windows tray service.
 
 pub mod app;
+pub mod apps;
 pub mod config;
 pub mod controller;
 pub mod dashboard;
 pub mod hardware;
+pub mod install;
 pub mod metrics;
 pub mod models;
 pub mod notes;
@@ -13,6 +15,7 @@ pub mod panel_window;
 pub mod runtime;
 pub mod secure_file;
 pub mod settings;
+pub mod snippets;
 pub mod tray;
 pub mod update;
 pub mod usage;
