@@ -74,7 +74,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "light".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-                llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı (Sonradan açılabilir)".to_string(),
                 total_mb: 1_077,
@@ -110,7 +110,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "light".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-                llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı (Sonradan açılabilir)".to_string(),
                 total_mb: 1_077,
@@ -136,7 +136,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "recommended".to_string(),
                 llm_id: Some("kumru-2b-q4km".to_string()),
-                llm_label: "Kumru-2B WSP · Q4_K_M".to_string(),
+                llm_label: "TRFlow-Kumru-2B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q4km".to_string()),
                 rag_label: "TRFlow-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
                 total_mb: 1_391 + 687,
@@ -146,7 +146,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "light".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-                llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı (Sonradan açılabilir)".to_string(),
                 total_mb: 1_077,
@@ -162,7 +162,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "push".to_string(),
                 llm_id: Some("kumru-2b-q4km".to_string()),
-                llm_label: "Kumru-2B WSP · Q4_K_M".to_string(),
+                llm_label: "TRFlow-Kumru-2B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
                 rag_label: "TRFlow-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 1_391 + 597,
@@ -172,7 +172,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "recommended".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-                llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
                 rag_label: "TRFlow-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 1_077 + 597,
@@ -197,7 +197,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
         PresetCard {
             id: "push".to_string(),
             llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-            llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+            llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
             rag_id: None,
             rag_label: "Kapalı (Düşük RAM koruması)".to_string(),
             total_mb: 1_077,
@@ -207,7 +207,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
         PresetCard {
             id: "recommended".to_string(),
             llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-            llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+            llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
             rag_id: Some("bilge-13l-rag-q3km".to_string()),
             rag_label: "TRFlow-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
             total_mb: 1_077 + 597,

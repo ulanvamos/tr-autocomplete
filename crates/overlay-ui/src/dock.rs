@@ -99,7 +99,9 @@ impl DockState {
     /// Shown while there is no suggestion: the program's name, and the model if a larger one runs.
     fn idle_text(&self) -> String {
         if self.ai_active && !self.ai_backend_label.is_empty() {
-            format!("TR · {}", self.ai_backend_label)
+            // Short, and the program's name is there already.
+            let model = self.ai_backend_label.trim_start_matches("TRFlow-");
+            format!("TR · {model}")
         } else {
             "TR Flow".to_string()
         }
@@ -1310,6 +1312,8 @@ mod tests {
         assert_eq!(light.idle_text(), "TR Flow");
         assert_eq!(DockState { ai_active: false, ..DockState::default() }.idle_text(), "TR Flow");
         assert_eq!(DockState::default().idle_text(), "TR · Kumru");
+        let large = DockState { ai_backend_label: "TRFlow-Bilge-5B WSP".into(), ..DockState::default() };
+        assert_eq!(large.idle_text(), "TR · Bilge-5B WSP");
     }
 
     #[test]

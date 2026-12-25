@@ -25,7 +25,7 @@ Klavye & Odak (WH_KEYBOARD_LL + UIA Fail-Closed Parola/Uygulama Kapısı)
   │    + TR-Flow-30M: uygulamanın içinde, 2 işlemci çekirdeğinde çalışan 33 MB'lık dil modeli
   │
   ├──▶ Katman 2 · Yerel Türkçe LLM (llama-server, prizde otomatik / pilde kapalı)
-  │      TRFlow-Bilge-5B WSP · Kumru-2B WSP · Kumru-Mini-15L WSP
+  │      TRFlow-Bilge-5B WSP · TRFlow-Kumru-2B WSP · TRFlow-Kumru-Mini-15L WSP
   │      (İsteğe bağlı: kendi API anahtarın)
   │
   └──▶ Katman 3 · Kişisel Hafıza & Auto-RAG
@@ -65,8 +65,8 @@ Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek 
 | Rol | Model | Repo | Quantizationlar |
 | :--- | :--- | :--- | :--- |
 | **LLM · 5B** | `TRFlow-Bilge-5B WSP` *(24L / 5.21B)* | [`ulanvamos/TRFlow-Bilge-5B-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Bilge-5B-WSP-GGUF) | `Q4_K_M`, `IQ4_XS`, `IQ3_M` |
-| **LLM · 2B** | `Kumru-2B WSP` *(18L / 2.38B)* | [`ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF) · [`kumru-2b-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/TRFlow-Kumru-2B-WSP-GGUF) | `Q8_0`, `Q5_K_M`, `Q4_K_M`, `IQ4_XS` |
-| **LLM · 15L** | `Kumru-Mini-15L WSP` *(15L / 2.03B)* | [`ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF) | `IQ4_XS` |
+| **LLM · 2B** | `TRFlow-Kumru-2B WSP` *(18L / 2.38B)* | [`ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF) · [`kumru-2b-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/TRFlow-Kumru-2B-WSP-GGUF) | `Q8_0`, `Q5_K_M`, `Q4_K_M`, `IQ4_XS` |
+| **LLM · 15L** | `TRFlow-Kumru-Mini-15L WSP` *(15L / 2.03B)* | [`ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF) | `IQ4_XS` |
 | **RAG · 13L** | `TRFlow-Bilge-Mini-13L RAG` *(13L / 1.09B)* | [`ulanvamos/TRFlow-Bilge-Mini-13L-RAG-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Bilge-Mini-13L-RAG-GGUF) | `Q8_0`, `Q4_K_M`, `Q3_K_M` |
 | **RAG · 16L** | `TRFlow-Bilge-1B RAG` *(16L / 1.27B)* | [`ulanvamos/TRFlow-Bilge-1B-RAG-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Bilge-1B-RAG-GGUF) | `Q4_K_M`, `IQ4_XS`, `Q3_K_M` |
 
@@ -86,13 +86,13 @@ Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek 
 | :--- | ---: | ---: | ---: | ---: |
 | Tier-1 (LLM kapalı) | <1 ms | 1.3 ms | – | – |
 | TR-Flow-30M `Q8_0` · 2 işlemci çekirdeği (uygulamayla gelir) | 13 ms | 20 ms | – | ~35 MB |
-| Kumru-Mini-15L `IQ4_XS` · Vulkan (otomatik kurulan) | 50 ms | 54 ms | 1.1 GB | ~1.2 GB |
+| TRFlow-Kumru-Mini-15L `IQ4_XS` · Vulkan (otomatik kurulan) | 50 ms | 54 ms | 1.1 GB | ~1.2 GB |
 | Kumru-2B `Q4_K_M` · Vulkan (otomatik kurulan) | 60 ms | 66 ms | 1.4 GB | ~1.6 GB |
 | Kumru-2B `Q4_K_M` · CUDA (elle kurulan) | 43 ms | 61 ms | 1.5 GB | ~1.8 GB |
-| Kumru-Mini-15L `IQ4_XS` · yalnızca CPU | 190 ms | 215 ms | – | ~1.1 GB |
+| TRFlow-Kumru-Mini-15L `IQ4_XS` · yalnızca CPU | 190 ms | 215 ms | – | ~1.1 GB |
 
 - **TRFlow.exe boştayken:** ~73 MB RAM, ~%1 tek çekirdek CPU.
-- **Tuş tasarrufu** (eğitimde kullanılmamış 300 web/haber/sohbet cümlesi): yalnızca sözlük %14.5, hafif motor (sözlük + TR-Flow-30M) %17.8, sözlük + Kumru-Mini-15L %17.2, sözlük + Kumru-2B %17.9. Kalıp ifadelerin sık geçtiği mesaj ve e-postalarda oran belirgin biçimde yükselir (24 cümlelik senaryo setinde yaklaşık %34-38).
+- **Tuş tasarrufu** (eğitimde kullanılmamış 300 web/haber/sohbet cümlesi): yalnızca sözlük %14.5, hafif motor (sözlük + TR-Flow-30M) %17.8, sözlük + TRFlow-Kumru-Mini-15L %17.2, sözlük + Kumru-2B %17.9. Kalıp ifadelerin sık geçtiği mesaj ve e-postalarda oran belirgin biçimde yükselir (24 cümlelik senaryo setinde yaklaşık %34-38).
 - Vulkan motorunun bir bilgisayardaki **ilk** açılışı bir dakikayı bulabilir; sonrakiler birkaç saniyedir.
 
 Kendi sisteminizde ölçmek için: `cargo run --release -p semantic-llm --bin kumru-bench -- --llm-model <model.gguf>` ve `cargo run --release -p replay_eval -- --llm-model <model.gguf>`.

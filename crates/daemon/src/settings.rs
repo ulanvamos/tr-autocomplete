@@ -213,11 +213,11 @@ pub fn friendly_model_label(path: &Path) -> String {
         .unwrap_or("")
         .to_ascii_lowercase();
     if fname.contains("bilge-5b") || fname.contains("bilge-mini-5b") {
-        "Bilge-5B WSP".to_string()
+        "TRFlow-Bilge-5B WSP".to_string()
     } else if fname.contains("mini-15l") {
-        "Kumru-15L WSP".to_string()
+        "TRFlow-Kumru-Mini-15L WSP".to_string()
     } else if fname.contains("kumru") && fname.contains("wsp") {
-        "Kumru-2B WSP".to_string()
+        "TRFlow-Kumru-2B WSP".to_string()
     } else if fname.contains("kumru") {
         "Kumru-2B".to_string()
     } else if !fname.is_empty() {
@@ -514,19 +514,19 @@ mod tests {
             friendly_model_label(Path::new(
                 "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf"
             )),
-            "Bilge-5B WSP"
+            "TRFlow-Bilge-5B WSP"
         );
         assert_eq!(
             friendly_model_label(Path::new(
                 "./artifacts/llm/kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf"
             )),
-            "Kumru-2B WSP"
+            "TRFlow-Kumru-2B WSP"
         );
         assert_eq!(
             friendly_model_label(Path::new(
                 "./artifacts/llm/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf"
             )),
-            "Kumru-15L WSP"
+            "TRFlow-Kumru-Mini-15L WSP"
         );
     }
 
