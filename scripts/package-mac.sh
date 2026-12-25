@@ -36,7 +36,8 @@ cp "$builtin" "$app/Contents/Resources/artifacts/tier15/"
 cp PRIVACY.md LICENSE NOTICE "$app/Contents/Resources/"
 sed "s/@VERSION@/$version/g" packaging/Info.plist > "$app/Contents/Info.plist"
 
-icon=$(ls -t target/$target/release/build/daemon*/out/trflow_app_1024.png target/$target/release/build/daemon*/*/out/trflow_app_1024.png 2>/dev/null | head -1)
+icon=$(find "target/$target/release/build" -name trflow_app_1024.png -print -quit)
+test -n "$icon"
 set="$stage/TRFlow.iconset"
 mkdir -p "$set"
 for size in 16 32 128 256 512; do

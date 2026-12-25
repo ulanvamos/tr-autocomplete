@@ -334,6 +334,14 @@ mod tests {
         let release = |assets| ReleaseResponse { tag_name: "v9.0.0".into(), assets };
         let zip = "TRFlow-v9.0.0-win64.zip";
 
+        if cfg!(target_os = "macos") {
+            // The page is opened, and only for a release a Mac can use.
+            assert!(newer_release(&release(vec![asset(zip, Some(&good))]), "1.2.1").is_none());
+            let dmg = release(vec![asset("TRFlow-v9.0.0-mac.dmg", Some(&good))]);
+            assert_eq!(newer_release(&dmg, "1.2.1").unwrap().package, None);
+            assert!(newer_release(&dmg, "9.0.0").is_none());
+            return;
+        }
         let found = newer_release(&release(vec![asset(zip, Some(&good))]), "1.2.1").unwrap();
         assert_eq!(found.version, "9.0.0");
         assert_eq!(found.package.unwrap().sha256, "a1".repeat(32));

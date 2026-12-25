@@ -84,6 +84,10 @@ impl Layout {
             *dead = 0;
             return String::new();
         }
+        if len > 0 {
+            // Text has come out, so no accent waits any more; macOS may leave its state behind.
+            *dead = 0;
+        }
         String::from_utf16_lossy(&buf[..len.min(buf.len())])
     }
 
@@ -226,6 +230,7 @@ pub(crate) mod tests {
         assert!(decoder.is_pending());
         assert_eq!(decoder.decode(&layout, 0, &ModifierState::default()), "â");
         assert!(!decoder.is_pending());
+        assert_eq!(decoder.decode(&layout, 0, &ModifierState::default()), "a");
     }
 
     #[test]
