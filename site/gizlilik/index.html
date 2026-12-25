@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TR Flow: KVKK, gizlilik ve kullanım koşulları</title>
+  <meta name="description" content="TR Flow neyi bilgisayarında saklar, ne zaman internete bağlanır, hangi koşullarla kullanılır." />
+  <meta name="theme-color" content="#cfd2ff" />
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="tr_TR" />
+  <meta property="og:title" content="TR Flow: KVKK, gizlilik ve kullanım koşulları" />
+  <meta property="og:description" content="TR Flow neyi bilgisayarında saklar, ne zaman internete bağlanır, hangi koşullarla kullanılır." />
+  <meta property="og:url" content="https://trflow.dev/gizlilik/" />
+  <meta property="og:image" content="https://trflow.dev/paylasim.png" />
+  <link rel="canonical" href="https://trflow.dev/gizlilik/" />
+  <link rel="icon" type="image/svg+xml" href="../favicon.svg" />
+  <script>
+    document.documentElement.className = "js" + (/Android|iPhone|iPad|iPod/.test(navigator.userAgent)
+      || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1) ? " phone" : "");
+  </script>
+  <link rel="stylesheet" href="../stil.css" />
+</head>
+<body>
+  <main class="band first page violet">
+    <div class="wrap">
+      <header>
+        <a class="logo" href="../">TR Flow</a>
+        <nav aria-label="Sayfalar"><a href="../">Ana sayfa</a><a href="../#kurulum">Kurulum</a><a href="../gizlilik/" aria-current="page">Gizlilik</a><a href="../yenilikler/">Yenilikler</a></nav>
+        <a class="btn small on-computer" href="../#indir">İndir</a>
+      </header>
+      <h1 class="big">Yazdıkların bu <span class="m">bilgisayarda kalır</span></h1>
+      <p class="lead">KVKK, gizlilik ve kullanım koşullarının tamamı.</p>
+      <!-- Same text as PRIVACY.md in the repository. Change both together. -->
+      <div class="prose">
+        <h2>1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</h2>
+        <p>TR Flow (<strong><code>tr-autocomplete</code></strong>) tamamen <strong>cihaz içi (yerel)</strong> çalışacak şekilde tasarlanmıştır.</p>
+        <ul>
+          <li><strong>Veri Toplama Yoktur:</strong> Uygulama geliştiricisine veya herhangi bir üçüncü taraf sunucuya tuş vuruşları, yazılan metinler, notlar, analitik veya telemetri verisi <strong>gönderilmez</strong>.</li>
+          <li><strong>Yerel Saklama:</strong> Yazma stiliniz, kişisel notlarınız, otomatik yakalanan cümleleriniz (en fazla 500), bunların vektörleri ve varsa yapay zekâ servisi API anahtarlarınız yalnızca kendi bilgisayarınızda (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows <strong>DPAPI</strong> ile şifrelenerek saklanır. Kullanım istatistikleri yalnızca günlük sayılardan oluşur, metin içermez. Otomatik cümle yakalama varsayılan olarak açıktır ve <strong>Hafıza &amp; RAG</strong> sekmesinden kapatılabilir.</li>
+          <li><strong>Hassas Veri Koruması:</strong> Parola alanları (<code>IsPassword</code>), IDE/terminaller, şifre yöneticileri, T.C. Kimlik No, TR IBAN, kredi kartı numaraları, API anahtarları ve tek kullanımlık doğrulama kodları (OTP) otomatik olarak engellenir ve kaydedilmez.</li>
+          <li><strong>Tam Kontrol:</strong> Gizlilik sekmesinden tüm kişisel verilerinizi tek tıkla JSON olarak dışa aktarabilir veya kalıcı olarak silebilirsiniz. Dışa aktarılan dosya şifresizdir; API anahtarları dosyaya eklenmez.</li>
+        </ul>
+        <h2>2. İsteğe Bağlı Ağ İstekleri</h2>
+        <p>Tamamlama varsayılan olarak çevrimdışı çalışır. Ağ erişimi yalnızca aşağıdaki durumlarda gerçekleşir:</p>
+        <ol>
+          <li><strong>Model İndirme:</strong> Kullanıcı <strong>Modeller</strong> veya <strong>Hafıza &amp; RAG</strong> sekmesinden bir GGUF dosyası indirmeyi başlattığında Hugging Face sunucularından dosya indirilir.</li>
+          <li><strong>Yerel AI Motoru:</strong> Bir model kurulduğunda motor (<code>llama-server</code>) henüz yoksa, llama.cpp projesinin resmî GitHub sürümünden indirilir ve SHA-256 ile doğrulanır.</li>
+          <li><strong>Katalog ve Sürüm Kontrolü:</strong> Açılışta GitHub üzerinden güncel model listesi ve en son TR Flow sürüm numarası okunur (hiçbir kullanıcı verisi gönderilmez).</li>
+          <li><strong>İsteğe Bağlı Yapay Zekâ Servisi:</strong> Kullanıcı kendi API anahtarını girip bir servisi (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığı OpenAI uyumlu bir adres) özellikle seçerse, tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Şifresiz (<code>http://</code>) adres yalnızca bu bilgisayardaki sunucular için kabul edilir.</li>
+        </ol>
+        <h2>3. Kullanım Koşulları ve Sorumluluk Reddi</h2>
+        <ul>
+          <li>TR Flow'un kaynak kodu herkese açıktır ve <strong>PolyForm Noncommercial 1.0.0</strong> (ticari olmayan kullanım) lisansı kapsamında <strong>"olduğu gibi" (AS IS)</strong>, herhangi bir garanti verilmeksizin sunulur.</li>
+          <li>Otomatik tamamlama önerileri istatistiksel ve yapay zeka tabanlıdır; oluşturulan metinlerin doğruluğundan ve kullanımından kullanıcı sorumludur.</li>
+          <li>Uygulama yasa dışı, zararlı veya üçüncü taraf haklarını ihlal eden amaçlarla kullanılamaz.</li>
+        </ul>
+        <h2>4. Model Lisansları ve Atıflar</h2>
+        <ul>
+          <li><strong>Kumru-2B Tabanı:</strong> Apache-2.0 (<code>vngrs/Kumru-2B-Base</code>).</li>
+          <li><strong>TRFlow-Bilge Türev Modelleri:</strong> <strong>Bilge ile geliştirilmiştir / Built with Bilge</strong> — <a href="https://bilge.gov.tr/license">TÜBİTAK Bilge Topluluk Lisansı (<code>bilge-community-1.0</code>)</a>. Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.</li>
+        </ul>
+      </div>
+        <footer>
+          <p><a href="https://github.com/ulanvamos/tr-autocomplete">GitHub</a><a href="../yenilikler/">Yenilikler</a><a href="https://github.com/ulanvamos/tr-autocomplete/blob/main/LICENSE">Lisans</a><a href="../gizlilik/">Gizlilik</a></p>
+          <p>© 2026 Abdullah Kasım Özkan. TR Flow, PolyForm Noncommercial 1.0.0 ile lisanslıdır. Kumru tabanı Apache-2.0, llama.cpp MIT lisanslıdır. Hafif motorun modeli FineWeb-2 (ODC-BY 1.0) ve OPUS-100 metinleriyle eğitildi. TRFlow-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong> (<a href="https://bilge.gov.tr/license">bilge.gov.tr/license</a>), resmî bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir. Bu sayfa çerez ve izleme kullanmaz.</p>
+        </footer>
+    </div>
+  </main>
+  <script src="../ortak.js"></script>
+</body>
+</html>
