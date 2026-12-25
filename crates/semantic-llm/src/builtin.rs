@@ -15,7 +15,7 @@ use tracing::info;
 use crate::answer::{LocalAnswer, SemanticRules, WordGuess};
 use crate::client::{build_prompt_context, PromptContext, DEFAULT_PROMPT_WINDOW_WORDS};
 use crate::power::SemanticMode;
-use crate::provider::{SemanticPredictionResult, SentenceNote};
+use crate::provider::{NoteSearch, SemanticPredictionResult, SentenceNote};
 
 /// More cores hardly make it faster, but take them from the program the user is typing in.
 const THREADS: usize = 2;
@@ -53,6 +53,7 @@ struct Slot {
 
 struct Shared {
     model: Arc<Tier15Model>,
+    notes: EmbeddedRagStore,
     rules: SemanticRules,
     slot: Mutex<Slot>,
     /// Id of the newest request; older ones are dropped.
@@ -77,6 +78,7 @@ impl BuiltinProvider {
             .map_err(|e| CoreError::InvalidFormat(format!("{}: {e}", path.display())))?;
         info!(ms = started.elapsed().as_millis(), "Built-in model loaded");
         let shared = Arc::new(Shared {
+            notes: EmbeddedRagStore::new(Arc::clone(&model)),
             model,
             rules,
             slot: Mutex::default(),
@@ -96,6 +98,13 @@ impl BuiltinProvider {
             results,
             worker: Mutex::new(Some(worker)),
         })
+    }
+
+    /// The search in those notes, for a larger model that has none of its own.
+    #[must_use]
+    pub fn note_search(&self) -> NoteSearch {
+        let shared = Arc::clone(&self.shared);
+        Arc::new(move |sentence| shared.notes.retrieve_context(sentence, 1, 240))
     }
 
     /// Replaces the personal notes the model may use, as `(id, title, text)`.
@@ -254,14 +263,13 @@ fn run(
     inbox: &Receiver<Command>,
     outbox: &Sender<SemanticPredictionResult>,
 ) {
-    let notes = EmbeddedRagStore::new(Arc::clone(&shared.model));
     let mut note = SentenceNote::default();
     let mut state = shared.model.new_state();
     while let Ok(command) = inbox.recv() {
         let (id, context) = match command {
             Command::Predict(id, context) => (id, context),
             Command::Notes(list) => {
-                notes.sync_notes(&list);
+                shared.notes.sync_notes(&list);
                 note = SentenceNote::default();
                 continue;
             }
@@ -275,7 +283,7 @@ fn run(
                 .is_ok_and(|slot| slot.context_key == context.context_key);
             if !known {
                 let key = &context.context_key;
-                let prefix = note.for_prompt(key, |sentence| notes.retrieve_context(sentence, 1, 240));
+                let prefix = note.for_prompt(key, |sentence| shared.notes.retrieve_context(sentence, 1, 240));
                 let next = shared.model.next_words(&mut state, &format!("{prefix}{key}"), FOLLOWED);
                 if shared.is_newest(id) {
                     if let Ok(mut slot) = shared.slot.lock() {
@@ -286,12 +294,14 @@ fn run(
             if shared.is_newest(id) {
                 let typed = &context.current_word;
                 let answer = shared.answer(&context).unwrap_or_default();
+                let shortlist = answer.rank(&[], typed, &shared.rules);
+                let suggestion = answer
+                    .choose_from_ranked(&shortlist, typed, &shared.rules)
+                    .and_then(|c| c.to_suggestion_for_prefix(typed));
                 let _ = outbox.send(SemanticPredictionResult {
                     generation_id: id,
-                    suggestion: answer
-                        .choose(&[], typed, &shared.rules)
-                        .and_then(|c| c.to_suggestion_for_prefix(typed)),
-                    shortlist: answer.rank(&[], typed, &shared.rules),
+                    suggestion,
+                    shortlist,
                     context_key: context.context_key,
                     buffer_snapshot: context.buffer_snapshot,
                     latency_us: started.elapsed().as_micros() as u64,
@@ -341,5 +351,9 @@ mod tests {
         p.set_notes(vec![(1, "Adım".into(), "Benim adım Abdullah".into())]);
         assert_eq!(likeliest("Merhaba benim adım "), "Abdullah");
         assert_ne!(likeliest("Yarın sabah erkenden "), "Abdullah");
+        // A larger model finds the same note.
+        let search = p.note_search();
+        assert!(search("Merhaba benim adım").is_some_and(|n| n.contains("Abdullah")));
+        assert_eq!(search("Yarın sabah erkenden"), None);
     }
 }

@@ -6,8 +6,8 @@ use std::path::Path;
 
 use crate::answer::SpaceStyle;
 
-/// GPT-2 style vocabularies write a space as this character.
-const SPACE: char = 'Ġ';
+/// GPT-2 style vocabularies write a space as UTF-8 `Ġ` (`0xC4 0xA0`).
+const SPACE_UTF8: &[u8; 2] = b"\xC4\xA0";
 const TYPE_STRING: u32 = 8;
 const TYPE_ARRAY: u32 = 9;
 /// No text in a model's header is longer than this; a damaged file is not read further.
@@ -17,7 +17,7 @@ const MAX_TEXT: u64 = 16 * 1024 * 1024;
 /// case, if the file cannot be read.
 #[must_use]
 pub fn space_style(path: &Path) -> SpaceStyle {
-    match File::open(path).and_then(|f| read_space_style(BufReader::new(f))) {
+    match File::open(path).and_then(|f| read_space_style(BufReader::with_capacity(64 * 1024, f))) {
         Ok(Some(style)) => style,
         _ => SpaceStyle::First,
     }
@@ -30,18 +30,24 @@ fn read_space_style<R: Read + Seek>(mut r: R) -> io::Result<Option<SpaceStyle>> 
     let _version = read_u32(&mut r)?;
     let _tensors = read_u64(&mut r)?;
     let entries = read_u64(&mut r)?;
+    let mut scratch = Vec::with_capacity(256);
     for _ in 0..entries {
-        let key = read_text(&mut r)?;
+        read_text_into(&mut r, &mut scratch)?;
         let kind = read_u32(&mut r)?;
-        if key == b"tokenizer.ggml.tokens" && kind == TYPE_ARRAY {
+        if scratch.as_slice() == b"tokenizer.ggml.tokens" && kind == TYPE_ARRAY {
             let _strings = read_u32(&mut r)?;
             let count = read_u64(&mut r)?;
             let (mut first, mut last) = (0u64, 0u64);
             for _ in 0..count {
-                let piece = String::from_utf8_lossy(&read_text(&mut r)?).into_owned();
-                if piece.chars().any(|c| c != SPACE) {
-                    first += u64::from(piece.starts_with(SPACE));
-                    last += u64::from(piece.ends_with(SPACE));
+                read_text_into(&mut r, &mut scratch)?;
+                let b = scratch.as_slice();
+                // Skip tokens made exclusively of `Ġ` characters.
+                let all_space = !b.is_empty()
+                    && b.len().is_multiple_of(2)
+                    && b.as_chunks::<2>().0.iter().all(|c| c == SPACE_UTF8);
+                if !all_space {
+                    first += u64::from(b.starts_with(SPACE_UTF8));
+                    last += u64::from(b.ends_with(SPACE_UTF8));
                 }
             }
             let style = if last > first { SpaceStyle::Last } else { SpaceStyle::First };
@@ -54,7 +60,11 @@ fn read_space_style<R: Read + Seek>(mut r: R) -> io::Result<Option<SpaceStyle>> 
 
 fn skip_value<R: Read + Seek>(r: &mut R, kind: u32) -> io::Result<()> {
     if kind == TYPE_STRING {
-        return read_text(r).map(drop);
+        let len = read_u64(r)?;
+        if len > MAX_TEXT {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        return skip(r, len);
     }
     if kind != TYPE_ARRAY {
         return skip(r, size_of(kind)?);
@@ -63,7 +73,11 @@ fn skip_value<R: Read + Seek>(r: &mut R, kind: u32) -> io::Result<()> {
     let count = read_u64(r)?;
     if of == TYPE_STRING {
         for _ in 0..count {
-            read_text(r)?;
+            let len = read_u64(r)?;
+            if len > MAX_TEXT {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            skip(r, len)?;
         }
         return Ok(());
     }
@@ -85,14 +99,13 @@ fn skip<R: Seek>(r: &mut R, bytes: u64) -> io::Result<()> {
     r.seek(SeekFrom::Current(bytes)).map(drop)
 }
 
-fn read_text<R: Read>(r: &mut R) -> io::Result<Vec<u8>> {
+fn read_text_into<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<()> {
     let len = read_u64(r)?;
     if len > MAX_TEXT {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut text = vec![0; len as usize];
-    r.read_exact(&mut text)?;
-    Ok(text)
+    buf.resize(len as usize, 0);
+    r.read_exact(buf)
 }
 
 fn read_bytes<const N: usize, R: Read>(r: &mut R) -> io::Result<[u8; N]> {

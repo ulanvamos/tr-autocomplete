@@ -1,6 +1,6 @@
 //! Wispr Flow-inspired floating bottom-center glass status & live suggestion capsule.
 //!
-//! Renders on a dedicated click-through, non-activating `WS_EX_LAYERED` Win32 window using
+//! Can be dragged with the mouse; a double click puts it back. Renders on a dedicated non-activating `WS_EX_LAYERED` Win32 window using
 //! Direct2D + DirectWrite + 32-bit premultiplied DIBSection + `UpdateLayeredWindow`.
 //! Never steals focus, never calls `GetDC`/`GetPixel`, and updates asynchronously so the
 //! daemon event loop and keyboard hook are never blocked.
@@ -37,18 +37,23 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
     MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTOPRIMARY,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WM_SETFOCUS, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage,
+    UpdateLayeredWindow, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HWND_TOPMOST, IDC_SIZEALL,
+    MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_SETFOCUS, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::layout::DEFAULT_ACCEPT_BADGE_LABEL;
@@ -60,6 +65,10 @@ const DEFAULT_FONT_FAMILY: PCWSTR = w!("Segoe UI");
 const TURKISH_LOCALE: PCWSTR = w!("tr-TR");
 const DOCK_BOTTOM_MARGIN_DIP: f32 = 14.0;
 const DOCK_MAX_SUGGESTION_CHARS: usize = 36;
+/// `wParam` bit of mouse messages while the left button is down.
+const MK_LBUTTON: usize = 1;
+/// Mouse travel in pixels before a press counts as dragging.
+const DRAG_THRESHOLD: i32 = 4;
 
 static DOCK_CLASS_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -70,7 +79,7 @@ pub struct DockState {
     pub visible: bool,
     /// Whether autocomplete is currently paused.
     pub paused: bool,
-    /// Short label for the active AI backend (`"Kumru"`, `"Gemini"`, or `"Tier-1"`).
+    /// Short label for the active AI backend (`"Kumru"`, `"Gemini"`); empty for the light engine.
     pub ai_backend_label: String,
     /// Whether semantic AI is currently active/enabled.
     pub ai_active: bool,
@@ -80,10 +89,23 @@ pub struct DockState {
     pub accept_badge: String,
     /// Active suggestion preview text (when `Some`, the capsule expands cleanly to display it).
     pub active_suggestion_text: Option<String>,
-    /// Short source badge for the active suggestion (e.g. `"Kumru"`, `"Tier-1"`, `"Stil"`).
+    /// Short source badge for the active suggestion (e.g. `"Kumru"`, `"Stil"`).
     pub suggestion_source_label: Option<String>,
     /// Confidence score `[0.0, 1.0]` of the active suggestion.
     pub confidence: f32,
+}
+
+impl DockState {
+    /// Shown while there is no suggestion: the program's name, and the model if a larger one runs.
+    fn idle_text(&self) -> String {
+        if self.ai_active && !self.ai_backend_label.is_empty() {
+            // Short, and the program's name is there already.
+            let model = self.ai_backend_label.trim_start_matches("TRFlow-");
+            format!("TR · {model}")
+        } else {
+            "TR Flow".to_string()
+        }
+    }
 }
 
 impl Default for DockState {
@@ -112,9 +134,22 @@ pub struct DockGeometry {
     pub dpi: u32,
 }
 
-/// Computes the bottom-center screen position for the floating capsule inside `work_area`.
+/// What the user did to the capsule with the mouse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockEvent {
+    Moved(DockPlace),
+    /// Pressed the button that hides it.
+    Closed,
+}
+
+/// Where the user put the middle of the capsule, in screen pixels; `None` for the usual place.
+pub type DockPlace = Option<(i32, i32)>;
+
+/// Computes the screen position of the floating capsule inside `work_area`: around `place`, or at
+/// the bottom center.
 #[must_use]
 pub fn compute_dock_geometry(
+    place: DockPlace,
     work_area: Rect,
     dpi: u32,
     width_px: i32,
@@ -127,8 +162,17 @@ pub fn compute_dock_geometry(
     let w = width_px.clamp(120, max_w);
     let h = height_px.clamp(24, 64);
 
-    let x = work_area.x + (work_area.width - w) / 2;
-    let y = (work_area.y + work_area.height - h - margin_bottom).max(work_area.y + 8);
+    let (x, y) = match place {
+        // Kept on the screen, also when it grows for a suggestion or a monitor is gone.
+        Some((cx, cy)) => (
+            (cx - w / 2).min(work_area.right() - w).max(work_area.x),
+            (cy - h / 2).min(work_area.bottom() - h).max(work_area.y),
+        ),
+        None => (
+            work_area.x + (work_area.width - w) / 2,
+            (work_area.y + work_area.height - h - margin_bottom).max(work_area.y + 8),
+        ),
+    };
 
     DockGeometry {
         x,
@@ -172,6 +216,7 @@ enum DockCmd {
 /// Non-blocking handle to the Wispr Flow floating bottom-center glass capsule window.
 pub struct FloatingDockWindow {
     tx: Sender<DockCmd>,
+    events: Receiver<DockEvent>,
     hwnd_raw: isize,
     last_state: Option<DockState>,
     worker: Option<JoinHandle<()>>,
@@ -188,21 +233,23 @@ impl std::fmt::Debug for FloatingDockWindow {
 
 impl FloatingDockWindow {
     /// Spawns the floating glass capsule UI thread and initializes Direct2D/DirectWrite.
-    pub fn spawn(initial: DockState) -> Result<Self, CoreError> {
+    pub fn spawn(initial: DockState, place: DockPlace) -> Result<Self, CoreError> {
         let (tx, rx) = unbounded::<DockCmd>();
         let (init_tx, init_rx) = bounded::<Result<isize, CoreError>>(1);
+        let (event_tx, events) = unbounded();
         let init_state = initial.clone();
 
         let worker = thread::Builder::new()
             .name("overlay-dock".to_string())
             .spawn(move || {
-                dock_thread_main(rx, init_tx, init_state);
+                dock_thread_main(rx, init_tx, init_state, place, event_tx);
             })
             .map_err(|e| CoreError::Render(format!("failed to spawn overlay-dock thread: {e}")))?;
 
         match init_rx.recv() {
             Ok(Ok(hwnd_raw)) => Ok(Self {
                 tx,
+                events,
                 hwnd_raw,
                 last_state: Some(initial),
                 worker: Some(worker),
@@ -218,6 +265,11 @@ impl FloatingDockWindow {
                 ))
             }
         }
+    }
+
+    /// What the user has done to the capsule since the last call.
+    pub fn events(&self) -> impl Iterator<Item = DockEvent> + '_ {
+        self.events.try_iter()
     }
 
     /// Asynchronously updates the floating capsule if `state` changed since the previous call.
@@ -444,10 +496,28 @@ struct DockUiState {
     surface: SurfaceBuffer,
     theme_resolver: ThemeResolver,
     visible: bool,
+    place: DockPlace,
+    /// Middle of the capsule as last drawn.
+    middle: (i32, i32),
+    drag: Option<Drag>,
+    /// The mouse is over the capsule, which shows the button that hides it.
+    hovered: bool,
+    /// Left edge of that button on the screen.
+    close_from: i32,
+    /// The left button went down on it.
+    closing: bool,
+}
+
+/// The left button is down on the capsule.
+struct Drag {
+    from: POINT,
+    /// From the mouse to the middle of the capsule.
+    grip: (i32, i32),
+    moving: bool,
 }
 
 impl DockUiState {
-    fn new() -> Result<Self, CoreError> {
+    fn new(place: DockPlace) -> Result<Self, CoreError> {
         let hwnd = create_dock_window()?;
 
         let d2d_factory: ID2D1Factory =
@@ -469,6 +539,12 @@ impl DockUiState {
             surface,
             theme_resolver: ThemeResolver::new(),
             visible: false,
+            place,
+            middle: (0, 0),
+            drag: None,
+            hovered: false,
+            close_from: i32::MAX,
+            closing: false,
         })
     }
 
@@ -481,13 +557,105 @@ impl DockUiState {
         }
     }
 
+    /// Shows or hides the closing button.
+    fn set_hovered(&mut self, hovered: bool, state: &DockState) {
+        if hovered == self.hovered {
+            return;
+        }
+        self.hovered = hovered;
+        if hovered {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: `track` outlives the call; the window belongs to this thread.
+            let _ = unsafe { TrackMouseEvent(&mut track) };
+        }
+        self.redraw(state);
+    }
+
+    /// Follows a mouse message. Returns what it amounts to once the user has let go.
+    fn on_mouse(&mut self, msg: &MSG, state: &DockState) -> Option<DockEvent> {
+        let mut at = POINT::default();
+        // SAFETY: Fills a local value.
+        unsafe { GetCursorPos(&mut at) }.ok()?;
+        match msg.message {
+            WM_LBUTTONDOWN if at.x >= self.close_from => {
+                self.closing = true;
+                None
+            }
+            WM_LBUTTONDOWN => {
+                let grip = (self.middle.0 - at.x, self.middle.1 - at.y);
+                self.drag = Some(Drag { from: at, grip, moving: false });
+                // SAFETY: The window belongs to this thread.
+                unsafe { SetCapture(self.hwnd) };
+                None
+            }
+            WM_MOUSELEAVE => {
+                self.closing = false;
+                self.set_hovered(false, state);
+                None
+            }
+            WM_MOUSEMOVE => {
+                self.set_hovered(true, state);
+                if msg.wParam.0 & MK_LBUTTON == 0 {
+                    self.drag = None;
+                }
+                let drag = self.drag.as_mut()?;
+                let travel = (at.x - drag.from.x).abs().max((at.y - drag.from.y).abs());
+                drag.moving |= travel >= DRAG_THRESHOLD;
+                if drag.moving {
+                    self.place = Some((at.x + drag.grip.0, at.y + drag.grip.1));
+                    self.redraw(state);
+                }
+                None
+            }
+            WM_LBUTTONUP if self.closing => {
+                self.closing = false;
+                (at.x >= self.close_from).then_some(DockEvent::Closed)
+            }
+            WM_LBUTTONUP => {
+                // SAFETY: Ends the capture started above.
+                let _ = unsafe { ReleaseCapture() };
+                let drag = self.drag.take()?;
+                if drag.moving {
+                    self.place = Some((at.x + drag.grip.0, at.y + drag.grip.1));
+                    self.redraw(state);
+                }
+                // As drawn, so it does not have to be dragged back from beyond the edge.
+                drag.moving.then(|| {
+                    self.place = Some(self.middle);
+                    DockEvent::Moved(self.place)
+                })
+            }
+            WM_LBUTTONDBLCLK => {
+                self.drag = None;
+                self.place = None;
+                self.redraw(state);
+                Some(DockEvent::Moved(None))
+            }
+            _ => None,
+        }
+    }
+
+    fn redraw(&mut self, state: &DockState) {
+        if let Err(err) = self.render_state(state) {
+            debug!(error = %err, "Dock render failed");
+        }
+    }
+
     fn render_state(&mut self, state: &DockState) -> Result<(), CoreError> {
         if !state.visible {
+            // Hidden windows get no message that the mouse has left.
+            self.hovered = false;
+            self.closing = false;
             self.hide_window();
             return Ok(());
         }
 
-        let (work_area, dpi) = query_primary_monitor_work_area_and_dpi();
+        let (work_area, dpi) = query_work_area_and_dpi(self.place);
         let scale = dpi as f32 / 96.0;
         let is_dark = self.theme_resolver.system_is_dark();
         let palette = DockPalette::for_state(is_dark, state);
@@ -522,10 +690,8 @@ impl DockUiState {
             truncate_dock_preview(sugg, DOCK_MAX_SUGGESTION_CHARS)
         } else if state.paused {
             "Duraklatıldı".to_string()
-        } else if state.ai_active {
-            format!("TR · {}", state.ai_backend_label)
         } else {
-            "TR · Tier-1".to_string()
+            state.idle_text()
         };
 
         let source_chip_text = if is_suggesting {
@@ -576,6 +742,8 @@ impl DockUiState {
         if source_w > 0.0 {
             total_w += source_w + gap * 0.75;
         }
+        let close_w = if self.hovered { chip_h + gap * 0.5 } else { 0.0 };
+        total_w += close_w;
         let pill_h = if is_suggesting {
             (34.0 * scale).round()
         } else {
@@ -583,11 +751,19 @@ impl DockUiState {
         };
 
         let geom = compute_dock_geometry(
+            self.place,
             work_area,
             dpi,
             total_w.ceil() as i32,
             pill_h.ceil() as i32,
         );
+        self.middle = (geom.x + geom.width / 2, geom.y + geom.height / 2);
+        // Up to the edge, so that it is easy to hit.
+        self.close_from = if self.hovered {
+            geom.x + geom.width - (close_w + pad_x * 0.5) as i32
+        } else {
+            i32::MAX
+        };
 
         self.surface.ensure_size(geom.width, geom.height)?;
 
@@ -690,7 +866,7 @@ impl DockUiState {
             );
             cursor_x += main_w + gap;
 
-            // Optional source pill (e.g. "Kumru", "Tier-1")
+            // Optional source pill (e.g. "Kumru", "Stil")
             if let (Some(src_layout), Some(src_metrics)) = (&source_layout, &source_metrics) {
                 let chip_y = ((h - chip_h) * 0.5).max(2.0);
                 let src_rr = D2D1_ROUNDED_RECT {
@@ -756,6 +932,23 @@ impl DockUiState {
                 &badge_txt_brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
             );
+
+            if self.hovered {
+                let (cx, cy) = (cursor_x + keycap_w + gap * 0.5 + chip_h * 0.5, h * 0.5);
+                let r = chip_h * 0.5;
+                let circle = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r };
+                self.dc_target.FillEllipse(&circle, &badge_bg_brush);
+                let arm = chip_h * 0.19;
+                for (dx, dy) in [(arm, arm), (arm, -arm)] {
+                    self.dc_target.DrawLine(
+                        D2D_POINT_2F { x: cx - dx, y: cy - dy },
+                        D2D_POINT_2F { x: cx + dx, y: cy + dy },
+                        &badge_txt_brush,
+                        (1.4 * scale).max(1.0),
+                        None,
+                    );
+                }
+            }
 
             self.dc_target.EndDraw(None, None)
         };
@@ -890,6 +1083,8 @@ fn dock_thread_main(
     rx: Receiver<DockCmd>,
     init_tx: Sender<Result<isize, CoreError>>,
     initial: DockState,
+    place: DockPlace,
+    events: Sender<DockEvent>,
 ) {
     let _com = match ComGuard::init() {
         Ok(guard) => guard,
@@ -899,7 +1094,7 @@ fn dock_thread_main(
         }
     };
 
-    let mut ui = match DockUiState::new() {
+    let mut ui = match DockUiState::new(place) {
         Ok(state) => state,
         Err(err) => {
             let _ = init_tx.send(Err(err));
@@ -908,9 +1103,8 @@ fn dock_thread_main(
     };
 
     let hwnd_raw = ui.hwnd.0 as isize;
-    if let Err(err) = ui.render_state(&initial) {
-        debug!(error = %err, "Initial dock render failed");
-    }
+    let mut shown = initial;
+    ui.redraw(&shown);
     let _ = init_tx.send(Ok(hwnd_raw));
 
     let mut msg = MSG::default();
@@ -936,11 +1130,15 @@ fn dock_thread_main(
                 break;
             }
             if let Some(state) = latest {
-                if let Err(err) = ui.render_state(&state) {
-                    debug!(error = %err, "Dock render failed");
-                }
+                shown = state;
+                ui.redraw(&shown);
             }
             continue;
+        }
+        if msg.hwnd == ui.hwnd {
+            if let Some(event) = ui.on_mouse(&msg, &shown) {
+                let _ = events.send(event);
+            }
         }
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -972,9 +1170,13 @@ fn measure_layout(layout: &IDWriteTextLayout) -> Result<DWRITE_TEXT_METRICS, Cor
     Ok(metrics)
 }
 
-fn query_primary_monitor_work_area_and_dpi() -> (Rect, u32) {
-    let pt = POINT { x: 0, y: 0 };
-    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY) };
+/// Of the monitor `place` is on or nearest to, else of the primary one.
+fn query_work_area_and_dpi(place: DockPlace) -> (Rect, u32) {
+    let (pt, fallback) = match place {
+        Some((x, y)) => (POINT { x, y }, MONITOR_DEFAULTTONEAREST),
+        None => (POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+    };
+    let hmon = unsafe { MonitorFromPoint(pt, fallback) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -1002,7 +1204,8 @@ fn register_dock_class(hinstance: HINSTANCE) -> Result<(), CoreError> {
     let res = DOCK_CLASS_REGISTERED.get_or_init(|| {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            hCursor: unsafe { LoadCursorW(None, IDC_SIZEALL) }.unwrap_or_default(),
             lpfnWndProc: Some(dock_wnd_proc),
             hInstance: hinstance,
             lpszClassName: DOCK_CLASS_NAME,
@@ -1030,8 +1233,7 @@ fn create_dock_window() -> Result<HWND, CoreError> {
     let hinstance: HINSTANCE = hmodule.into();
     register_dock_class(hinstance)?;
 
-    let ex_style =
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+    let ex_style = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -1061,7 +1263,7 @@ unsafe extern "system" fn dock_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
         WM_ERASEBKGND => LRESULT(1),
         WM_SETFOCUS => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1075,7 +1277,7 @@ mod tests {
     #[test]
     fn dock_geometry_centers_horizontally_above_taskbar() {
         let work = Rect::new(0, 0, 1920, 1040);
-        let geom = compute_dock_geometry(work, 96, 220, 32);
+        let geom = compute_dock_geometry(None, work, 96, 220, 32);
         assert_eq!(geom.x, (1920 - 220) / 2);
         assert_eq!(geom.y, 1040 - 32 - 14);
         assert_eq!(geom.width, 220);
@@ -1085,9 +1287,33 @@ mod tests {
     #[test]
     fn dock_geometry_scales_margin_with_dpi() {
         let work = Rect::new(0, 0, 2560, 1392);
-        let geom = compute_dock_geometry(work, 144, 300, 48);
+        let geom = compute_dock_geometry(None, work, 144, 300, 48);
         assert_eq!(geom.y, 1392 - 48 - 21);
         assert_eq!(geom.dpi, 144);
+    }
+
+    #[test]
+    fn a_moved_dock_grows_around_its_middle_and_stays_on_the_screen() {
+        let work = Rect::new(-1920, 0, 1920, 1040);
+        let small = compute_dock_geometry(Some((-900, 300)), work, 96, 200, 26);
+        let large = compute_dock_geometry(Some((-900, 300)), work, 96, 400, 34);
+        assert_eq!((small.x, small.y), (-1000, 287));
+        assert_eq!((large.x, large.y), (-1100, 283));
+        // Dragged beyond the corner, or its monitor is gone.
+        let corner = compute_dock_geometry(Some((5000, 5000)), work, 96, 200, 26);
+        assert_eq!((corner.x, corner.y), (-200, 1014));
+        let other = compute_dock_geometry(Some((-5000, -50)), work, 96, 200, 26);
+        assert_eq!((other.x, other.y), (-1920, 0));
+    }
+
+    #[test]
+    fn the_light_engine_is_not_named() {
+        let light = DockState { ai_backend_label: String::new(), ..DockState::default() };
+        assert_eq!(light.idle_text(), "TR Flow");
+        assert_eq!(DockState { ai_active: false, ..DockState::default() }.idle_text(), "TR Flow");
+        assert_eq!(DockState::default().idle_text(), "TR · Kumru");
+        let large = DockState { ai_backend_label: "TRFlow-Bilge-5B WSP".into(), ..DockState::default() };
+        assert_eq!(large.idle_text(), "TR · Bilge-5B WSP");
     }
 
     #[test]

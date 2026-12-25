@@ -13,8 +13,9 @@ pub use common_words::is_common_word;
 pub use error::CoreError;
 pub use input_state::InputState;
 pub use tr_unicode::{
-    ascii_fold_tr, is_apostrophe, normalize_apostrophes, preserve_turkish_case, repair_mojibake,
-    tokenize_turkish, tokenize_turkish_lower, tr_to_lowercase, tr_to_uppercase, MOJIBAKE_MAP,
+    ascii_fold_tr, ascii_folded_starts_with, fold_tr_char, is_apostrophe, normalize_apostrophes,
+    normalize_apostrophes_cow, preserve_turkish_case, repair_mojibake, tokenize_turkish,
+    tokenize_turkish_lower, tr_to_lowercase, tr_to_lowercase_cow, tr_to_uppercase, MOJIBAKE_MAP,
 };
 pub use traits::{
     NoOpSemanticProvider, OverlayRenderer, PlatformAdapter, SemanticFuture, SemanticProvider,

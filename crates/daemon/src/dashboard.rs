@@ -98,6 +98,8 @@ pub struct DashboardStateSnapshot {
     pub metrics: MetricsSnapshot,
     pub chain_suggestions: bool,
     pub show_alternatives: bool,
+    pub list_key_id: String,
+    pub list_key_badge: String,
     pub usage: UsageSummary,
     pub update: UpdateStatus,
     pub cloud: CloudStatus,
@@ -155,6 +157,8 @@ impl Default for DashboardStateSnapshot {
             },
             chain_suggestions: true,
             show_alternatives: true,
+            list_key_id: "up".to_string(),
+            list_key_badge: "↑".to_string(),
             usage: UsageSummary::default(),
             update: UpdateStatus::default(),
             cloud: CloudStatus::default(),
@@ -194,6 +198,7 @@ pub enum DashboardCommand {
     SetInlineGhost(bool),
     SetChainSuggestions(bool),
     SetShowAlternatives(bool),
+    SetListKey(String),
     SetSettleDelayMs(u64),
     SetAcceptKey(String),
     SetSemanticMode(String),
@@ -248,6 +253,7 @@ struct SettingsPatch {
     inline_ghost_enabled: Option<bool>,
     chain_suggestions: Option<bool>,
     show_alternatives: Option<bool>,
+    list_key: Option<String>,
     settle_delay_ms: Option<u64>,
     accept_key: Option<String>,
     semantic_mode: Option<String>,
@@ -320,6 +326,7 @@ pub struct DashboardServer {
     port: u16,
     session_token: Arc<String>,
     shared_state: Arc<Mutex<DashboardStateSnapshot>>,
+    last_client_ms: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -347,17 +354,22 @@ impl DashboardServer {
             .local_addr()
             .map_err(|e| format!("Yerel port okunamadı: {e}"))?
             .port();
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| format!("Non-blocking mod ayarlanamadı: {e}"))?;
+        // Blocking accept = 0 Hz idle CPU wakeups; `Drop` wakes it via a loopback connect.
 
         let (cmd_tx, cmd_rx) = unbounded::<DashboardCommand>();
         let session_token = Arc::new(generate_session_token());
+        let rendered_html = Arc::new(DASHBOARD_HTML.replace(
+            SESSION_TOKEN_PLACEHOLDER,
+            session_token.as_str(),
+        ));
         let shared_state = Arc::new(Mutex::new(initial_state));
+        let last_client_ms = Arc::new(AtomicU64::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let thread_token = Arc::clone(&session_token);
+        let thread_html = Arc::clone(&rendered_html);
         let thread_state = Arc::clone(&shared_state);
+        let thread_client_ms = Arc::clone(&last_client_ms);
         let thread_shutdown = Arc::clone(&shutdown);
 
         let worker = thread::Builder::new()
@@ -366,7 +378,9 @@ impl DashboardServer {
                 run_server_loop(
                     listener,
                     thread_token,
+                    thread_html,
                     thread_state,
+                    thread_client_ms,
                     DashboardStores {
                         notes,
                         snippets,
@@ -385,11 +399,19 @@ impl DashboardServer {
                 port,
                 session_token,
                 shared_state,
+                last_client_ms,
                 shutdown,
                 worker: Some(worker),
             },
             cmd_rx,
         ))
+    }
+
+    /// Returns `true` if a dashboard UI client polled the server within the last `within_ms`.
+    #[must_use]
+    pub fn has_recent_client(&self, now_ms: u64, within_ms: u64) -> bool {
+        let last = self.last_client_ms.load(Ordering::Relaxed);
+        last != 0 && now_ms.saturating_sub(last) <= within_ms
     }
 
     /// Returns the loopback URL for opening the management dashboard.
@@ -426,6 +448,8 @@ impl DashboardServer {
 impl Drop for DashboardServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        // Unblock blocking `TcpListener::accept()` immediately with a dummy loopback connect.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -659,10 +683,13 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_server_loop(
     listener: TcpListener,
     session_token: Arc<String>,
+    rendered_html: Arc<String>,
     shared_state: Arc<Mutex<DashboardStateSnapshot>>,
+    last_client_ms: Arc<AtomicU64>,
     stores: DashboardStores,
     cmd_tx: Sender<DashboardCommand>,
     shutdown: Arc<AtomicBool>,
@@ -672,6 +699,9 @@ fn run_server_loop(
     while !shutdown.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((mut stream, _addr)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 let prev = active_connections.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_CONCURRENT_CONNECTIONS {
                     active_connections.fetch_sub(1, Ordering::AcqRel);
@@ -688,7 +718,9 @@ fn run_server_loop(
 
                 let conn_guard = ActiveConnectionGuard(Arc::clone(&active_connections));
                 let conn_token = Arc::clone(&session_token);
+                let conn_html = Arc::clone(&rendered_html);
                 let conn_state = Arc::clone(&shared_state);
+                let conn_client_ms = Arc::clone(&last_client_ms);
                 let conn_stores = stores.clone();
                 let conn_cmd_tx = cmd_tx.clone();
 
@@ -699,7 +731,9 @@ fn run_server_loop(
                         if let Err(err) = handle_connection(
                             stream,
                             conn_token.as_str(),
+                            conn_html.as_str(),
                             &conn_state,
+                            &conn_client_ms,
                             &conn_stores,
                             &conn_cmd_tx,
                         ) {
@@ -711,10 +745,11 @@ fn run_server_loop(
                     warn!(error = %err, "Failed to spawn dashboard HTTP worker thread");
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(25));
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
                 warn!(error = %err, "Dashboard accept error");
                 thread::sleep(Duration::from_millis(100));
             }
@@ -725,7 +760,9 @@ fn run_server_loop(
 fn handle_connection(
     mut stream: TcpStream,
     session_token: &str,
+    rendered_html: &str,
     shared_state: &Arc<Mutex<DashboardStateSnapshot>>,
+    last_client_ms: &AtomicU64,
     stores: &DashboardStores,
     cmd_tx: &Sender<DashboardCommand>,
 ) -> std::io::Result<()> {
@@ -736,7 +773,7 @@ fn handle_connection(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
+    let mut request_line = String::with_capacity(128);
     if reader.read_line(&mut request_line)? == 0 {
         return Ok(());
     }
@@ -748,8 +785,9 @@ fn handle_connection(
     let mut content_length: usize = 0;
     let mut provided_token: Option<String> = None;
     let mut host: Option<String> = None;
+    let mut line = String::with_capacity(128);
     loop {
-        let mut line = String::new();
+        line.clear();
         let n = reader.read_line(&mut line)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
@@ -809,8 +847,8 @@ fn handle_connection(
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            let html = DASHBOARD_HTML.replace(SESSION_TOKEN_PLACEHOLDER, session_token);
-            write_response(&mut stream, "200 OK", "text/html; charset=utf-8", &html)
+            last_client_ms.store(win_platform::monotonic_now_ms(), Ordering::Relaxed);
+            write_response(&mut stream, "200 OK", "text/html; charset=utf-8", rendered_html)
         }
         ("GET", "/favicon.svg") => write_response(
             &mut stream,
@@ -827,6 +865,7 @@ fn handle_connection(
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
         }
         ("GET", "/api/state") => {
+            last_client_ms.store(win_platform::monotonic_now_ms(), Ordering::Relaxed);
             let snap = shared_state
                 .lock()
                 .map(|g| g.clone())
@@ -863,6 +902,9 @@ fn handle_connection(
             }
             if let Some(v) = patch.show_alternatives {
                 let _ = cmd_tx.send(DashboardCommand::SetShowAlternatives(v));
+            }
+            if let Some(v) = patch.list_key {
+                let _ = cmd_tx.send(DashboardCommand::SetListKey(v));
             }
             if let Some(v) = patch.settle_delay_ms {
                 let _ = cmd_tx.send(DashboardCommand::SetSettleDelayMs(v.clamp(50, 500)));

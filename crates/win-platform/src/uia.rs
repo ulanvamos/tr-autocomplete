@@ -11,14 +11,14 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use core_types::{AppCategory, CaretContext, CoreError, FocusState, Rect};
 use crossbeam_channel::{bounded, Sender};
 use tracing::{debug, warn};
-use windows::core::{w, BSTR};
+use windows::core::BSTR;
 use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
@@ -27,10 +27,6 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     SAFEARRAY,
-};
-use windows::Win32::System::Registry::{
-    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
-    REG_VALUE_TYPE,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -161,6 +157,31 @@ struct CachedFocus {
     hwnd: isize,
     generation: u64,
     state: FocusState,
+    stage1: Option<Arc<Stage1Info>>,
+    dark_theme: Option<bool>,
+}
+
+/// TTL-cached wrapper around `SHQueryUserNotificationState()` (500 ms TTL, invalidated on focus change)
+/// so steady typing never performs a Shell COM/RPC call on every keystroke.
+static FULLSCREEN_CACHE_MS: AtomicU64 = AtomicU64::new(0);
+static FULLSCREEN_CACHE_VAL: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn is_fullscreen_game_cached() -> bool {
+    let now = crate::hook::monotonic_now_ms();
+    let last = FULLSCREEN_CACHE_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 500 {
+        return FULLSCREEN_CACHE_VAL.load(Ordering::Relaxed);
+    }
+    let val = is_fullscreen_game();
+    FULLSCREEN_CACHE_VAL.store(val, Ordering::Relaxed);
+    FULLSCREEN_CACHE_MS.store(now.max(1), Ordering::Relaxed);
+    val
+}
+
+#[inline]
+fn invalidate_fullscreen_cache() {
+    FULLSCREEN_CACHE_MS.store(0, Ordering::Relaxed);
 }
 
 enum UiaRequest {
@@ -170,6 +191,8 @@ enum UiaRequest {
     },
     QueryCaret {
         hwnd: isize,
+        stage1: Arc<Stage1Info>,
+        dark_theme: Option<bool>,
         reply: Sender<CaretContext>,
     },
     Shutdown,
@@ -180,7 +203,7 @@ pub struct UiaWorker {
     tx: Sender<UiaRequest>,
     generation: Arc<AtomicU64>,
     is_menu_open: Arc<AtomicBool>,
-    cache: Arc<RwLock<CachedFocus>>,
+    cache: Arc<(Mutex<CachedFocus>, Condvar)>,
     /// Generation already waited for, so that a slow window costs the wait only once.
     waited_for: AtomicU64,
     handle: Option<JoinHandle<()>>,
@@ -191,7 +214,7 @@ impl UiaWorker {
     pub fn start(is_menu_open: Arc<AtomicBool>) -> Result<Self, CoreError> {
         let (tx, rx) = bounded::<UiaRequest>(64);
         let generation = Arc::new(AtomicU64::new(1));
-        let cache = Arc::new(RwLock::new(CachedFocus::default()));
+        let cache = Arc::new((Mutex::new(CachedFocus::default()), Condvar::new()));
 
         let worker_gen = Arc::clone(&generation);
         let worker_menu = Arc::clone(&is_menu_open);
@@ -226,8 +249,8 @@ impl UiaWorker {
     /// Queries the current focus state with strict fail-closed semantics.
     ///
     /// If the foreground HWND has changed or async UIA verification has not yet completed,
-    /// dispatches a verification job and waits up to [`VERIFY_WAIT`] for it, once per focus change.
-    /// Returns `focus_verified = false` if there is still no answer.
+    /// dispatches a verification job and waits on a Condvar up to [`VERIFY_WAIT`] for it,
+    /// waking in microseconds instead of sleeping on a 15.6 ms Windows timer tick.
     pub fn query_focus(&self) -> Result<FocusState, CoreError> {
         let fg_hwnd = foreground_hwnd_isize();
         let menu_open = self.is_menu_open.load(Ordering::Acquire);
@@ -254,12 +277,28 @@ impl UiaWorker {
             });
             if self.waited_for.swap(cur_gen, Ordering::AcqRel) != cur_gen {
                 let deadline = Instant::now() + VERIFY_WAIT;
-                while Instant::now() < deadline
-                    && self.generation.load(Ordering::Acquire) == cur_gen
-                {
-                    thread::sleep(Duration::from_millis(1));
-                    if let Some(state) = self.cached_focus(fg_hwnd, cur_gen, menu_open) {
+                let (lock, cv) = &*self.cache;
+                let mut maybe_guard = lock.lock().ok();
+                while let Some(guard) = maybe_guard.take() {
+                    if guard.hwnd == fg_hwnd && guard.generation == cur_gen {
+                        let mut state = guard.state.clone();
+                        state.is_menu_open = menu_open;
+                        if is_fullscreen_game_cached() {
+                            state.is_fullscreen_game = true;
+                            state.focus_verified = false;
+                        }
                         return Ok(state);
+                    }
+                    if self.generation.load(Ordering::Acquire) != cur_gen {
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let rem = deadline.saturating_duration_since(now);
+                    if let Ok((g, _)) = cv.wait_timeout(guard, rem) {
+                        maybe_guard = Some(g);
                     }
                 }
             }
@@ -278,14 +317,14 @@ impl UiaWorker {
     }
 
     fn cached_focus(&self, hwnd: isize, generation: u64, menu_open: bool) -> Option<FocusState> {
-        let guard = self.cache.read().ok()?;
+        let guard = self.cache.0.lock().ok()?;
         if guard.hwnd != hwnd || guard.generation != generation {
             return None;
         }
         let mut state = guard.state.clone();
         state.is_menu_open = menu_open;
-        // Keep fullscreen state fresh without touching COM.
-        if is_fullscreen_game() {
+        // Keep fullscreen state fresh via 500 ms TTL cache without touching COM on every keystroke.
+        if is_fullscreen_game_cached() {
             state.is_fullscreen_game = true;
             state.focus_verified = false;
         }
@@ -294,14 +333,31 @@ impl UiaWorker {
 
     /// Queries the active caret bounding box, control bounds, font metrics, and dark theme.
     ///
-    /// Runs Stage 1 first so denylisted apps and fullscreen games never touch UIA.
+    /// Reuses Stage-1 metadata + DWM dark-mode cached on `(hwnd, generation)` to avoid running
+    /// `collect_stage1_info()` twice per keystroke!
     pub fn query_caret(&self) -> Result<CaretContext, CoreError> {
         let fg_hwnd = foreground_hwnd_isize();
         if fg_hwnd == 0 {
             return Ok(CaretContext::default());
         }
+        let cur_gen = self.generation.load(Ordering::Acquire);
 
-        let stage1 = collect_stage1_info(fg_hwnd);
+        let cached_s1 = self.cache.0.lock().ok().and_then(|g| {
+            if g.hwnd == fg_hwnd && g.generation == cur_gen {
+                g.stage1.as_ref().map(|s1| (Arc::clone(s1), g.dark_theme))
+            } else {
+                None
+            }
+        });
+
+        let (stage1, dark_theme) = match cached_s1 {
+            Some(hit) => hit,
+            None => (
+                Arc::new(collect_stage1_info(fg_hwnd)),
+                detect_dark_theme(HWND(fg_hwnd as *mut c_void)),
+            ),
+        };
+
         if stage1.blocks_uia() {
             return Ok(CaretContext {
                 rect: None,
@@ -309,10 +365,10 @@ impl UiaWorker {
                 font_height_px: None,
                 font_family: None,
                 is_end_of_line: false,
-                is_dark_theme: detect_dark_theme(HWND(fg_hwnd as *mut c_void)),
+                is_dark_theme: dark_theme,
                 app_category: stage1.app_category,
-                process_name: stage1.process_name,
-                window_title: stage1.window_title,
+                process_name: stage1.process_name.clone(),
+                window_title: stage1.window_title.clone(),
                 is_chromium_or_electron: stage1.is_chromium_or_electron,
             });
         }
@@ -322,6 +378,8 @@ impl UiaWorker {
             .tx
             .try_send(UiaRequest::QueryCaret {
                 hwnd: fg_hwnd,
+                stage1: Arc::clone(&stage1),
+                dark_theme,
                 reply: reply_tx,
             })
             .is_ok()
@@ -357,6 +415,7 @@ impl FocusNotifier {
     /// Immediately invalidates any previously verified focus (fail-closed) and queues async
     /// Stage-2 verification for `hwnd`.
     pub fn notify_focus_changed(&self, hwnd: isize) {
+        invalidate_fullscreen_cache();
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         // Focus events name the control inside the window, but `query_focus` asks about the window.
         let foreground = foreground_hwnd_isize();
@@ -397,7 +456,7 @@ fn uia_worker_loop(
     rx: crossbeam_channel::Receiver<UiaRequest>,
     generation: Arc<AtomicU64>,
     is_menu_open: Arc<AtomicBool>,
-    cache: Arc<RwLock<CachedFocus>>,
+    cache: Arc<(Mutex<CachedFocus>, Condvar)>,
 ) {
     let _com = ComMtaGuard::init();
     // SAFETY: COM is initialized in MTA mode on this thread; `CUIAutomation` is MTA-safe.
@@ -427,9 +486,16 @@ fn uia_worker_loop(
                         }
                         UiaRequest::QueryCaret {
                             hwnd: caret_hwnd,
+                            stage1,
+                            dark_theme,
                             reply,
                         } => {
-                            let ctx = query_caret_on_worker(automation.as_ref(), caret_hwnd);
+                            let ctx = query_caret_on_worker(
+                                automation.as_ref(),
+                                caret_hwnd,
+                                &stage1,
+                                dark_theme,
+                            );
                             let _ = reply.send(ctx);
                         }
                         UiaRequest::Shutdown => return,
@@ -441,7 +507,8 @@ fn uia_worker_loop(
                     continue;
                 }
 
-                let stage1 = collect_stage1_info(hwnd);
+                let stage1 = Arc::new(collect_stage1_info(hwnd));
+                let dark_theme = detect_dark_theme(HWND(hwnd as *mut c_void));
                 let menu_open = is_menu_open.load(Ordering::Acquire);
 
                 // Stage 1 gate: NEVER touch COM/UIA when denylisted, fullscreen, sensitive, or ES_PASSWORD!
@@ -453,8 +520,8 @@ fn uia_worker_loop(
 
                 let probe = UiaFocusProbe {
                     hwnd: stage1.hwnd,
-                    process_name: stage1.process_name,
-                    window_title: stage1.window_title,
+                    process_name: stage1.process_name.clone(),
+                    window_title: stage1.window_title.clone(),
                     is_menu_open: menu_open,
                     is_fullscreen_game: stage1.is_fullscreen_game,
                     has_es_password_style: stage1.has_es_password,
@@ -462,19 +529,28 @@ fn uia_worker_loop(
                 };
                 let state = evaluate_focus_gate(&probe);
 
-                // Commit only if generation is still current (prevents stale focus races).
+                // Commit only if generation is still current and wake any waiting `query_focus` immediately!
                 if generation.load(Ordering::Acquire) == generation_id {
-                    if let Ok(mut guard) = cache.write() {
+                    let (lock, cv) = &*cache;
+                    if let Ok(mut guard) = lock.lock() {
                         *guard = CachedFocus {
                             hwnd,
                             generation: generation_id,
                             state,
+                            stage1: Some(stage1),
+                            dark_theme,
                         };
+                        cv.notify_all();
                     }
                 }
             }
-            UiaRequest::QueryCaret { hwnd, reply } => {
-                let ctx = query_caret_on_worker(automation.as_ref(), hwnd);
+            UiaRequest::QueryCaret {
+                hwnd,
+                stage1,
+                dark_theme,
+                reply,
+            } => {
+                let ctx = query_caret_on_worker(automation.as_ref(), hwnd, &stage1, dark_theme);
                 let _ = reply.send(ctx);
             }
         }
@@ -552,9 +628,13 @@ fn inspect_focused_element_uia(uia: &IUIAutomation) -> Option<UiaElementInfo> {
     })
 }
 
-fn query_caret_on_worker(automation: Option<&IUIAutomation>, hwnd_raw: isize) -> CaretContext {
-    let stage1 = collect_stage1_info(hwnd_raw);
-    let fg_hwnd = HWND(stage1.hwnd as *mut c_void);
+fn query_caret_on_worker(
+    automation: Option<&IUIAutomation>,
+    hwnd_raw: isize,
+    stage1: &Stage1Info,
+    dark_theme: Option<bool>,
+) -> CaretContext {
+    let fg_hwnd = HWND(hwnd_raw as *mut c_void);
 
     if stage1.blocks_uia() {
         return CaretContext {
@@ -563,10 +643,10 @@ fn query_caret_on_worker(automation: Option<&IUIAutomation>, hwnd_raw: isize) ->
             font_height_px: None,
             font_family: None,
             is_end_of_line: false,
-            is_dark_theme: detect_dark_theme(fg_hwnd),
+            is_dark_theme: dark_theme,
             app_category: stage1.app_category,
-            process_name: stage1.process_name,
-            window_title: stage1.window_title,
+            process_name: stage1.process_name.clone(),
+            window_title: stage1.window_title.clone(),
             is_chromium_or_electron: stage1.is_chromium_or_electron,
         };
     }
@@ -577,7 +657,7 @@ fn query_caret_on_worker(automation: Option<&IUIAutomation>, hwnd_raw: isize) ->
         font_height_px: None,
         font_family: None,
         is_end_of_line: true,
-        is_dark_theme: detect_dark_theme(fg_hwnd),
+        is_dark_theme: dark_theme,
         app_category: stage1.app_category,
         process_name: stage1.process_name.clone(),
         window_title: stage1.window_title.clone(),
@@ -597,7 +677,7 @@ fn query_caret_on_worker(automation: Option<&IUIAutomation>, hwnd_raw: isize) ->
 
     // Tier 2: Win32 GetGUIThreadInfo + ClientToScreen fallback
     if ctx.rect.is_none() || ctx.control_bounds.is_none() {
-        let fallback = query_caret_win32_fallback(&stage1);
+        let fallback = query_caret_win32_fallback(stage1);
         if ctx.rect.is_none() {
             ctx.rect = fallback.rect;
         }
@@ -976,7 +1056,7 @@ fn collect_stage1_info(hwnd_raw: isize) -> Stage1Info {
     let process_name = query_process_basename(pid);
     let window_title = query_window_title(hwnd);
     let is_denylisted = is_process_denylisted(&process_name);
-    let fullscreen = is_fullscreen_game();
+    let fullscreen = is_fullscreen_game_cached();
     let sensitive = is_sensitive_window_title(&window_title);
     let has_es_password = check_focused_hwnd_es_password(thread_id, hwnd);
     let app_category = classify_app_category(&process_name, &window_title);
@@ -1101,6 +1181,8 @@ fn has_es_password_style(hwnd: HWND) -> bool {
 }
 
 fn detect_dark_theme(hwnd: HWND) -> Option<bool> {
+    // Only query per-window DWM immersive dark mode here; `overlay-ui::ThemeResolver` already
+    // caches the global HKCU `AppsUseLightTheme` registry key for 5 s when this returns `None`.
     if !hwnd.0.is_null() {
         let mut dark: BOOL = BOOL(0);
         let hr = unsafe {
@@ -1115,42 +1197,7 @@ fn detect_dark_theme(hwnd: HWND) -> Option<bool> {
             return Some(dark.as_bool());
         }
     }
-
-    // Fallback to Windows global AppsUseLightTheme registry setting.
-    let mut hkey = HKEY::default();
-    let open = unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-            0,
-            KEY_READ,
-            &mut hkey,
-        )
-    };
-    if open.is_err() {
-        return None;
-    }
-
-    let mut value_type = REG_VALUE_TYPE::default();
-    let mut light_theme: u32 = 1;
-    let mut len = size_of::<u32>() as u32;
-    let query = unsafe {
-        RegQueryValueExW(
-            hkey,
-            w!("AppsUseLightTheme"),
-            None,
-            Some(&mut value_type),
-            Some((&mut light_theme as *mut u32).cast::<u8>()),
-            Some(&mut len),
-        )
-    };
-    let _ = unsafe { RegCloseKey(hkey) };
-
-    if query.is_ok() && value_type == REG_DWORD {
-        Some(light_theme == 0)
-    } else {
-        None
-    }
+    None
 }
 
 #[cfg(test)]

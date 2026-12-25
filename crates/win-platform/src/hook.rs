@@ -25,8 +25,8 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CAPITAL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RIGHT,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyState, VK_CAPITAL, VK_DOWN, VK_END, VK_ESCAPE, VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_PRIOR,
+    VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -76,64 +76,245 @@ pub fn monotonic_now_ms() -> u64 {
     HOOK_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// A key the user chose, alone or with one modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCombo {
+    vk: u8,
+    ctrl: bool,
+    shift: bool,
+}
+
 /// Configurable keyboard shortcut used to accept an active autocomplete suggestion.
-#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AcceptKey {
     /// Unmodified Right Arrow (`VK_RIGHT`) — non-conflicting default.
     #[default]
-    Right = 0,
+    Right,
     /// `Ctrl+Space` (`VK_SPACE` with `Ctrl` and no `Shift`/`Alt`/`AltGr`/`Win`).
-    CtrlSpace = 1,
+    CtrlSpace,
     /// Unmodified `Tab` (`VK_TAB`).
-    Tab = 2,
+    Tab,
     /// Either unmodified `Tab` (`VK_TAB`) or unmodified Right Arrow (`VK_RIGHT`).
-    TabOrRight = 3,
+    TabOrRight,
+    /// Any other key, checked by [`AcceptKey::custom`].
+    Custom(KeyCombo),
 }
 
+const CUSTOM_KEY: u32 = 1 << 10;
+const CUSTOM_CTRL: u32 = 1 << 9;
+const CUSTOM_SHIFT: u32 = 1 << 8;
+
 impl AcceptKey {
-    /// Decodes a raw atomic `u8` tag into an [`AcceptKey`], defaulting to [`AcceptKey::Right`].
+    /// The accept key for a key press, or `None` if that key is needed for something else: typing,
+    /// moving in the list of alternatives, or editing shortcuts such as `Ctrl+V`. `Alt` is left out
+    /// because applications open their menu when it is released, and two modifiers together because
+    /// Windows can switch the keyboard layout on them.
+    #[must_use]
+    pub fn custom(vk: u8, ctrl: bool, shift: bool) -> Option<Self> {
+        let vk16 = u16::from(vk);
+        match (vk16, ctrl, shift) {
+            (v, false, false) if v == VK_RIGHT.0 => return Some(Self::Right),
+            (v, false, false) if v == VK_TAB.0 => return Some(Self::Tab),
+            (v, true, false) if v == VK_SPACE.0 => return Some(Self::CtrlSpace),
+            _ => {}
+        }
+        let allowed = match vk16 {
+            // F1 to F24.
+            0x70..=0x87 => true,
+            v if [VK_RIGHT, VK_END, VK_INSERT, VK_PRIOR, VK_NEXT].iter().any(|k| k.0 == v) => true,
+            v if v == VK_TAB.0 => !ctrl,
+            v if v == VK_SPACE.0 || v == VK_RETURN.0 => ctrl || shift,
+            0x30..=0x39 => ctrl,
+            0x41..=0x5A => ctrl && !b"ACVXYZ".contains(&vk),
+            _ => false,
+        };
+        (allowed && !(ctrl && shift)).then_some(Self::Custom(KeyCombo { vk, ctrl, shift }))
+    }
+
+    /// Packs the key into a number for the atomic the hook reads.
+    #[must_use]
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Right => 0,
+            Self::CtrlSpace => 1,
+            Self::Tab => 2,
+            Self::TabOrRight => 3,
+            Self::Custom(k) => {
+                let flag = |on: bool, bit: u32| if on { bit } else { 0 };
+                CUSTOM_KEY | flag(k.ctrl, CUSTOM_CTRL) | flag(k.shift, CUSTOM_SHIFT) | u32::from(k.vk)
+            }
+        }
+    }
+
+    /// Reads a number from [`Self::code`], defaulting to [`AcceptKey::Right`].
     #[inline]
-    pub const fn from_u8(value: u8) -> Self {
-        match value {
-            0 => Self::Right,
+    #[must_use]
+    pub const fn from_code(code: u32) -> Self {
+        match code {
             1 => Self::CtrlSpace,
             2 => Self::Tab,
             3 => Self::TabOrRight,
+            c if c & CUSTOM_KEY != 0 => Self::Custom(KeyCombo {
+                vk: (c & 0xFF) as u8,
+                ctrl: c & CUSTOM_CTRL != 0,
+                shift: c & CUSTOM_SHIFT != 0,
+            }),
             _ => Self::Right,
         }
     }
 
-    /// Short keycap label displayed inside the Floating Pill overlay badge.
-    #[inline]
-    pub const fn badge_label(self) -> &'static str {
+    /// Name in the settings file and the panel: a preset, or e.g. `ctrl+66` with the key's number.
+    #[must_use]
+    pub fn id(self) -> String {
         match self {
-            Self::Right => "→",
-            Self::CtrlSpace => "Ctrl+Space",
-            Self::Tab => "Tab ⇥",
-            Self::TabOrRight => "Tab / →",
+            Self::Right => "right".into(),
+            Self::CtrlSpace => "ctrl-space".into(),
+            Self::Tab => "tab".into(),
+            Self::TabOrRight => "tab-or-right".into(),
+            Self::Custom(k) => {
+                let modifier = if k.ctrl { "ctrl+" } else if k.shift { "shift+" } else { "" };
+                format!("{modifier}{}", k.vk)
+            }
+        }
+    }
+
+    /// Reads a name from [`Self::id`].
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "right" => Some(Self::Right),
+            "ctrl-space" => Some(Self::CtrlSpace),
+            "tab" => Some(Self::Tab),
+            "tab-or-right" => Some(Self::TabOrRight),
+            _ => {
+                let (key, ctrl) = id.strip_prefix("ctrl+").map_or((id, false), |k| (k, true));
+                let (key, shift) = key.strip_prefix("shift+").map_or((key, false), |k| (k, true));
+                Self::custom(key.parse().ok()?, ctrl, shift)
+            }
+        }
+    }
+
+    /// Short keycap label displayed wherever the key is shown.
+    #[must_use]
+    pub fn badge_label(self) -> String {
+        match self {
+            Self::Right => "→".into(),
+            Self::CtrlSpace => "Ctrl + Boşluk".into(),
+            Self::Tab => "Tab ⇥".into(),
+            Self::TabOrRight => "Tab / →".into(),
+            Self::Custom(k) => {
+                let key = match u16::from(k.vk) {
+                    v if v == VK_RIGHT.0 => "→".to_string(),
+                    v if v == VK_TAB.0 => "Tab ⇥".to_string(),
+                    v if v == VK_SPACE.0 => "Boşluk".to_string(),
+                    v if v == VK_RETURN.0 => "Enter".to_string(),
+                    v if v == VK_END.0 => "End".to_string(),
+                    v if v == VK_INSERT.0 => "Insert".to_string(),
+                    v if v == VK_PRIOR.0 => "Page Up".to_string(),
+                    v if v == VK_NEXT.0 => "Page Down".to_string(),
+                    v @ 0x70..=0x87 => format!("F{}", v - 0x6F),
+                    _ => char::from(k.vk).to_string(),
+                };
+                let modifier = if k.ctrl { "Ctrl + " } else if k.shift { "Shift + " } else { "" };
+                format!("{modifier}{key}")
+            }
         }
     }
 
     /// Human-readable Turkish label displayed in the System Tray menu and status summary.
-    #[inline]
-    pub const fn display_name_tr(self) -> &'static str {
+    #[must_use]
+    pub fn display_name_tr(self) -> String {
         match self {
-            Self::Right => "Sağ Ok (→)",
-            Self::CtrlSpace => "Ctrl+Space",
-            Self::Tab => "Tab",
-            Self::TabOrRight => "Tab veya →",
+            Self::Right => "Sağ Ok (→)".into(),
+            Self::Tab => "Tab".into(),
+            Self::TabOrRight => "Tab veya →".into(),
+            Self::CtrlSpace | Self::Custom(_) => self.badge_label(),
         }
     }
 
     /// Advances to the next accept-key preset (for live System Tray cycling).
     #[inline]
+    #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::Right => Self::CtrlSpace,
             Self::CtrlSpace => Self::Tab,
             Self::Tab => Self::TabOrRight,
-            Self::TabOrRight => Self::Right,
+            Self::TabOrRight | Self::Custom(_) => Self::Right,
+        }
+    }
+}
+
+/// The key that opens the list of alternatives and goes up in it. While the list is open the arrows
+/// work too, whichever key opened it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListOpenKey {
+    /// Unmodified `↑`.
+    #[default]
+    Up,
+    /// Any key that could also accept a suggestion.
+    Other(AcceptKey),
+}
+
+impl ListOpenKey {
+    const UP: u32 = u32::MAX;
+
+    #[must_use]
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Up => Self::UP,
+            Self::Other(key) => key.code(),
+        }
+    }
+
+    #[must_use]
+    pub const fn from_code(code: u32) -> Self {
+        if code == Self::UP { Self::Up } else { Self::Other(AcceptKey::from_code(code)) }
+    }
+
+    #[must_use]
+    pub fn id(self) -> String {
+        match self {
+            Self::Up => "up".into(),
+            Self::Other(key) => key.id(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "up" => Some(Self::Up),
+            // Two keys at once are only offered for accepting.
+            "tab-or-right" => None,
+            _ => AcceptKey::from_id(id).map(Self::Other),
+        }
+    }
+
+    #[must_use]
+    pub fn badge_label(self) -> String {
+        match self {
+            Self::Up => "↑".into(),
+            Self::Other(key) => key.badge_label(),
+        }
+    }
+
+    /// Whether `accept` is or includes the same key, so that one of the two would never work.
+    #[must_use]
+    pub fn clashes_with(self, accept: AcceptKey) -> bool {
+        match self {
+            Self::Up => false,
+            Self::Other(key) => {
+                key == accept
+                    || (accept == AcceptKey::TabOrRight
+                        && matches!(key, AcceptKey::Tab | AcceptKey::Right))
+            }
+        }
+    }
+
+    fn matches(self, vk_code: u32, modifiers: &ModifierState) -> bool {
+        match self {
+            Self::Up => vk_code == u32::from(VK_UP.0) && modifiers.to_modifiers() == Modifiers::default(),
+            Self::Other(key) => should_swallow_accept(vk_code, true, modifiers, true, key),
         }
     }
 }
@@ -197,6 +378,14 @@ pub fn should_swallow_accept(
                 && !mods.alt_gr
                 && !mods.win
         }
+        AcceptKey::Custom(k) => {
+            vk_code == u32::from(k.vk)
+                && mods.ctrl == k.ctrl
+                && mods.shift == k.shift
+                && !mods.alt
+                && !mods.alt_gr
+                && !mods.win
+        }
     }
 }
 
@@ -221,11 +410,23 @@ impl ListKey {
 
 /// The list key to swallow for this key press, given the shared `LIST_KEYS_*` state.
 #[inline]
-pub fn list_key(vk_code: u32, is_key_down: bool, modifiers: &ModifierState, state: u8) -> Option<ListKey> {
-    if !is_key_down || !matches!(state, LIST_KEYS_READY | LIST_KEYS_OPEN) || modifiers.to_modifiers() != Modifiers::default() {
+pub fn list_key(
+    vk_code: u32,
+    is_key_down: bool,
+    modifiers: &ModifierState,
+    state: u8,
+    open_key: ListOpenKey,
+) -> Option<ListKey> {
+    if !is_key_down || !matches!(state, LIST_KEYS_READY | LIST_KEYS_OPEN) {
         return None;
     }
-    ListKey::from_vk(vk_code).filter(|k| *k == ListKey::Up || state == LIST_KEYS_OPEN)
+    if open_key.matches(vk_code, modifiers) {
+        return Some(ListKey::Up);
+    }
+    if state != LIST_KEYS_OPEN || modifiers.to_modifiers() != Modifiers::default() {
+        return None;
+    }
+    ListKey::from_vk(vk_code)
 }
 
 /// Whether to swallow this key-up because its key-down was swallowed. `swallowed` holds one bit per
@@ -298,11 +499,15 @@ pub enum RawHookEvent {
 struct HookSharedState {
     tx: Sender<RawHookEvent>,
     tab_swallow_ready: Arc<AtomicBool>,
-    accept_key_mode: Arc<AtomicU8>,
+    accept_key_mode: Arc<AtomicU32>,
     swallowed_accept_vk: AtomicU32,
     /// `LIST_KEYS_*`: whether the arrows and `Esc` belong to the list of alternatives.
     list_keys: Arc<AtomicU8>,
     swallowed_list_keys: AtomicU8,
+    /// [`ListOpenKey::code`] of the key that opens the list.
+    list_open_key: Arc<AtomicU32>,
+    /// That key while it is held, if it is not an arrow.
+    swallowed_open_vk: AtomicU32,
     is_menu_open: Arc<AtomicBool>,
     caret_location_seq: Arc<AtomicU64>,
     modifier_bits: AtomicU16,
@@ -464,6 +669,7 @@ thread_local! {
 
 /// Manages the dedicated Win32 hook + event message-loop thread.
 pub struct HookThread {
+    shared: Arc<HookSharedState>,
     rx: Receiver<RawHookEvent>,
     hwnd: AtomicPtr<c_void>,
     handle: Option<JoinHandle<()>>,
@@ -474,8 +680,9 @@ impl HookThread {
     /// window, and installs `WH_KEYBOARD_LL` + `SetWinEventHook`.
     pub fn start(
         tab_swallow_ready: Arc<AtomicBool>,
-        accept_key_mode: Arc<AtomicU8>,
+        accept_key_mode: Arc<AtomicU32>,
         list_keys: Arc<AtomicU8>,
+        list_open_key: Arc<AtomicU32>,
         is_menu_open: Arc<AtomicBool>,
         caret_location_seq: Arc<AtomicU64>,
         focus_notifier: FocusNotifier,
@@ -496,16 +703,19 @@ impl HookThread {
             swallowed_accept_vk: AtomicU32::new(0),
             list_keys,
             swallowed_list_keys: AtomicU8::new(0),
+            list_open_key,
+            swallowed_open_vk: AtomicU32::new(0),
             is_menu_open,
             caret_location_seq,
             modifier_bits: AtomicU16::new(initial_bits),
             focus_notifier,
         });
 
+        let for_thread = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("win-platform-hook".into())
             .spawn(move || {
-                hook_thread_main(shared, ready_tx);
+                hook_thread_main(for_thread, ready_tx);
             })
             .map_err(|e| CoreError::Platform(format!("failed to spawn hook thread: {e}")))?;
 
@@ -514,10 +724,16 @@ impl HookThread {
             .map_err(|_| CoreError::Platform("hook thread exited before initialization".into()))??;
 
         Ok(Self {
+            shared,
             rx,
             hwnd: AtomicPtr::new(hwnd_raw as *mut c_void),
             handle: Some(handle),
         })
+    }
+
+    /// The modifier keys held right now, and Caps Lock.
+    pub fn modifiers(&self) -> ModifierState {
+        decode_modifier_bits(self.shared.modifier_bits.load(Ordering::Acquire))
     }
 
     /// Returns a reference to the bounded receiver of raw hook events.
@@ -692,6 +908,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 let timestamp_ms = monotonic_now_ms();
 
                 if consume_swallowed_accept_keyup(&state.swallowed_accept_vk, kb.vkCode, is_key_up)
+                    || consume_swallowed_accept_keyup(&state.swallowed_open_vk, kb.vkCode, is_key_up)
                 {
                     return LRESULT(1);
                 }
@@ -700,8 +917,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
 
                 let list_state = state.list_keys.load(Ordering::Acquire);
-                if let Some(key) = list_key(kb.vkCode, is_key_down, &modifiers, list_state) {
-                    state.swallowed_list_keys.fetch_or(key as u8, Ordering::AcqRel);
+                let open_key = ListOpenKey::from_code(state.list_open_key.load(Ordering::Acquire));
+                if let Some(key) = list_key(kb.vkCode, is_key_down, &modifiers, list_state, open_key) {
+                    match ListKey::from_vk(kb.vkCode) {
+                        Some(k) => {
+                            state.swallowed_list_keys.fetch_or(k as u8, Ordering::AcqRel);
+                        }
+                        None => state.swallowed_open_vk.store(kb.vkCode, Ordering::Release),
+                    }
                     if key == ListKey::Escape {
                         state.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
                         let _ = state.tx.try_send(RawHookEvent::KeyDown {
@@ -721,14 +944,15 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     }
                     return LRESULT(1);
                 }
-                if is_key_down {
+                // A modifier alone changes nothing, and it may belong to the key that opens the list.
+                if is_key_down && !crate::is_modifier_vk(kb.vkCode as u16) {
                     // Whatever this key does, the alternatives may no longer fit. The daemon arms
                     // the list keys again if they do.
                     state.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
                     consume_swallowed_list_keyup(&state.swallowed_list_keys, kb.vkCode);
                 }
 
-                let accept_key = AcceptKey::from_u8(state.accept_key_mode.load(Ordering::Acquire));
+                let accept_key = AcceptKey::from_code(state.accept_key_mode.load(Ordering::Acquire));
                 if should_swallow_accept(
                     kb.vkCode,
                     is_key_down,
@@ -882,23 +1106,49 @@ mod tests {
         let none = ModifierState::default();
         let (up, down, esc) = (u32::from(VK_UP.0), u32::from(VK_DOWN.0), u32::from(VK_ESCAPE.0));
         for vk in [up, down, esc] {
-            assert_eq!(list_key(vk, true, &none, LIST_KEYS_OFF), None);
+            assert_eq!(list_key(vk, true, &none, LIST_KEYS_OFF, ListOpenKey::Up), None);
         }
-        assert_eq!(list_key(up, true, &none, LIST_KEYS_READY), Some(ListKey::Up));
-        assert_eq!(list_key(down, true, &none, LIST_KEYS_READY), None);
-        assert_eq!(list_key(esc, true, &none, LIST_KEYS_READY), None);
-        assert_eq!(list_key(down, true, &none, LIST_KEYS_OPEN), Some(ListKey::Down));
-        assert_eq!(list_key(esc, true, &none, LIST_KEYS_OPEN), Some(ListKey::Escape));
-        assert_eq!(list_key(0x41, true, &none, LIST_KEYS_OPEN), None);
-        assert_eq!(list_key(up, false, &none, LIST_KEYS_OPEN), None);
+        assert_eq!(list_key(up, true, &none, LIST_KEYS_READY, ListOpenKey::Up), Some(ListKey::Up));
+        assert_eq!(list_key(down, true, &none, LIST_KEYS_READY, ListOpenKey::Up), None);
+        assert_eq!(list_key(esc, true, &none, LIST_KEYS_READY, ListOpenKey::Up), None);
+        assert_eq!(list_key(down, true, &none, LIST_KEYS_OPEN, ListOpenKey::Up), Some(ListKey::Down));
+        assert_eq!(list_key(esc, true, &none, LIST_KEYS_OPEN, ListOpenKey::Up), Some(ListKey::Escape));
+        assert_eq!(list_key(0x41, true, &none, LIST_KEYS_OPEN, ListOpenKey::Up), None);
+        assert_eq!(list_key(up, false, &none, LIST_KEYS_OPEN, ListOpenKey::Up), None);
         for modified in [
             ModifierState { lshift: true, ..none },
             ModifierState { lctrl: true, ..none },
             ModifierState { lalt: true, ..none },
             ModifierState { lwin: true, ..none },
         ] {
-            assert_eq!(list_key(up, true, &modified, LIST_KEYS_OPEN), None);
+            assert_eq!(list_key(up, true, &modified, LIST_KEYS_OPEN, ListOpenKey::Up), None);
         }
+    }
+
+    #[test]
+    fn another_key_can_open_the_list_and_then_the_arrow_stays_with_the_application() {
+        let f8 = ListOpenKey::from_id("119").unwrap();
+        let ctrl_down = ListOpenKey::from_id("ctrl+75").unwrap();
+        let none = ModifierState::default();
+        let ctrl = ModifierState { lctrl: true, ..none };
+        let (up, down) = (u32::from(VK_UP.0), u32::from(VK_DOWN.0));
+        assert_eq!(list_key(0x77, true, &none, LIST_KEYS_READY, f8), Some(ListKey::Up));
+        assert_eq!(list_key(0x77, true, &none, LIST_KEYS_OFF, f8), None);
+        assert_eq!(list_key(up, true, &none, LIST_KEYS_READY, f8), None);
+        assert_eq!(list_key(up, true, &none, LIST_KEYS_OPEN, f8), Some(ListKey::Up));
+        assert_eq!(list_key(down, true, &none, LIST_KEYS_OPEN, f8), Some(ListKey::Down));
+        assert_eq!(list_key(75, true, &ctrl, LIST_KEYS_READY, ctrl_down), Some(ListKey::Up));
+        assert_eq!(list_key(75, true, &none, LIST_KEYS_READY, ctrl_down), None);
+
+        for key in [ListOpenKey::Up, f8, ctrl_down] {
+            assert_eq!(ListOpenKey::from_code(key.code()), key);
+            assert_eq!(ListOpenKey::from_id(&key.id()), Some(key));
+        }
+        assert_eq!((ListOpenKey::Up.badge_label(), f8.badge_label()), ("↑".into(), "F8".into()));
+        assert_eq!(ListOpenKey::from_id("tab-or-right"), None);
+        let tab = ListOpenKey::from_id("tab").unwrap();
+        assert!(tab.clashes_with(AcceptKey::Tab) && tab.clashes_with(AcceptKey::TabOrRight));
+        assert!(!tab.clashes_with(AcceptKey::Right) && !ListOpenKey::Up.clashes_with(AcceptKey::Right));
     }
 
     #[test]
@@ -925,19 +1175,19 @@ mod tests {
     #[test]
     fn accept_key_enum_roundtrip_labels_and_cycling() {
         assert_eq!(AcceptKey::default(), AcceptKey::Right);
-        assert_eq!(AcceptKey::from_u8(0), AcceptKey::Right);
-        assert_eq!(AcceptKey::from_u8(1), AcceptKey::CtrlSpace);
-        assert_eq!(AcceptKey::from_u8(2), AcceptKey::Tab);
-        assert_eq!(AcceptKey::from_u8(3), AcceptKey::TabOrRight);
-        assert_eq!(AcceptKey::from_u8(99), AcceptKey::Right);
+        assert_eq!(AcceptKey::from_code(0), AcceptKey::Right);
+        assert_eq!(AcceptKey::from_code(1), AcceptKey::CtrlSpace);
+        assert_eq!(AcceptKey::from_code(2), AcceptKey::Tab);
+        assert_eq!(AcceptKey::from_code(3), AcceptKey::TabOrRight);
+        assert_eq!(AcceptKey::from_code(99), AcceptKey::Right);
 
         assert_eq!(AcceptKey::Right.badge_label(), "→");
-        assert_eq!(AcceptKey::CtrlSpace.badge_label(), "Ctrl+Space");
+        assert_eq!(AcceptKey::CtrlSpace.badge_label(), "Ctrl + Boşluk");
         assert_eq!(AcceptKey::Tab.badge_label(), "Tab ⇥");
         assert_eq!(AcceptKey::TabOrRight.badge_label(), "Tab / →");
 
         assert_eq!(AcceptKey::Right.display_name_tr(), "Sağ Ok (→)");
-        assert_eq!(AcceptKey::CtrlSpace.display_name_tr(), "Ctrl+Space");
+        assert_eq!(AcceptKey::CtrlSpace.display_name_tr(), "Ctrl + Boşluk");
         assert_eq!(AcceptKey::Tab.display_name_tr(), "Tab");
         assert_eq!(AcceptKey::TabOrRight.display_name_tr(), "Tab veya →");
 
@@ -945,6 +1195,36 @@ mod tests {
         assert_eq!(AcceptKey::CtrlSpace.next(), AcceptKey::Tab);
         assert_eq!(AcceptKey::Tab.next(), AcceptKey::TabOrRight);
         assert_eq!(AcceptKey::TabOrRight.next(), AcceptKey::Right);
+    }
+
+    #[test]
+    fn a_chosen_key_is_checked_named_and_matched_exactly() {
+        let ctrl_b = AcceptKey::custom(b'B', true, false).unwrap();
+        let shift_enter = AcceptKey::custom(VK_RETURN.0 as u8, false, true).unwrap();
+        let f8 = AcceptKey::custom(0x77, false, false).unwrap();
+        let labels = [(ctrl_b, "Ctrl + B"), (shift_enter, "Shift + Enter"), (f8, "F8")];
+        for (key, label) in labels {
+            assert_eq!(key.badge_label(), label);
+            assert_eq!(AcceptKey::from_code(key.code()), key);
+            assert_eq!(AcceptKey::from_id(&key.id()), Some(key));
+            assert_eq!(key.next(), AcceptKey::Right);
+        }
+        // The presets keep their names whichever way they are chosen.
+        assert_eq!(AcceptKey::from_id("39"), Some(AcceptKey::Right));
+        assert_eq!(AcceptKey::from_id("ctrl+32"), Some(AcceptKey::CtrlSpace));
+        // Keys needed for typing, editing, the list of alternatives, or two modifiers.
+        for id in ["66", "13", "32", "8", "27", "38", "40", "shift+66", "ctrl+86", "ctrl+shift+66", "x", ""] {
+            assert_eq!(AcceptKey::from_id(id), None, "{id}");
+        }
+
+        let none = ModifierState::default();
+        let ctrl = ModifierState { rctrl: true, ..none };
+        let ctrl_shift = ModifierState { lshift: true, ..ctrl };
+        let b = u32::from(b'B');
+        assert!(should_swallow_accept(b, true, &ctrl, true, ctrl_b));
+        assert!(!should_swallow_accept(b, true, &ctrl, false, ctrl_b));
+        assert!(!should_swallow_accept(b, true, &none, true, ctrl_b));
+        assert!(!should_swallow_accept(b, true, &ctrl_shift, true, ctrl_b));
     }
 
     #[test]

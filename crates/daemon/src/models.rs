@@ -1159,6 +1159,18 @@ fn load_embedded_catalog() -> LoadedCatalog {
     }
 }
 
+/// The list this version came with if it is newer than `other`, e.g. right after an update while
+/// GitHub still has the list of the version before.
+fn not_older_than_own(other: LoadedCatalog) -> LoadedCatalog {
+    let own = load_embedded_catalog();
+    // Dates like 2026-12-25 sort as text.
+    if other.updated_at < own.updated_at {
+        own
+    } else {
+        other
+    }
+}
+
 fn load_initial_catalog(cache_path: &Path) -> LoadedCatalog {
     // 1. Local editable `catalog/models.json` beside the app (if user/dev placed one)
     let local_override = crate::settings::resolve_app_path("catalog/models.json");
@@ -1178,11 +1190,11 @@ fn load_initial_catalog(cache_path: &Path) -> LoadedCatalog {
     if cache_path.is_file() {
         if let Ok(raw) = fs::read_to_string(cache_path) {
             if let Ok(parsed) = parse_catalog_json(&raw) {
-                return LoadedCatalog {
+                return not_older_than_own(LoadedCatalog {
                     source: "önbellek".to_string(),
                     updated_at: parsed.updated_at,
                     models: parsed.models,
-                };
+                });
             }
         }
     }
@@ -1239,11 +1251,11 @@ fn fetch_and_cache_remote_catalog(cache_path: &Path) -> Result<LoadedCatalog, St
         updated_at = %parsed.updated_at,
         "Synced live model catalog from GitHub"
     );
-    Ok(LoadedCatalog {
+    Ok(not_older_than_own(LoadedCatalog {
         source: "güncel".to_string(),
         updated_at: parsed.updated_at,
         models: parsed.models,
-    })
+    }))
 }
 
 /// Opens the native Windows File Explorer open-file dialog filtered to `*.gguf` files.
@@ -1605,7 +1617,7 @@ mod tests {
 
         // parse_catalog_json rejects malicious alias_filename and URL
         let bad_json = EMBEDDED_CATALOG_JSON.replace(
-            "bilge-embedding-1b-Q4_K_M.gguf",
+            "ulanvamos-bilge-1b-rag-Q4_K_M.gguf",
             "..\\\\..\\\\evil.gguf",
         );
         assert!(parse_catalog_json(&bad_json).is_err());
@@ -1615,6 +1627,33 @@ mod tests {
             "http://huggingface.co/",
         );
         assert!(parse_catalog_json(&bad_url_json).is_err());
+    }
+
+    #[test]
+    fn an_older_list_from_github_does_not_replace_the_one_in_the_app() {
+        let own = load_embedded_catalog();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("models_catalog.json");
+        let with_date = |date: &str| {
+            let raw = EMBEDDED_CATALOG_JSON
+                .replace(&own.updated_at, date)
+                .replace("TRFlow-Bilge", "Eski-Bilge");
+            fs::write(&cache, raw).unwrap();
+            load_initial_catalog(&cache)
+        };
+        assert_eq!(with_date("2026-12-23").source, "yerleşik");
+        // A correction published on the same day or later does.
+        assert_eq!(with_date(&own.updated_at).source, "önbellek");
+        assert!(with_date("2027-01-02").models[0].name.starts_with("Eski-Bilge"));
+    }
+
+    #[test]
+    fn every_large_model_is_named_and_trimmed_for_tr_flow() {
+        for model in load_embedded_catalog().models {
+            assert!(model.name.starts_with("TRFlow-"), "{}", model.name);
+            assert!(model.role != ModelRole::Llm || model.name.contains(" WSP "), "{}", model.name);
+            assert!(model.url.contains("/ulanvamos/TRFlow-"), "{}", model.url);
+        }
     }
 
     #[test]

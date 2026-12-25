@@ -59,13 +59,42 @@ pub fn rank_deasciify_candidates_with_alpha(
     let typed_lower = tr_to_lowercase(&typed_norm);
     let ascii_key = ascii_fold_tr(&typed_lower);
 
-    let raw_candidates = reader.deasciify_candidates(&ascii_key);
-    if raw_candidates.is_empty() {
+    if reader.deasciify_raw(&ascii_key).is_empty() {
         return Vec::new();
     }
 
     let prev_lower: Vec<String> = prev_words.iter().map(|w| tr_to_lowercase(w)).collect();
     let ctx = NgramContext::from_prev_lower(reader, &prev_lower, alpha);
+    rank_deasciify_candidates_with_context(
+        reader,
+        &typed_lower,
+        &ascii_key,
+        &prev_lower,
+        &ctx,
+        app,
+        style,
+        alpha,
+    )
+}
+
+/// Fast internal entry point that reuses already-computed `typed_lower`, `ascii_key`, `prev_lower`,
+/// and `NgramContext` from `TurkishNlpEngine::suggest_mid_word` with zero redundant FST/binary searches.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rank_deasciify_candidates_with_context(
+    reader: &ModelBundleReader,
+    typed_lower: &str,
+    ascii_key: &str,
+    prev_lower: &[String],
+    ctx: &NgramContext<'_>,
+    app: AppCategory,
+    style: Option<&dyn StyleProfileStore>,
+    alpha: f32,
+) -> Vec<RankedDeasciifyCandidate> {
+    let raw_entries = reader.deasciify_raw(ascii_key);
+    if raw_entries.is_empty() {
+        return Vec::new();
+    }
+
     let has_context = ctx.effective_top_order() >= 2;
     let unigram_backoff = if has_context {
         alpha.powi((ctx.effective_top_order() - 1) as i32)
@@ -74,16 +103,16 @@ pub fn rank_deasciify_candidates_with_alpha(
     };
 
     let is_v2 = reader.ngram_version() >= 2;
-    let mut ranked: Vec<RankedDeasciifyCandidate> = Vec::with_capacity(raw_candidates.len() + 1);
+    let mut ranked: Vec<RankedDeasciifyCandidate> = Vec::with_capacity(raw_entries.len() + 1);
 
-    for cand in &raw_candidates {
+    for cand in reader.deasciify_candidates_iter(ascii_key) {
         let meta_opt = reader.lookup_lexicon(cand.word);
         let p1 = meta_opt
             .map(|meta| ctx.kn_unigram_prob(cand.word_id, meta, app))
             .unwrap_or_else(|| reader.unigram_kn_prob(cand.word_id));
         let (kn_prob, kn_order) = ctx.kn_prob_and_order(cand.word_id, p1, app);
         let style_boost = style
-            .map(|s| s.score_boost(app, &prev_lower, cand.word))
+            .map(|s| s.score_boost(app, prev_lower, cand.word))
             .unwrap_or(0.0);
 
         let (score, matched_order) = if is_v2 {
@@ -135,11 +164,11 @@ pub fn rank_deasciify_candidates_with_alpha(
     // top-4 `tr_ascii_targets.bin` slice, include it so we never overwrite a higher-scoring
     // valid ASCII-spelled Turkish word.
     if !ranked.iter().any(|c| c.word == typed_lower) {
-        if let Some(meta) = reader.lookup_lexicon(&typed_lower) {
+        if let Some(meta) = reader.lookup_lexicon(typed_lower) {
             let p1 = ctx.kn_unigram_prob(meta.word_id, meta, app);
             let (kn_prob, kn_order) = ctx.kn_prob_and_order(meta.word_id, p1, app);
             let style_boost = style
-                .map(|s| s.score_boost(app, &prev_lower, &typed_lower))
+                .map(|s| s.score_boost(app, prev_lower, typed_lower))
                 .unwrap_or(0.0);
 
             let (score, matched_order) = if is_v2 {
@@ -175,7 +204,7 @@ pub fn rank_deasciify_candidates_with_alpha(
 
             ranked.push(RankedDeasciifyCandidate {
                 word_id: meta.word_id,
-                word: typed_lower.clone(),
+                word: typed_lower.to_owned(),
                 score,
                 confidence: 0.0,
                 matched_ngram_order: matched_order,

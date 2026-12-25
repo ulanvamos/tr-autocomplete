@@ -177,18 +177,21 @@ mod win {
     use windows::core::{w, Interface, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, WAIT_OBJECT_0};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+        RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+        REG_VALUE_TYPE, RRF_RT_REG_DWORD,
     };
     use windows::Win32::System::Threading::{
         CreateEventW, OpenEventW, OpenProcess, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
         INFINITE, PROCESS_SYNCHRONIZE,
     };
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::Win32::UI::Shell::{
+        FOLDERID_Desktop, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
         MB_OK, MB_SETFOREGROUND, MB_YESNO, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE,
@@ -303,6 +306,7 @@ mod win {
         take_over_models(&to);
         register(&to)?;
         let exe = to.join(EXE_NAME);
+        add_desktop_shortcut(&exe, &to);
         if autostart {
             let _ = crate::settings::set_autostart_for(&exe);
         }
@@ -316,7 +320,7 @@ mod win {
     /// Writes the Start menu shortcut and the entry in Windows' list of installed programs.
     fn register(dir: &Path) -> Result<(), String> {
         let exe = dir.join(EXE_NAME);
-        create_shortcut(&exe, dir).map_err(|e| format!("Başlat menüsü kısayolu: {e}"))?;
+        create_shortcut(shortcut_path(), &exe, dir).map_err(|e| format!("Başlat menüsü kısayolu: {e}"))?;
         let quoted = format!("\"{}\"", exe.display());
         let mut key = HKEY::default();
         // SAFETY: the key is closed below and every buffer outlives its call.
@@ -376,8 +380,53 @@ mod win {
         Some(PathBuf::from(roaming).join(r"Microsoft\Windows\Start Menu\Programs\TR Flow.lnk"))
     }
 
-    fn create_shortcut(exe: &Path, dir: &Path) -> windows::core::Result<()> {
-        let Some(path) = shortcut_path() else {
+    /// The user's desktop, which may be in OneDrive.
+    fn desktop_shortcut_path() -> Option<PathBuf> {
+        // SAFETY: the returned string is copied before it is freed.
+        unsafe {
+            let folder = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None).ok()?;
+            let path = folder.to_string();
+            CoTaskMemFree(Some(folder.0.cast()));
+            Some(PathBuf::from(path.ok()?).join("TR Flow.lnk"))
+        }
+    }
+
+    /// Adds the desktop shortcut the first time only: whoever deleted it does not want it back with
+    /// the next version. A missing shortcut is no reason for the installation to fail.
+    fn add_desktop_shortcut(exe: &Path, dir: &Path) {
+        const DONE: PCWSTR = w!("DesktopShortcut");
+        // SAFETY: plain registry calls; the value outlives them.
+        let known = unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, UNINSTALL_KEY, DONE, RRF_RT_REG_DWORD, None, None, None)
+        };
+        if known == ERROR_SUCCESS {
+            return;
+        }
+        // Tried again with the next version if the desktop cannot be found now.
+        let Some(path) = desktop_shortcut_path() else {
+            warn!("The desktop folder could not be found");
+            return;
+        };
+        if let Err(err) = create_shortcut(Some(path), exe, dir) {
+            warn!(error = %err, "Desktop shortcut could not be created");
+            return;
+        }
+        let one = 1u32;
+        // SAFETY: as above.
+        let _ = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                UNINSTALL_KEY,
+                DONE,
+                REG_DWORD.0,
+                Some((&raw const one).cast()),
+                4,
+            )
+        };
+    }
+
+    fn create_shortcut(path: Option<PathBuf>, exe: &Path, dir: &Path) -> windows::core::Result<()> {
+        let Some(path) = path else {
             return Ok(());
         };
         if let Some(parent) = path.parent() {
@@ -432,7 +481,7 @@ mod win {
         if is_package(&dir) {
             remove_dir_patiently(&dir)?;
         }
-        if let Some(link) = shortcut_path() {
+        for link in [shortcut_path(), desktop_shortcut_path()].into_iter().flatten() {
             let _ = fs::remove_file(link);
         }
         let _ = crate::settings::set_windows_autostart(false);
@@ -463,6 +512,22 @@ mod win {
     /// Shows an error from an installation or removal.
     pub fn show_error(text: &str) {
         ask(text, MB_OK | MB_ICONERROR);
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn shortcuts_can_be_written_and_the_desktop_is_found() {
+            let dir = tempfile::tempdir().unwrap();
+            let link = dir.path().join("TR Flow.lnk");
+            let exe = std::env::current_exe().unwrap();
+            create_shortcut(Some(link.clone()), &exe, dir.path()).unwrap();
+            assert!(fs::metadata(link).unwrap().len() > 0);
+            let desktop = desktop_shortcut_path().unwrap();
+            assert!(desktop.is_absolute() && desktop.ends_with("TR Flow.lnk"));
+        }
     }
 }
 

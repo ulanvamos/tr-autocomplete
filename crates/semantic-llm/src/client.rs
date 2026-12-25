@@ -390,19 +390,32 @@ pub(crate) fn sanitize_turkish_word(token: &str) -> Option<String> {
     Some(out)
 }
 
-/// Pure-Rust synchronous HTTP/1.1 client for `127.0.0.1` `llama-server` calls.
+/// Pure-Rust synchronous HTTP/1.1 client for `127.0.0.1` `llama-server` calls with persistent
+/// HTTP Keep-Alive connection reuse and coalesced single-packet request writes.
 #[derive(Debug, Clone)]
 pub struct LlamaHttpClient {
     host: String,
     port: u16,
+    addr: SocketAddr,
+    conn: Arc<Mutex<Option<TcpStream>>>,
 }
 
 impl LlamaHttpClient {
     /// Creates a new HTTP/1.1 client targeting `host:port`.
     pub fn new(host: impl Into<String>, port: u16) -> Self {
+        let host = host.into();
+        let ip = if host == "localhost" || host == "127.0.0.1" {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            host.parse::<IpAddr>()
+                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        };
+        let addr = SocketAddr::new(ip, port);
         Self {
-            host: host.into(),
+            host,
             port,
+            addr,
+            conn: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -448,17 +461,6 @@ impl LlamaHttpClient {
         })
     }
 
-    fn resolve_addr(&self) -> SocketAddr {
-        let ip = if self.host == "localhost" || self.host == "127.0.0.1" {
-            IpAddr::V4(Ipv4Addr::LOCALHOST)
-        } else {
-            self.host
-                .parse::<IpAddr>()
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        };
-        SocketAddr::new(ip, self.port)
-    }
-
     fn send_raw_request(
         &self,
         method: &str,
@@ -470,116 +472,191 @@ impl LlamaHttpClient {
             return Err(CoreError::Platform("llama-server port is 0".into()));
         }
         let deadline = Instant::now() + timeout;
-        let addr = self.resolve_addr();
 
-        let mut stream = match TcpStream::connect_timeout(&addr, timeout) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                let handler_opt = mock_registry()
-                    .lock()
-                    .ok()
-                    .and_then(|map| map.get(&self.port).cloned());
-                if let Some(handler) = handler_opt {
-                    let body_str = String::from_utf8_lossy(body);
-                    let (status, resp_body, delay) = handler(path, &body_str);
-                    if !delay.is_zero() {
-                        if delay > timeout {
-                            std::thread::sleep(timeout);
-                            return Err(CoreError::Io(std::io::Error::new(
-                                std::io::ErrorKind::TimedOut,
-                                "HTTP response deadline exceeded",
-                            )));
-                        }
-                        std::thread::sleep(delay);
-                    }
-                    return Ok((status, resp_body.into_bytes()));
-                }
-                return Err(CoreError::Io(e));
-            }
-            Err(e) => return Err(CoreError::Io(e)),
-        };
-        let _ = stream.set_nodelay(true);
-        stream.set_write_timeout(Some(timeout))?;
-        stream.set_read_timeout(Some(timeout))?;
-
-        let header = if body.is_empty() {
-            format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n\r\n",
-                self.host, self.port
-            )
+        // Coalesce HTTP header + body into a single contiguous buffer for one TCP write.
+        let mut req_buf = Vec::with_capacity(192 + body.len());
+        if body.is_empty() {
+            let _ = std::io::Write::write_fmt(
+                &mut req_buf,
+                format_args!(
+                    "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nConnection: keep-alive\r\n\r\n",
+                    self.host, self.port
+                ),
+            );
         } else {
-            format!(
-                "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                self.host,
-                self.port,
-                body.len()
-            )
-        };
-
-        stream.write_all(header.as_bytes())?;
-        if !body.is_empty() {
-            stream.write_all(body)?;
+            let _ = std::io::Write::write_fmt(
+                &mut req_buf,
+                format_args!(
+                    "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    self.host,
+                    self.port,
+                    body.len()
+                ),
+            );
+            req_buf.extend_from_slice(body);
         }
-        stream.flush()?;
 
-        let mut raw_resp = Vec::with_capacity(2048);
-        let mut buf = [0u8; 2048];
-        let mut header_end: Option<usize> = None;
-        let mut expected_content_len: Option<usize> = None;
+        // Reuse cached Keep-Alive connection if available; automatically reconnect once on stale socket.
+        let mut reused = self.conn.lock().ok().and_then(|mut g| g.take());
+        for attempt in 0..2 {
+            let was_reused = reused.is_some();
+            let mut stream = match reused.take() {
+                Some(s) => s,
+                None => {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(CoreError::Io(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "HTTP connect deadline exceeded",
+                        )));
+                    }
+                    match TcpStream::connect_timeout(&self.addr, rem) {
+                        Ok(s) => {
+                            let _ = s.set_nodelay(true);
+                            s
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                            let handler_opt = mock_registry()
+                                .lock()
+                                .ok()
+                                .and_then(|map| map.get(&self.port).cloned());
+                            if let Some(handler) = handler_opt {
+                                let body_str = String::from_utf8_lossy(body);
+                                let (status, resp_body, delay) = handler(path, &body_str);
+                                if !delay.is_zero() {
+                                    if delay > timeout {
+                                        std::thread::sleep(timeout);
+                                        return Err(CoreError::Io(std::io::Error::new(
+                                            std::io::ErrorKind::TimedOut,
+                                            "HTTP response deadline exceeded",
+                                        )));
+                                    }
+                                    std::thread::sleep(delay);
+                                }
+                                return Ok((status, resp_body.into_bytes()));
+                            }
+                            return Err(CoreError::Io(e));
+                        }
+                        Err(e) => return Err(CoreError::Io(e)),
+                    }
+                }
+            };
 
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
                 return Err(CoreError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "HTTP response deadline exceeded",
                 )));
             }
-            let remaining = deadline.saturating_duration_since(now);
-            stream.set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
+            let _ = stream.set_write_timeout(Some(rem));
+            let _ = stream.set_read_timeout(Some(rem));
 
-            let n = match stream.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(CoreError::Io(e)),
+            if let Err(err) = stream.write_all(&req_buf) {
+                if was_reused && attempt == 0 {
+                    continue;
+                }
+                return Err(CoreError::Io(err));
+            }
+
+            let mut raw_resp = Vec::with_capacity(2048);
+            let mut buf = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut expected_content_len: Option<usize> = None;
+            let mut is_chunked = false;
+            let mut scan_from = 0usize;
+            let mut server_closed = false;
+
+            let read_result: Result<(), std::io::Error> = loop {
+                if Instant::now() >= deadline {
+                    break Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "HTTP response deadline exceeded",
+                    ));
+                }
+
+                let n = match stream.read(&mut buf) {
+                    Ok(0) => {
+                        server_closed = true;
+                        break Ok(());
+                    }
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => break Err(e),
+                };
+                raw_resp.extend_from_slice(&buf[..n]);
+
+                if header_end.is_none() {
+                    if let Some(rel) = find_header_end(&raw_resp[scan_from..]) {
+                        let pos = scan_from + rel;
+                        header_end = Some(pos);
+                        let hdr = &raw_resp[..pos];
+                        expected_content_len = parse_content_length(hdr);
+                        let hdr_s = String::from_utf8_lossy(hdr);
+                        is_chunked = is_chunked_transfer(&hdr_s);
+                    } else {
+                        scan_from = raw_resp.len().saturating_sub(3);
+                    }
+                }
+
+                if let Some(h_end) = header_end {
+                    if let Some(c_len) = expected_content_len {
+                        if raw_resp.len() >= h_end + c_len {
+                            break Ok(());
+                        }
+                    } else if is_chunked && raw_resp[h_end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break Ok(());
+                    }
+                }
             };
-            raw_resp.extend_from_slice(&buf[..n]);
 
-            if header_end.is_none() {
-                if let Some(pos) = find_header_end(&raw_resp) {
-                    header_end = Some(pos);
-                    expected_content_len = parse_content_length(&raw_resp[..pos]);
+            if let Err(err) = read_result {
+                if was_reused && attempt == 0 && raw_resp.is_empty() {
+                    continue;
+                }
+                return Err(CoreError::Io(err));
+            }
+
+            let Some(h_end) = header_end else {
+                if was_reused && attempt == 0 && raw_resp.is_empty() {
+                    continue;
+                }
+                return Err(CoreError::InvalidFormat(
+                    "incomplete HTTP response header".into(),
+                ));
+            };
+
+            let header_str = String::from_utf8_lossy(&raw_resp[..h_end]);
+            let status_code = parse_http_status(&header_str)?;
+            let keep_alive = !server_closed
+                && (expected_content_len.is_some() || is_chunked)
+                && !header_str
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("connection:") && l.to_ascii_lowercase().contains("close"));
+
+            if keep_alive {
+                if let Ok(mut guard) = self.conn.lock() {
+                    *guard = Some(stream);
                 }
             }
 
-            if let (Some(h_end), Some(c_len)) = (header_end, expected_content_len) {
-                if raw_resp.len() >= h_end + c_len {
-                    break;
-                }
-            }
+            let raw_body = &raw_resp[h_end..];
+            let decoded_body = if is_chunked {
+                decode_chunked_body(raw_body)
+            } else if let Some(c_len) = expected_content_len {
+                let end = c_len.min(raw_body.len());
+                raw_body[..end].to_vec()
+            } else {
+                raw_body.to_vec()
+            };
+
+            return Ok((status_code, decoded_body));
         }
 
-        let Some(h_end) = header_end else {
-            return Err(CoreError::InvalidFormat(
-                "incomplete HTTP response header".into(),
-            ));
-        };
-
-        let header_str = String::from_utf8_lossy(&raw_resp[..h_end]);
-        let status_code = parse_http_status(&header_str)?;
-        let raw_body = &raw_resp[h_end..];
-
-        let decoded_body = if is_chunked_transfer(&header_str) {
-            decode_chunked_body(raw_body)
-        } else if let Some(c_len) = expected_content_len {
-            let end = c_len.min(raw_body.len());
-            raw_body[..end].to_vec()
-        } else {
-            raw_body.to_vec()
-        };
-
-        Ok((status_code, decoded_body))
+        Err(CoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "HTTP keep-alive retry exhausted",
+        )))
     }
 }
 

@@ -34,6 +34,8 @@ pub struct UserSettings {
     pub settle_delay_ms: u64,
     /// Whether the Wispr Flow bottom-center floating capsule is visible.
     pub dock_visible: bool,
+    /// Where the user has dragged the middle of the capsule, in screen pixels.
+    pub dock_place: Option<(i32, i32)>,
     /// Whether Turkish ASCII -> diacritic deasciification is enabled.
     pub deasciify_enabled: bool,
     /// Whether inline ghost text rendering at line end is enabled.
@@ -44,6 +46,8 @@ pub struct UserSettings {
     pub chain_suggestions: bool,
     /// Let `↑` open a list of alternatives to the suggestion shown.
     pub show_alternatives: bool,
+    /// Key that opens that list, as in `ListOpenKey::id`.
+    pub list_key: String,
     /// Lowercase executable names TR Flow stays silent in.
     pub disabled_apps: BTreeSet<String>,
     /// Dashboard visual theme (`"light"` or `"dark"`).
@@ -66,11 +70,13 @@ impl Default for UserSettings {
             selected_rag_file: String::new(),
             settle_delay_ms: crate::config::DEFAULT_SETTLE_DELAY_MS,
             dock_visible: true,
+            dock_place: None,
             deasciify_enabled: true,
             inline_ghost_enabled: true,
             auto_rag_enabled: true,
             chain_suggestions: true,
             show_alternatives: true,
+            list_key: "up".to_string(),
             disabled_apps: BTreeSet::new(),
             theme: "light".to_string(),
             launch_at_startup: false,
@@ -207,11 +213,11 @@ pub fn friendly_model_label(path: &Path) -> String {
         .unwrap_or("")
         .to_ascii_lowercase();
     if fname.contains("bilge-5b") || fname.contains("bilge-mini-5b") {
-        "Bilge-5B WSP".to_string()
+        "TRFlow-Bilge-5B WSP".to_string()
     } else if fname.contains("mini-15l") {
-        "Kumru-15L".to_string()
+        "TRFlow-Kumru-Mini-15L WSP".to_string()
     } else if fname.contains("kumru") && fname.contains("wsp") {
-        "Kumru-2B WSP".to_string()
+        "TRFlow-Kumru-2B WSP".to_string()
     } else if fname.contains("kumru") {
         "Kumru-2B".to_string()
     } else if !fname.is_empty() {
@@ -477,14 +483,15 @@ mod tests {
         let s = UserSettings {
             accept_key: "tab".to_string(),
             semantic_mode: "on".to_string(),
-            selected_llm_file: "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf"
-                .to_string(),
-            selected_rag_file: "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf".to_string(),
+            selected_llm_file: "trflow-bilge-5b-wsp-IQ4_XS-imatrix.gguf".to_string(),
+            selected_rag_file: "trflow-bilge-mini-13l-rag-Q4_K_M.gguf".to_string(),
             settle_delay_ms: 210,
             chain_suggestions: false,
             show_alternatives: false,
+            list_key: "119".to_string(),
             disabled_apps: BTreeSet::from(["chrome.exe".to_string()]),
             dock_visible: false,
+            dock_place: Some((-300, 40)),
             deasciify_enabled: true,
             inline_ghost_enabled: false,
             auto_rag_enabled: true,
@@ -504,21 +511,21 @@ mod tests {
     fn friendly_model_labels_cover_all_tiers() {
         assert_eq!(
             friendly_model_label(Path::new(
-                "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf"
+                "./artifacts/llm/trflow-bilge-5b-wsp-IQ4_XS-imatrix.gguf"
             )),
-            "Bilge-5B WSP"
+            "TRFlow-Bilge-5B WSP"
         );
         assert_eq!(
             friendly_model_label(Path::new(
-                "./artifacts/llm/kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf"
+                "./artifacts/llm/trflow-kumru-2b-wsp-Q4_K_M-imatrix.gguf"
             )),
-            "Kumru-2B WSP"
+            "TRFlow-Kumru-2B WSP"
         );
         assert_eq!(
             friendly_model_label(Path::new(
-                "./artifacts/llm/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf"
+                "./artifacts/llm/trflow-kumru-mini-15l-wsp-IQ4_XS-imatrix.gguf"
             )),
-            "Kumru-15L"
+            "TRFlow-Kumru-Mini-15L WSP"
         );
     }
 

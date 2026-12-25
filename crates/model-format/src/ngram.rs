@@ -260,11 +260,17 @@ pub fn encode_prob_q16(prob: f64) -> u16 {
 /// Dequantizes a log-linear `q16` score (`1..=65535`) back into a linear probability in `[1e-6, 1.0]`.
 #[inline]
 pub fn decode_prob_q16(q: u16) -> f32 {
-    if q == 0 {
-        return 0.0;
-    }
-    let norm = ((q - 1) as f32) / 65_534.0;
-    (MIN_PROB_LN_F32 * (1.0 - norm)).exp().clamp(1e-6, 1.0)
+    use std::sync::OnceLock;
+    static LUT: OnceLock<Box<[f32; 65_536]>> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut arr = Box::new([0.0f32; 65_536]);
+        for i in 1..=65_535usize {
+            let norm = ((i - 1) as f32) / 65_534.0;
+            arr[i] = (MIN_PROB_LN_F32 * (1.0 - norm)).exp().clamp(1e-6, 1.0);
+        }
+        arr
+    });
+    table[q as usize]
 }
 
 /// Quantizes a Kneser-Ney backoff weight `gamma` in `[0.0, 1.0]` linearly into `0..=65535`.
@@ -283,11 +289,17 @@ pub fn decode_backoff_q16(q: u16) -> f32 {
 /// probability `ppm / 1_000_000.0` in `[0.0, 1.0]`.
 #[inline]
 pub fn decode_ppm_q10(q10: u16) -> f32 {
-    if q10 == 0 {
-        return 0.0;
-    }
-    const MAX_LOG2: f32 = 19.931_57; // log2(1_000_001.0)
-    let log_val = ((q10.min(1023) as f32) / 1023.0) * MAX_LOG2;
-    let ppm = (log_val.exp2() - 1.0).max(0.0);
-    (ppm / 1_000_000.0).clamp(1e-7, 1.0)
+    use std::sync::OnceLock;
+    static LUT: OnceLock<[f32; 1024]> = OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        const MAX_LOG2: f32 = 19.931_57; // log2(1_000_001.0)
+        let mut arr = [0.0f32; 1024];
+        for (i, slot) in arr.iter_mut().enumerate().skip(1) {
+            let log_val = (i as f32 / 1023.0) * MAX_LOG2;
+            let ppm = (log_val.exp2() - 1.0).max(0.0);
+            *slot = (ppm / 1_000_000.0).clamp(1e-7, 1.0);
+        }
+        arr
+    });
+    table[q10.min(1023) as usize]
 }

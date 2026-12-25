@@ -107,28 +107,33 @@ impl EmbeddedRagStore {
             return None;
         }
 
-        let snapshot: Vec<EmbeddedRagNote> = {
+        let mut q_tokens = tokenize_turkish(trimmed);
+        q_tokens.retain(|t| !is_common_word(t));
+        if q_tokens.is_empty() {
+            return None;
+        }
+
+        // Check lexical overlap under lock and clone ONLY the matching candidates (typically 0-3 notes)
+        // instead of cloning every note and its 384-dim embedding vector on every query!
+        let related: Vec<(f32, EmbeddedRagNote)> = {
             let guard = self.notes.lock().ok()?;
             if guard.is_empty() {
                 return None;
             }
-            guard.clone()
+            guard
+                .iter()
+                .filter_map(|note| {
+                    let shared = lexical_overlap(&q_tokens, &note.tokens);
+                    (shared > 0.0).then(|| (shared, note.clone()))
+                })
+                .collect()
         };
-
-        let mut q_tokens = tokenize_turkish(trimmed);
-        q_tokens.retain(|t| !is_common_word(t));
-        // Embedding the text takes a while, so only when a note shares a telling word with it.
-        let related: Vec<(f32, &EmbeddedRagNote)> = snapshot
-            .iter()
-            .map(|note| (lexical_overlap(&q_tokens, &note.tokens), note))
-            .filter(|(shared, _)| *shared > 0.0)
-            .collect();
         if related.is_empty() {
             return None;
         }
         let q_vec = self.model.embed_text(trimmed);
         let mut scored: Vec<(f32, &EmbeddedRagNote)> = related
-            .into_iter()
+            .iter()
             .map(|(shared, note)| {
                 let cos = cosine_similarity(&q_vec, &note.embedding).max(0.0);
                 (0.55 * cos + 0.45 * shared, note)
@@ -142,13 +147,16 @@ impl EmbeddedRagStore {
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
 
         let mut out = String::new();
+        let mut out_chars = 0usize;
         for (_, note) in scored.into_iter().take(top_k) {
             let snippet = note.body.trim();
             let line = format!("{}: {}\n", note.title.trim(), snippet);
-            if out.chars().count() + line.chars().count() > max_chars && !out.is_empty() {
+            let line_chars = line.chars().count();
+            if out_chars + line_chars > max_chars && !out.is_empty() {
                 break;
             }
             out.push_str(&line);
+            out_chars += line_chars;
         }
         (!out.is_empty()).then_some(out)
     }
@@ -199,9 +207,13 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
-    let mut dot = 0.0f32;
-    for i in 0..a.len() {
-        dot += a[i] * b[i];
+    let mut sums = [0.0f32; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let rest: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.zip(cb) {
+        for i in 0..8 {
+            sums[i] += x[i] * y[i];
+        }
     }
-    dot
+    sums[0] + sums[1] + sums[2] + sums[3] + sums[4] + sums[5] + sums[6] + sums[7] + rest
 }

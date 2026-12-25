@@ -93,7 +93,11 @@ impl DaemonConfig {
     }
 
     /// Returns `true` if the user has explicitly disabled suggestions for `process_name`.
+    #[inline]
     pub fn is_process_disabled(&self, process_name: &str) -> bool {
+        if self.disabled_processes.is_empty() {
+            return false;
+        }
         let norm = Self::normalize_process_name(process_name);
         if norm.is_empty() {
             return false;
@@ -102,7 +106,11 @@ impl DaemonConfig {
     }
 
     /// Returns `true` if the user has explicitly enabled `process_name` as an override.
+    #[inline]
     pub fn is_process_explicitly_enabled(&self, process_name: &str) -> bool {
+        if self.enabled_processes.is_empty() {
+            return false;
+        }
         let norm = Self::normalize_process_name(process_name);
         if norm.is_empty() {
             return false;

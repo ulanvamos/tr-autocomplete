@@ -14,7 +14,7 @@ use core_types::{
 };
 use nlp_engine::TurkishNlpEngine;
 use overlay_ui::{
-    app_category_short_tr, Direct2DOverlayRenderer, DockState, FloatingDockWindow,
+    app_category_short_tr, Direct2DOverlayRenderer, DockEvent, DockState, FloatingDockWindow,
 };
 use semantic_llm::{
     BuiltinProvider, BUILTIN_RULES,
@@ -30,7 +30,7 @@ use semantic_llm::{
 use style_profile::LocalStyleProfile;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use win_platform::{AcceptKey, WinPlatformAdapter};
+use win_platform::{AcceptKey, ListOpenKey, WinPlatformAdapter};
 
 use crate::apps::{AppInfo, RecentApps};
 use crate::snippets::SnippetStore;
@@ -236,22 +236,11 @@ pub struct CliArgs {
     pub with_data: bool,
 }
 
-fn accept_key_id(key: AcceptKey) -> &'static str {
-    match key {
-        AcceptKey::Right => "right",
-        AcceptKey::CtrlSpace => "ctrl-space",
-        AcceptKey::Tab => "tab",
-        AcceptKey::TabOrRight => "tab-or-right",
-    }
-}
-
-fn parse_accept_key_id(id: &str) -> Option<AcceptKey> {
-    match id {
-        "right" => Some(AcceptKey::Right),
-        "ctrl-space" => Some(AcceptKey::CtrlSpace),
-        "tab" => Some(AcceptKey::Tab),
-        "tab-or-right" => Some(AcceptKey::TabOrRight),
-        _ => None,
+/// Goes back to `↑` for the list of alternatives if its key was just chosen for accepting.
+fn free_accept_key(platform: &WinPlatformAdapter, settings: &mut UserSettings, accept: AcceptKey) {
+    if ListOpenKey::from_id(&settings.list_key).is_some_and(|k| k.clashes_with(accept)) {
+        settings.list_key = ListOpenKey::Up.id();
+        platform.set_list_open_key(ListOpenKey::Up);
     }
 }
 
@@ -271,6 +260,15 @@ fn parse_semantic_mode_key(key: &str) -> Option<SemanticMode> {
         "off" => Some(SemanticMode::Off),
         "gemini" => Some(SemanticMode::Gemini),
         _ => None,
+    }
+}
+
+/// Internal names as the user knows them.
+fn shown_name(label: &str) -> &str {
+    match label {
+        "Tier-1" => "Hafif motor",
+        "Deasciify" => "Harf düzeltme",
+        other => other,
     }
 }
 
@@ -329,6 +327,13 @@ fn resolve_best_local_llm(args: &CliArgs, settings: &UserSettings) -> PathBuf {
     }
 
     for candidate in [
+        "trflow-bilge-5b-wsp-IQ4_XS-imatrix.gguf",
+        "trflow-bilge-5b-wsp-Q4_K_M-imatrix.gguf",
+        "trflow-bilge-5b-wsp-IQ3_M-imatrix.gguf",
+        "trflow-kumru-2b-wsp-Q4_K_M-imatrix.gguf",
+        "trflow-kumru-2b-wsp-IQ4_XS-imatrix.gguf",
+        "trflow-kumru-mini-15l-wsp-IQ4_XS-imatrix.gguf",
+        "trflow-kumru-2b-wsp-Q8_0.gguf",
         "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
         "ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
         "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf",
@@ -365,6 +370,12 @@ fn resolve_best_embedding_model(args: &CliArgs, settings: &UserSettings) -> Path
         }
     }
     for candidate in [
+        "trflow-bilge-mini-13l-rag-Q4_K_M.gguf",
+        "trflow-bilge-mini-13l-rag-Q3_K_M.gguf",
+        "trflow-bilge-mini-13l-rag-Q8_0.gguf",
+        "trflow-bilge-1b-rag-Q4_K_M.gguf",
+        "trflow-bilge-1b-rag-IQ4_XS.gguf",
+        "trflow-bilge-1b-rag-Q3_K_M.gguf",
         "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf",
         "ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf",
         "ulanvamos-bilge-mini-13l-rag-Q8_0.gguf",
@@ -404,6 +415,7 @@ struct CloudChoice {
     model: String,
     custom_url: String,
     key: Option<String>,
+    key_unreadable: bool,
 }
 
 impl CloudChoice {
@@ -416,11 +428,14 @@ impl CloudChoice {
                 service.default_model.to_string()
             }
         });
+        let key = resolve_api_key(args, service.id);
+        let key_unreadable = key.is_none() && api_key_unreadable(service.id);
         Self {
             service,
             model,
             custom_url: settings.cloud_custom_url.clone(),
-            key: resolve_api_key(args, service.id),
+            key,
+            key_unreadable,
         }
     }
 
@@ -448,7 +463,7 @@ impl CloudChoice {
             model: self.model.clone(),
             custom_url: self.custom_url.clone(),
             key_set: self.key.is_some(),
-            key_unreadable: api_key_unreadable(self.service.id),
+            key_unreadable: self.key_unreadable,
             ready: self.is_ready(),
         }
     }
@@ -667,7 +682,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let mut active_accept_key: AcceptKey = args
         .accept_key
         .map(AcceptKey::from)
-        .or_else(|| parse_accept_key_id(&user_settings.accept_key))
+        .or_else(|| AcceptKey::from_id(&user_settings.accept_key))
         .unwrap_or(AcceptKey::Right);
     let semantic_mode: SemanticMode = args
         .semantic
@@ -697,12 +712,17 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let platform = WinPlatformAdapter::new()
         .map_err(|e| format!("Win32 platform adaptörü başlatılamadı: {e}"))?;
     platform.set_accept_key(active_accept_key);
+    let list_key = ListOpenKey::from_id(&user_settings.list_key)
+        .filter(|k| !k.clashes_with(active_accept_key))
+        .unwrap_or_default();
+    user_settings.list_key = list_key.id();
+    platform.set_list_open_key(list_key);
     let tab_swallow_flag = platform.tab_swallow_flag();
     let list_keys_flag = platform.list_keys_flag();
 
     let mut renderer = Direct2DOverlayRenderer::new()
         .map_err(|e| format!("Direct2D overlay başlatılamadı: {e}"))?;
-    renderer.set_badge_label(active_accept_key.badge_label());
+    renderer.set_badge_label(&active_accept_key.badge_label());
 
     let semantic_pause_delay_ms = if semantic_mode == SemanticMode::Gemini {
         DEFAULT_GEMINI_PAUSE_DELAY_MS
@@ -790,10 +810,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let (mut tray, tray_rx) = TrayService::spawn(
         controller.is_paused(),
         controller.is_deasciify_enabled(),
-        active_accept_key.display_name_tr(),
+        &active_accept_key.display_name_tr(),
     )
     .map_err(|e| format!("Sistem tepsisi başlatılamadı: {e}"))?;
-    tray.set_semantic_backend_label(&active_model_display);
+    tray.set_semantic_backend_label(shown_name(&active_model_display));
     tray.set_semantic_enabled(controller.is_semantic_enabled());
     tray.set_dock_visible(dock_visible);
 
@@ -839,8 +859,16 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
     share_notes(&notes_store);
-    if let (Some(kumru), Some(rag)) = (controller.kumru_provider(), rag_engine.as_ref()) {
-        kumru.set_rag_engine(Arc::clone(rag));
+    let attach_notes = |provider: &KumruSemanticProvider, rag: &Option<Arc<TurkishRagEngine>>| {
+        if let Some(model) = builtin.as_ref().filter(|_| !args.no_rag) {
+            provider.set_note_search(model.note_search());
+        }
+        if let Some(rag) = rag {
+            provider.set_rag_engine(Arc::clone(rag));
+        }
+    };
+    if let Some(kumru) = controller.kumru_provider() {
+        attach_notes(kumru, &rag_engine);
     }
 
     let model_manager = Arc::new(ModelManager::new(
@@ -903,13 +931,15 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         DockState {
             visible,
             paused: ctrl.is_paused(),
-            ai_backend_label: model_lbl.to_string(),
+            ai_backend_label: Some(model_lbl).filter(|l| *l != "Tier-1").unwrap_or_default().to_string(),
             ai_active: ctrl.is_semantic_enabled(),
             app_category: ctrl.focus_state().app_category,
-            accept_badge: key.badge_label().to_string(),
+            accept_badge: key.badge_label(),
             active_suggestion_text: active_sugg.map(|s| s.display_text().to_string()),
             suggestion_source_label: active_sugg
-                .map(|s| suggestion_source_label(s.source(), model_lbl)),
+                .map(|s| suggestion_source_label(s.source(), model_lbl))
+                .filter(|l| l != "Tier-1")
+                .map(|l| shown_name(&l).to_string()),
             confidence: active_sugg.map_or(0.0, |s| s.confidence()),
         }
     };
@@ -931,9 +961,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             dock_visible: visible,
             inline_ghost_enabled: ctrl.config().inline_ghost_enabled,
             settle_delay_ms: ctrl.config().settle_delay_ms,
-            accept_key_id: accept_key_id(key).to_string(),
-            accept_key_label: key.display_name_tr().to_string(),
-            accept_badge: key.badge_label().to_string(),
+            accept_key_id: key.id(),
+            accept_key_label: key.display_name_tr(),
+            accept_badge: key.badge_label(),
             // While a key or model is missing the light engine runs, but the choice stays visible.
             semantic_mode_key: if settings.semantic_mode == "gemini" && !extras.cloud.ready {
                 "gemini"
@@ -954,6 +984,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             metrics: m.snapshot(),
             chain_suggestions: ctrl.config().chain_suggestions,
             show_alternatives: ctrl.config().show_alternatives,
+            list_key_id: settings.list_key.clone(),
+            list_key_badge: ListOpenKey::from_id(&settings.list_key).unwrap_or_default().badge_label(),
             usage: extras.usage.clone(),
             update: extras.update.clone(),
             cloud: extras.cloud.clone(),
@@ -967,7 +999,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         dock_visible,
         active_accept_key,
         &active_model_display,
-    )) {
+    ), user_settings.dock_place) {
         Ok(dock) => Some(dock),
         Err(err) => {
             warn!(error = %err, "Floating dock capsule failed to initialize; continuing without dock");
@@ -1031,8 +1063,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
 
-    let poll_timeout = Duration::from_millis(15);
+    let active_poll_timeout = Duration::from_millis(15);
+    let idle_poll_timeout = Duration::from_millis(120);
     let mut last_dashboard_sync = Instant::now();
+    let mut last_usage_day_check = Instant::now();
+    let mut last_activity_at = Instant::now();
+    let mut last_metrics_sig = (0u64, 0u64, 0u64, 0u64);
 
     let mut restart: Option<PathBuf> = None;
     #[cfg(windows)]
@@ -1096,13 +1132,14 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                 }
                 TrayCommand::CycleAcceptKey => {
                     active_accept_key = active_accept_key.next();
-                    user_settings.accept_key = accept_key_id(active_accept_key).to_string();
+                    user_settings.accept_key = active_accept_key.id();
+                    free_accept_key(controller.platform(), &mut user_settings, active_accept_key);
                     persist_settings(&user_settings);
                     controller.platform().set_accept_key(active_accept_key);
                     controller
                         .renderer_mut()
-                        .set_badge_label(active_accept_key.badge_label());
-                    tray.set_accept_key_label(active_accept_key.display_name_tr());
+                        .set_badge_label(&active_accept_key.badge_label());
+                    tray.set_accept_key_label(&active_accept_key.display_name_tr());
                 }
                 TrayCommand::ToggleLastApp => {
                     if let Some(app) = recent_apps.latest().map(ToOwned::to_owned) {
@@ -1115,7 +1152,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     let summary = format!(
                         "{}\nAktif Model: {}\nTamamlama Tuşu: {}",
                         controller.status_summary(),
-                        active_model_display,
+                        shown_name(&active_model_display),
                         active_accept_key.display_name_tr()
                     );
                     tray.show_status_dialog(&summary);
@@ -1170,21 +1207,31 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         user_settings.show_alternatives = enabled;
                         persist_settings(&user_settings);
                     }
+                    DashboardCommand::SetListKey(id) => {
+                        if let Some(key) =
+                            ListOpenKey::from_id(&id).filter(|k| !k.clashes_with(active_accept_key))
+                        {
+                            user_settings.list_key = key.id();
+                            persist_settings(&user_settings);
+                            controller.platform().set_list_open_key(key);
+                        }
+                    }
                     DashboardCommand::SetSettleDelayMs(ms) => {
                         controller.set_settle_delay_ms(ms);
                         user_settings.settle_delay_ms = ms;
                         persist_settings(&user_settings);
                     }
                     DashboardCommand::SetAcceptKey(id) => {
-                        if let Some(key) = parse_accept_key_id(&id) {
+                        if let Some(key) = AcceptKey::from_id(&id) {
                             active_accept_key = key;
-                            user_settings.accept_key = id;
+                            user_settings.accept_key = key.id();
+                            free_accept_key(controller.platform(), &mut user_settings, key);
                             persist_settings(&user_settings);
                             controller.platform().set_accept_key(active_accept_key);
                             controller
                                 .renderer_mut()
-                                .set_badge_label(active_accept_key.badge_label());
-                            tray.set_accept_key_label(active_accept_key.display_name_tr());
+                                .set_badge_label(&active_accept_key.badge_label());
+                            tray.set_accept_key_label(&active_accept_key.display_name_tr());
                         }
                     }
                     DashboardCommand::SetSemanticMode(mode_key) => {
@@ -1229,9 +1276,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                                 &resolved_llm_model,
                                                 mode,
                                             );
-                                            if let Some(ref rag) = rag_engine {
-                                                provider.set_rag_engine(Arc::clone(rag));
-                                            }
+                                            attach_notes(&provider, &rag_engine);
                                             controller = controller.with_kumru_provider(provider);
                                             active_model_display =
                                                 friendly_model_label(&resolved_llm_model);
@@ -1244,7 +1289,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             }
                             user_settings.semantic_mode = mode_key;
                             persist_settings(&user_settings);
-                            tray.set_semantic_backend_label(&active_model_display);
+                            tray.set_semantic_backend_label(shown_name(&active_model_display));
                             tray.set_semantic_enabled(controller.is_semantic_enabled());
                         }
                     }
@@ -1363,7 +1408,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             } else {
                                 active_model_display = "Tier-1".to_string();
                             }
-                            tray.set_semantic_backend_label(&active_model_display);
+                            tray.set_semantic_backend_label(shown_name(&active_model_display));
                             tray.set_semantic_enabled(controller.is_semantic_enabled());
                         }
                         let _ = reply.send(changed);
@@ -1441,7 +1486,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if !cloud.is_ready() && controller.cloud_provider().is_some() {
                             controller.set_semantic_mode(SemanticMode::Off);
                             active_model_display = "Tier-1".to_string();
-                            tray.set_semantic_backend_label(&active_model_display);
+                            tray.set_semantic_backend_label(shown_name(&active_model_display));
                             tray.set_semantic_enabled(false);
                         }
                         let _ = reply.send(if errors.is_empty() {
@@ -1454,7 +1499,16 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             }
         }
 
+        let poll_timeout = if controller.active_suggestion().is_some()
+            || reload_pending
+            || last_activity_at.elapsed() < Duration::from_secs(2)
+        {
+            active_poll_timeout
+        } else {
+            idle_poll_timeout
+        };
         if let Some(action) = controller.platform_mut().recv_event_timeout(poll_timeout) {
+            last_activity_at = Instant::now();
             if auto_rag_enabled
                 && !controller.is_paused()
                 && !controller
@@ -1551,9 +1605,19 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             ui_dirty = true;
         }
 
-        // On every pass, so activity is counted on the day it happened even around midnight or when
-        // the dashboard could not start.
-        usage.absorb(&metrics, local_day());
+        let metrics_sig = (
+            metrics.suggestions_shown,
+            metrics.accepted_count,
+            metrics.undone_count,
+            metrics.keystrokes_saved,
+        );
+        if metrics_sig != last_metrics_sig
+            || last_usage_day_check.elapsed() >= Duration::from_secs(5)
+        {
+            last_metrics_sig = metrics_sig;
+            last_usage_day_check = Instant::now();
+            usage.absorb(&metrics, local_day());
+        }
         usage.save_if_due();
 
         // Activate newly installed or selected models without a restart.
@@ -1593,16 +1657,14 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         &resolved_llm_model,
                         provider_mode,
                     );
-                    if let Some(ref rag) = rag_engine {
-                        provider.set_rag_engine(Arc::clone(rag));
-                    }
+                    attach_notes(&provider, &rag_engine);
                     controller = controller.with_kumru_provider(provider);
                     if local_ready {
                         active_model_display = friendly_model_label(&resolved_llm_model);
                     } else if provider_mode != SemanticMode::Off {
                         active_model_display = "Tier-1".to_string();
                     }
-                    tray.set_semantic_backend_label(&active_model_display);
+                    tray.set_semantic_backend_label(shown_name(&active_model_display));
                     tray.set_semantic_enabled(controller.is_semantic_enabled());
                     info!(model = %resolved_llm_model.display(), "Local model activated without restart");
                 }
@@ -1611,6 +1673,24 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
 
         if let Some(ref mut dock) = dock_window {
+            for event in dock.events() {
+                match event {
+                    DockEvent::Moved(place) => user_settings.dock_place = place,
+                    DockEvent::Closed => {
+                        dock_visible = false;
+                        user_settings.dock_visible = false;
+                        tray.set_dock_visible(false);
+                        tray.show_note(
+                            "Durum kapsülü gizlendi",
+                            "Geri getirmek için bu simgeye sağ tıklayıp Durum Kapsülü'nü seç ya da Ayarlar'dan aç.",
+                        );
+                        ui_dirty = true;
+                    }
+                }
+                persist_settings(&user_settings);
+            }
+            // On every pass: a suggestion that is gone is not an event, and an unchanged state costs
+            // only the comparison.
             dock.update(build_dock_state(
                 &controller,
                 dock_visible,
@@ -1620,7 +1700,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
 
         if let Some(ref srv) = dashboard_server {
-            if ui_dirty || last_dashboard_sync.elapsed() >= Duration::from_millis(300) {
+            let periodic_refresh = srv.has_recent_client(now_ms, 5_000)
+                && last_dashboard_sync.elapsed() >= Duration::from_millis(300);
+            if ui_dirty || periodic_refresh {
                 srv.update_state(build_dashboard_snapshot(
                     &controller,
                     dock_visible,
@@ -1642,7 +1724,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     usage.flush();
     clear_active_dashboard_url();
     let _ = controller.set_paused(true);
-    if let Err(err) = controller.style().flush() {
+    if let Err(err) = controller.style().flush_if_dirty() {
         warn!(error = %err, "Failed to flush style profile on shutdown");
     }
     tray.shutdown();
@@ -1763,6 +1845,7 @@ mod tests {
             model: "m".into(),
             custom_url: url.into(),
             key: key.map(ToOwned::to_owned),
+            key_unreadable: false,
         };
         assert!(choice(CUSTOM_SERVICE_ID, "http://localhost:11434/v1", None).is_ready());
         assert!(!choice(CUSTOM_SERVICE_ID, "https://ornek.com/v1", None).is_ready());

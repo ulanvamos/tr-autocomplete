@@ -107,7 +107,7 @@ impl SessionMetrics {
         sorted[idx.min(sorted.len() - 1)]
     }
 
-    /// Produces a JSON-serializable snapshot for the dashboard API.
+    /// Produces a JSON-serializable snapshot for the dashboard API (single stack sort, zero Vec alloc).
     #[must_use]
     pub fn snapshot(&self) -> MetricsSnapshot {
         let net_accepted = self.accepted_count.saturating_sub(self.undone_count);
@@ -116,6 +116,20 @@ impl SessionMetrics {
         } else {
             (net_accepted as f32 / self.suggestions_shown as f32) * 100.0
         };
+        let (p50, p95) = if self.latency_samples_ms.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let mut buf = [0.0f32; MAX_LATENCY_SAMPLES];
+            let len = self.latency_samples_ms.len().min(MAX_LATENCY_SAMPLES);
+            for (dst, &src) in buf[..len].iter_mut().zip(self.latency_samples_ms.iter()) {
+                *dst = src;
+            }
+            let slice = &mut buf[..len];
+            slice.sort_by(|a, b| a.total_cmp(b));
+            let i50 = ((len - 1) as f32 * 0.50).round() as usize;
+            let i95 = ((len - 1) as f32 * 0.95).round() as usize;
+            (slice[i50.min(len - 1)], slice[i95.min(len - 1)])
+        };
         MetricsSnapshot {
             suggestions_shown: self.suggestions_shown,
             accepted_count: self.accepted_count,
@@ -123,8 +137,8 @@ impl SessionMetrics {
             dismissed_count: self.dismissed_count,
             keystrokes_saved: self.keystrokes_saved,
             acceptance_rate_pct: (acceptance_rate_pct * 10.0).round() / 10.0,
-            p50_latency_ms: (self.percentile_latency_ms(0.50) * 100.0).round() / 100.0,
-            p95_latency_ms: (self.percentile_latency_ms(0.95) * 100.0).round() / 100.0,
+            p50_latency_ms: (p50 * 100.0).round() / 100.0,
+            p95_latency_ms: (p95 * 100.0).round() / 100.0,
             recent_completions: self.recent_completions.iter().cloned().collect(),
         }
     }
