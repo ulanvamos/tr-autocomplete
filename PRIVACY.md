@@ -5,17 +5,18 @@
 TR Flow (**`tr-autocomplete`**) tamamen **cihaz içi (yerel)** çalışacak şekilde tasarlanmıştır.
 
 - **Veri Toplama Yoktur:** Uygulama geliştiricisine veya herhangi bir üçüncü taraf sunucuya tuş vuruşları, yazılan metinler, notlar, analitik veya telemetri verisi **gönderilmez**.
-- **Yerel Saklama:** Yazma stiliniz, kişisel notlarınız, otomatik yakalanan cümleleriniz (en fazla 500), bunların vektörleri ve varsa yapay zekâ servisi API anahtarlarınız yalnızca kendi bilgisayarınızda (`%LOCALAPPDATA%\TrAutocomplete\`) Windows **DPAPI** ile şifrelenerek saklanır. Kullanım istatistikleri yalnızca günlük sayılardan oluşur, metin içermez. Otomatik cümle yakalama varsayılan olarak açıktır ve **Hafıza & RAG** sekmesinden kapatılabilir.
+- **Yerel Saklama:** Yazma stiliniz, kişisel notlarınız, metin kısayollarınız, otomatik yakalanan cümleleriniz (en fazla 500), bunların vektörleri ve varsa yapay zekâ servisi API anahtarlarınız yalnızca kendi bilgisayarınızda (`%LOCALAPPDATA%\TrAutocomplete\`) Windows **DPAPI** ile şifrelenerek saklanır. Kullanım istatistikleri yalnızca günlük sayılardan oluşur, metin içermez. Otomatik cümle yakalama varsayılan olarak açıktır ve **Hafıza** sekmesinden kapatılabilir.
 - **Hassas Veri Koruması:** Parola alanları (`IsPassword`), IDE/terminaller, şifre yöneticileri, T.C. Kimlik No, TR IBAN, kredi kartı numaraları, API anahtarları ve tek kullanımlık doğrulama kodları (OTP) otomatik olarak engellenir ve kaydedilmez.
 - **Tam Kontrol:** Gizlilik sekmesinden tüm kişisel verilerinizi tek tıkla JSON olarak dışa aktarabilir veya kalıcı olarak silebilirsiniz. Dışa aktarılan dosya şifresizdir; API anahtarları dosyaya eklenmez.
 
 ## 2. İsteğe Bağlı Ağ İstekleri
 
 Tamamlama varsayılan olarak çevrimdışı çalışır. Ağ erişimi yalnızca aşağıdaki durumlarda gerçekleşir:
-1. **Model İndirme:** Kullanıcı **Modeller** veya **Hafıza & RAG** sekmesinden bir GGUF dosyası indirmeyi başlattığında Hugging Face sunucularından dosya indirilir.
+1. **Model İndirme:** Kullanıcı **Modeller** sekmesinden bir GGUF dosyası indirmeyi başlattığında Hugging Face sunucularından dosya indirilir.
 2. **Yerel AI Motoru:** Bir model kurulduğunda motor (`llama-server`) henüz yoksa, llama.cpp projesinin resmî GitHub sürümünden indirilir ve SHA-256 ile doğrulanır.
 3. **Katalog ve Sürüm Kontrolü:** Açılışta GitHub üzerinden güncel model listesi ve en son TR Flow sürüm numarası okunur (hiçbir kullanıcı verisi gönderilmez).
-4. **İsteğe Bağlı Yapay Zekâ Servisi:** Kullanıcı kendi API anahtarını girip bir servisi (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığı OpenAI uyumlu bir adres) özellikle seçerse, tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Şifresiz (`http://`) adres yalnızca bu bilgisayardaki sunucular için kabul edilir.
+4. **Uygulama Güncellemesi:** Kullanıcı güncellemeyi başlattığında yeni sürüm bu projenin GitHub sürüm sayfasından indirilir ve SHA-256 ile doğrulanır.
+5. **İsteğe Bağlı Yapay Zekâ Servisi:** Kullanıcı kendi API anahtarını girip bir servisi (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığı OpenAI uyumlu bir adres) özellikle seçerse, tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Şifresiz (`http://`) adres yalnızca bu bilgisayardaki sunucular için kabul edilir.
 
 ## 3. Kullanım Koşulları ve Sorumluluk Reddi
 

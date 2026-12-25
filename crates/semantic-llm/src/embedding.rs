@@ -959,6 +959,18 @@ fn load_vector_cache(path: &Path) -> HashMap<u64, CachedVectorEntry> {
         .unwrap_or_default()
 }
 
+/// Removes from the vector cache at `path` everything that belongs to none of the `known` notes.
+/// Works without the embedding model, so vectors of dropped notes go away in every setup.
+pub fn prune_vector_cache(path: &Path, known: &[u64]) {
+    let mut map = load_vector_cache(path);
+    let before = map.len();
+    map.retain(|id, _| known.contains(id));
+    if map.len() != before {
+        info!(removed = before - map.len(), "Removed vectors of notes that no longer exist");
+        save_vector_cache(path, &map);
+    }
+}
+
 /// Deletes the default on-disk note vector cache.
 pub fn delete_vector_cache() -> std::io::Result<()> {
     let path = EmbeddingServerConfig::default().vector_cache_path;
@@ -1102,5 +1114,19 @@ mod tests {
         let lex_hits = engine.rank_documents("istanbul sprint", None, 1);
         assert_eq!(lex_hits.len(), 1);
         assert_eq!(lex_hits[0].id, 1);
+    }
+
+    #[test]
+    fn pruning_removes_only_vectors_of_unknown_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.dat");
+        let entry = CachedVectorEntry { fingerprint: 1, vector: vec![0.5] };
+        save_vector_cache(&path, &HashMap::from([(1, entry.clone()), (2, entry)]));
+        prune_vector_cache(&path, &[1, 7]);
+        assert_eq!(load_vector_cache(&path).keys().copied().collect::<Vec<_>>(), [1]);
+
+        fs::write(&path, b"bozuk").unwrap();
+        prune_vector_cache(&path, &[1]);
+        assert_eq!(fs::read(&path).unwrap(), b"bozuk");
     }
 }
