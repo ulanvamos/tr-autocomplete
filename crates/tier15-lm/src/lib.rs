@@ -17,9 +17,8 @@ pub mod tokenizer;
 
 pub use gguf::{GgmlDtype, GgufError, GgufFile};
 pub use memory::{
-    sanitize_memory_word, ContextualWordMemory, MemoryCandidate, MemoryConfig, MemoryMode,
-    MemoryQueryResult, QuantizedContext, WordEntry, WordMemorySnapshot, WordMemorySummaryItem,
-    MEMORY_MIN_SESSIONS_FOR_PROMOTION,
+    sanitize_memory_word, MemoryCandidate, MemoryConfig, MemoryQueryResult, WordEntry, WordMemory,
+    WordMemorySnapshot, WordMemorySummaryItem, MEMORY_MIN_SESSIONS_FOR_PROMOTION,
 };
 pub use model::{Fitting, InferenceState, LlamaConfig, NextWords, Piece, Tier15Model};
 pub use rag::{cosine_similarity, EmbeddedRagNote, EmbeddedRagStore};

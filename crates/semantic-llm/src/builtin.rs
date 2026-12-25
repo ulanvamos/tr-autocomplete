@@ -1,7 +1,6 @@
 //! The small model that ships with the app. It runs inside the app on two CPU cores: no server, no
 //! graphics card, nothing to download.
 
-use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,8 +11,7 @@ use core_types::{AppCategory, CoreError, InputState, SemanticFuture, SemanticPro
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use style_profile::is_sensitive_or_pii;
 use tier15_lm::{
-    ContextualWordMemory, EmbeddedRagStore, MemoryConfig, NextWords, Tier15Model,
-    WordMemorySnapshot,
+    EmbeddedRagStore, MemoryConfig, NextWords, Tier15Model, WordMemory, WordMemorySnapshot,
 };
 use tracing::info;
 
@@ -30,8 +28,6 @@ const LISTED: usize = 40;
 const FOLLOWED: usize = 3;
 /// Share of the shorter beginnings ("gö") that go on with exactly the letters typed ("görü").
 const SHORTER_FITS: f32 = 0.1;
-/// Recent `(context_key, 384-dim unit hidden state)` slots retained for zero-extra-pass learning.
-const RECENT_CONTEXT_SLOTS: usize = 8;
 
 /// Limits tuned for this model with `replay_eval`.
 pub const BUILTIN_RULES: SemanticRules = SemanticRules {
@@ -73,10 +69,9 @@ struct Slot {
 struct Shared {
     model: Arc<Tier15Model>,
     notes: EmbeddedRagStore,
-    memory: Arc<ContextualWordMemory>,
+    memory: Arc<WordMemory>,
     memory_enabled: AtomicBool,
     learning_enabled: AtomicBool,
-    recent_contexts: Mutex<VecDeque<(String, Vec<f32>)>>,
     rules: SemanticRules,
     slot: Mutex<Slot>,
     /// Id of the newest request; older ones are dropped.
@@ -113,10 +108,9 @@ impl BuiltinProvider {
         info!(ms = started.elapsed().as_millis(), "Built-in model loaded");
         let shared = Arc::new(Shared {
             notes: EmbeddedRagStore::new(Arc::clone(&model)),
-            memory: Arc::new(ContextualWordMemory::with_config(memory_config)),
+            memory: Arc::new(WordMemory::with_config(memory_config)),
             memory_enabled: AtomicBool::new(memory_enabled),
             learning_enabled: AtomicBool::new(true),
-            recent_contexts: Mutex::new(VecDeque::with_capacity(RECENT_CONTEXT_SLOTS)),
             model,
             rules,
             slot: Mutex::default(),
@@ -190,9 +184,6 @@ impl BuiltinProvider {
 
     pub fn reset_memory(&self) {
         self.shared.memory.reset();
-        if let Ok(mut recent) = self.shared.recent_contexts.lock() {
-            recent.clear();
-        }
     }
 
     /// Builds a snapshot of personal Tier-1.5 word memory for Dashboard UI & JSON export.
@@ -243,36 +234,13 @@ impl BuiltinProvider {
         self.shared.memory.record_rejected(word, app_tag(app));
     }
 
-    /// Explicitly adds and pins a word from the Dashboard UI (with an optional example sentence to
-    /// derive a contextual prototype off the typing hot path).
-    pub fn pin_word(
-        &self,
-        word: &str,
-        example_context: Option<&str>,
-        app: AppCategory,
-    ) -> Result<String, String> {
+    /// Explicitly adds and pins a word from the Dashboard UI.
+    pub fn pin_word(&self, word: &str, app: AppCategory) -> Result<String, String> {
         let trimmed = word.trim();
         if trimmed.is_empty() || is_sensitive_or_pii(trimmed) {
             return Err("Bu kelime hassas bilgi içerdiği için kaydedilemez.".to_string());
         }
-        let mut ctx_vec = Vec::new();
-        let mut prev_word: Option<String> = None;
-        if let Some(example) = example_context.map(str::trim).filter(|s| !s.is_empty()) {
-            // Check PII on every whitespace token of the example before recording.
-            let clean_example = !example.split_whitespace().any(is_sensitive_or_pii);
-            if clean_example {
-                let prompt = extract_prefix_before_word(example, trimmed);
-                if !prompt.is_empty() {
-                    prev_word = prompt.split_whitespace().last().map(str::to_string);
-                    if self.shared.memory.config().mode != tier15_lm::MemoryMode::LexicalOnly {
-                        ctx_vec = self.shared.model.context_vector_isolated(&prompt);
-                    }
-                }
-            }
-        }
-        self.shared
-            .memory
-            .pin_word(trimmed, &ctx_vec, prev_word.as_deref(), app_tag(app))
+        self.shared.memory.pin_word(trimmed, app_tag(app))
     }
 
     /// Removes a word completely from Tier-1.5 personal word memory (promoted, staged, hashes).
@@ -282,7 +250,7 @@ impl BuiltinProvider {
 
     fn observe_word_internal(
         &self,
-        context_key: &str,
+        _context_key: &str,
         prev_word: Option<&str>,
         word: &str,
         app: AppCategory,
@@ -296,18 +264,10 @@ impl BuiltinProvider {
             return;
         }
         let clean_prev = prev_word.filter(|p| !p.trim().is_empty() && !is_sensitive_or_pii(p));
-        let ctx_vec = if self.shared.memory.config().mode != tier15_lm::MemoryMode::LexicalOnly {
-            self.shared.lookup_recent_context(context_key)
-        } else {
-            None
-        };
-        let _ = self.shared.memory.observe_word(
-            trimmed,
-            ctx_vec.as_deref().unwrap_or(&[]),
-            clean_prev,
-            app_tag(app),
-            accepted,
-        );
+        let _ = self
+            .shared
+            .memory
+            .observe_word(trimmed, clean_prev, app_tag(app), accepted);
     }
 
     pub fn mode(&self) -> SemanticMode {
@@ -458,30 +418,6 @@ impl Shared {
         id == self.requested.load(Ordering::Acquire)
     }
 
-    fn remember_context(&self, key: String, hidden: Vec<f32>) {
-        if hidden.is_empty() || key.is_empty() {
-            return;
-        }
-        if let Ok(mut recent) = self.recent_contexts.lock() {
-            if let Some(slot) = recent.iter_mut().find(|(k, _)| k == &key) {
-                slot.1 = hidden;
-                return;
-            }
-            if recent.len() >= RECENT_CONTEXT_SLOTS {
-                recent.pop_front();
-            }
-            recent.push_back((key, hidden));
-        }
-    }
-
-    fn lookup_recent_context(&self, key: &str) -> Option<Vec<f32>> {
-        if key.is_empty() {
-            return None;
-        }
-        let guard = self.recent_contexts.lock().ok()?;
-        guard.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone())
-    }
-
     fn answer(&self, context: &PromptContext, app: AppCategory) -> Option<LocalAnswer> {
         let slot = self.slot.lock().ok()?;
         if slot.context_key != context.context_key {
@@ -516,20 +452,6 @@ impl Shared {
     }
 }
 
-fn extract_prefix_before_word(example: &str, target_word: &str) -> String {
-    let target_lower = core_types::tr_to_lowercase(target_word);
-    let words: Vec<&str> = example.split_whitespace().collect();
-    if let Some(pos) = words.iter().position(|w| {
-        let clean = w.trim_matches(|c: char| !c.is_alphanumeric() && !core_types::is_apostrophe(c));
-        core_types::tr_to_lowercase(clean) == target_lower
-    }) {
-        if pos > 0 {
-            return words[..pos].join(" ");
-        }
-    }
-    example.to_string()
-}
-
 fn run(
     shared: &Shared,
     inbox: &Receiver<Command>,
@@ -557,7 +479,6 @@ fn run(
                 let key = &context.context_key;
                 let prefix = note.for_prompt(key, |sentence| shared.notes.retrieve_context(sentence, 1, 240));
                 let next = shared.model.next_words(&mut state, &format!("{prefix}{key}"), FOLLOWED);
-                shared.remember_context(key.clone(), next.context_hidden.clone());
                 if shared.is_newest(id) {
                     if let Ok(mut slot) = shared.slot.lock() {
                         *slot = Slot { context_key: key.clone(), app, next };
@@ -637,9 +558,9 @@ mod tests {
         // PII must be rejected cleanly
         p.record_word("Şifrem", Some("Şifrem"), "test@example.com", AppCategory::General);
         assert_eq!(p.memory_snapshot().session_count, 0);
-        assert!(p.pin_word("test@example.com", None, AppCategory::General).is_err());
+        assert!(p.pin_word("test@example.com", AppCategory::General).is_err());
 
-        // Predict once to populate recent_contexts for "Sabah ekipten"
+        // Populate the slot for "Sabah ekipten"
         let _ = p.predict_sync_for_app(&InputState::from_text("Sabah ekipten "), AppCategory::Tech);
         // 1st occurrence blocked by typo guard
         p.record_word("Sabah ekipten", Some("ekipten"), "PoyrazAPI", AppCategory::Tech);

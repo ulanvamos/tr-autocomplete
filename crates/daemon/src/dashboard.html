@@ -205,8 +205,7 @@
     .word-chip .chip-act.del:hover { color: var(--danger, #d94646); }
     .word-chip .chip-act.pin:hover { color: var(--ink); }
     .word-add { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; margin: 10px 0 6px; }
-    .word-add .field { flex: 1 1 160px; font-size: 15px; padding: 8px 12px; }
-    .word-add .field.ctx { flex: 1.4 1 210px; }
+    .word-add .field { flex: 1 1 200px; font-size: 15px; padding: 8px 12px; }
     #notes-list h3 { margin-top: 14px; font: 600 19px/1.35 var(--display); }
     #notes-list p.mem-hint { margin-top: 4px; color: var(--soft); font-size: 14px; }
 
@@ -465,7 +464,6 @@
         </div>
         <form id="word-add-form" class="word-add" style="display:none;">
           <input id="word-add-input" class="field" maxlength="40" autocomplete="off" spellcheck="false" placeholder="Özel kelime ya da isim ekle" aria-label="Özel kelime ekle" />
-          <input id="word-add-context" class="field ctx" maxlength="160" autocomplete="off" placeholder="Örnek cümle (isteğe bağlı)" aria-label="Örnek cümle" />
           <button type="submit" class="btn-secondary sm">Ekle</button>
         </form>
         <div id="notes-list" class="scroll-pane"></div>
@@ -2749,9 +2747,7 @@
           el.title = w.count + " kez yazdın · " + count.textContent + " oturumda görüldü";
         } else {
           count.textContent = w.pinned ? "eklendi" : String(w.count);
-          const parts = [w.pinned ? "Elle eklendi" : (w.count + " kez yazdın")];
-          if (w.contexts > 0) parts.push(w.contexts + " farklı bağlamda geçti");
-          el.title = parts.join(" · ");
+          el.title = w.pinned ? "Elle eklendi" : (w.count + " kez yazdın");
         }
         el.appendChild(count);
 
@@ -2762,7 +2758,7 @@
           pinBtn.textContent = "+";
           pinBtn.title = "Kalıcı yap";
           pinBtn.setAttribute("aria-label", w.text + " kelimesini kalıcı yap");
-          pinBtn.addEventListener("click", () => pinLearnedWord(w.text, ""));
+          pinBtn.addEventListener("click", () => pinLearnedWord(w.text));
           el.appendChild(pinBtn);
         }
         if (opts.forgettable) {
@@ -2784,11 +2780,11 @@
       return nodes;
     }
 
-    async function pinLearnedWord(word, context) {
+    async function pinLearnedWord(word) {
       const clean = (word || "").trim();
       if (!clean) return;
       try {
-        await postJson("/api/memory/words", { word: clean, context: (context || "").trim() || null });
+        await postJson("/api/memory/words", { word: clean });
         toast("“" + clean + "” kelime hafızasına eklendi");
         await refreshLearned();
       } catch (err) {
@@ -2871,7 +2867,6 @@
           mergedWords.set(row.lower, {
             text: row.word,
             count: row.count || 0,
-            contexts: row.contexts || 0,
             pinned: !!row.pinned
           });
         }
@@ -2881,7 +2876,7 @@
           if (cur) {
             cur.count = Math.max(cur.count, row.count || 0);
           } else {
-            mergedWords.set(key, { text: row.word, count: row.count || 0, contexts: 0, pinned: false });
+            mergedWords.set(key, { text: row.word, count: row.count || 0, pinned: false });
           }
         }
         const words = Array.from(mergedWords.values()).sort((a, b) =>
@@ -2891,7 +2886,6 @@
         const session = (tier15.session || []).map((row) => ({
           text: row.word,
           count: row.count || 0,
-          contexts: row.contexts || 0,
           sessions_seen: row.sessions_seen || 1,
           sessions_required: row.sessions_required || 3
         }));
@@ -3086,12 +3080,10 @@
     document.getElementById("word-add-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const wInput = document.getElementById("word-add-input");
-      const cInput = document.getElementById("word-add-context");
       const word = wInput.value.trim();
       if (!word) { wInput.focus(); return; }
-      await pinLearnedWord(word, cInput.value.trim());
+      await pinLearnedWord(word);
       wInput.value = "";
-      cInput.value = "";
       wInput.focus();
     });
 

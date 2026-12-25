@@ -11,7 +11,7 @@ use std::sync::Arc;
 use core_types::tr_to_lowercase;
 
 use crate::gguf::{f16_to_f32, GgmlDtype, GgufError, GgufFile};
-use crate::memory::ContextualWordMemory;
+use crate::memory::WordMemory;
 use crate::pool::MatvecPool;
 use crate::tokenizer::BpeTokenizer;
 
@@ -90,9 +90,6 @@ pub struct NextWords {
     followed: Vec<(String, Piece)>,
     /// Tokens the model had to read for this answer.
     pub tokens_read: usize,
-    /// Unit-L2 normalized final RMSNorm hidden state (`hidden_size`-dim) right before `lm_head`,
-    /// captured for free during `next_words()` for kNN-LM contextual word memory lookup & learning.
-    pub context_hidden: Vec<f32>,
 }
 
 /// What of [`NextWords`] agrees with the letters typed so far.
@@ -595,9 +592,6 @@ impl Tier15Model {
         // Only words can follow the typed space, so compute ONLY `word_index` rows of `lm_head`!
         let (tokens_read, base_pos) =
             self.eval_prompt_with_mode(state, prompt, LogitsMode::Subset(&self.word_index_ids));
-        // Capture unit-L2 normalized final RMSNorm hidden state (`state.xb`) for kNN-LM memory
-        // before follow-up steps overwrite `state.xb` — zero extra forward passes!
-        let context_hidden = normalize_unit_vec(&state.xb);
         let n_words = self.word_index_ids.len();
         let mut probs = vec![0.0f32; n_words];
         softmax_slice(&state.exp_buf[..n_words], &mut probs);
@@ -676,7 +670,7 @@ impl Tier15Model {
                 followed.push((lower, piece));
             }
         }
-        NextWords { probs, followed, tokens_read, context_hidden }
+        NextWords { probs, followed, tokens_read }
     }
 
     /// Returns `true` if `lower` is directly represented as a single space-prefixed word token
@@ -689,49 +683,15 @@ impl Tier15Model {
             .is_some_and(|(w, _)| w.as_str() == lower)
     }
 
-    /// Computes the unit-L2 normalized final RMSNorm hidden state at the end of `prompt`
-    /// without running the LM head, reusing incremental KV cache in `state`.
-    pub fn context_vector(&self, state: &mut InferenceState, prompt: &str) -> Vec<f32> {
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        let _ = self.eval_prompt_with_mode(state, trimmed, LogitsMode::None);
-        normalize_unit_vec(&state.xb)
-    }
-
-    /// Computes the unit-L2 normalized final RMSNorm hidden state at the end of `prompt`
-    /// using an isolated compact temporary state (never disturbs the active typing KV cache).
-    pub fn context_vector_isolated(&self, prompt: &str) -> Vec<f32> {
-        let trimmed = prompt.trim();
-        if trimmed.is_empty() {
-            return Vec::new();
-        }
-        let mut tokens = self.tokenizer.encode(trimmed, false);
-        let max_len = self.config.max_seq_len.min(128);
-        if tokens.len() > max_len {
-            let start = tokens.len() - max_len;
-            tokens.drain(..start);
-        }
-        if tokens.is_empty() {
-            return Vec::new();
-        }
-        let mut st = InferenceState::new_compact(&self.config, tokens.len(), false);
-        for (pos, &tok) in tokens.iter().enumerate() {
-            self.forward_token_mode(&mut st, tok, pos, LogitsMode::None);
-        }
-        normalize_unit_vec(&st.xb)
-    }
-
-    /// Like [`Self::pieces`], fused with the user's [`ContextualWordMemory`] (kNN-LM contextual
-    /// interpolation at word boundaries, personal OOV prefix injection mid-word, and rejection damping).
+    /// Like [`Self::pieces`], fused with the user's [`WordMemory`] (bigram interpolation at word
+    /// boundaries, personal OOV prefix injection mid-word, and rejection damping).
     #[must_use]
     pub fn pieces_with_memory(
         &self,
         next: &NextWords,
         typed: &str,
         limit: usize,
-        memory: Option<&ContextualWordMemory>,
+        memory: Option<&WordMemory>,
         app_tag: u8,
         prev_word: Option<&str>,
     ) -> Fitting {
@@ -740,7 +700,7 @@ impl Tier15Model {
             return fitting;
         };
         let typed_lower = tr_to_lowercase(typed);
-        let query = mem.query(&next.context_hidden, app_tag, &typed_lower, prev_word, limit.min(16));
+        let query = mem.query(app_tag, &typed_lower, prev_word, limit.min(16));
 
         // 1. Apply rejection damping to base LM pieces only when rejections actually exist (0-lock fast path!).
         if mem.has_rejections() {
@@ -761,7 +721,7 @@ impl Tier15Model {
             fitting.all = (fitting.all - removed_mass).max(0.0);
         }
 
-        // 2. Fuse personal kNN-LM / OOV candidates.
+        // 2. Fuse personal bigram / OOV candidates.
         if typed_lower.is_empty() {
             if query.lambda > 0.0 && !query.candidates.is_empty() {
                 let keep = 1.0 - query.lambda;
@@ -781,7 +741,9 @@ impl Tier15Model {
                     {
                         let sum = existing.prob + add_p;
                         let old_w = existing.whole.unwrap_or(0.6);
-                        existing.whole = Some(((old_w * existing.prob + add_p) / sum.max(1e-9)).clamp(0.0, 1.0));
+                        existing.whole = Some(
+                            ((old_w * existing.prob + add_p) / sum.max(1e-9)).clamp(0.0, 1.0),
+                        );
                         existing.prob = sum;
                     } else {
                         fitting.pieces.push(Piece {
@@ -794,15 +756,12 @@ impl Tier15Model {
                 fitting.all = (fitting.all + query.lambda).min(1.0);
             }
         } else if !query.candidates.is_empty() {
-            // Mid-word personal / OOV prefix completion.
-            // - Base-vocabulary words are only boosted under a genuinely strong context match so
-            //   a filled 1,000+ word memory never overrides the 30M model on general Turkish text.
-            // - Uncontextualized OOV words only intervene when the base 30M model has neither a
-            //   matching piece nor a plausible >=4-char known Turkish stem (`long_stem_mass`),
-            //   separating true personal OOV terms ("PoyrazAPI", "Nihan", "VadiDB") from ordinary
-            //   Turkish inflections of known stems ("güncelledim", "bağlantısını", "sunucusunda").
-            let min_sim = mem.config().min_knn_sim;
-            let base_all = fitting.all;
+            // Mid-word personal OOV prefix completion.
+            // - Base-vocabulary single-token words are left to the 30M model (unless pinned).
+            // - Unpinned OOV words only intervene when the 30M model has neither a matching
+            //   word-start piece nor a plausible >=4-char known Turkish stem (`long_stem_mass`),
+            //   separating personal OOV terms ("PoyrazAPI", "Nihan") from ordinary Turkish
+            //   inflections of known stems ("güncelledim", "bağlantısını", "sunucusunda").
             let base_had_pieces = !fitting.pieces.is_empty();
             let mut long_stem_mass = 0.0f32;
             if next.probs.len() == self.word_index.len() {
@@ -820,66 +779,37 @@ impl Tier15Model {
                     }
                 }
             }
-            let base_knows_stem = base_had_pieces
-                || base_all >= 0.002
-                || long_stem_mass >= 0.0005
-                || fitting.shorter >= 0.01;
+            let base_knows_stem =
+                base_had_pieces || long_stem_mass >= 0.0005 || fitting.shorter >= 0.01;
             let mut added_prior = false;
             for cand in query.candidates {
                 if cand.prob <= 1e-6 {
                     continue;
                 }
-                let in_vocab = self.has_word_start(&cand.lower);
-                let sim_req = if cand.promoted || cand.pinned {
-                    if in_vocab {
-                        (min_sim + 0.18).min(0.82)
-                    } else {
-                        (min_sim + 0.14).min(0.78)
-                    }
-                } else if in_vocab {
-                    0.92
-                } else {
-                    0.90
-                };
-                let has_ctx = cand.context_sim >= sim_req;
-                if in_vocab && !has_ctx && !cand.pinned {
+                if !cand.pinned && (self.has_word_start(&cand.lower) || base_knows_stem) {
                     continue;
                 }
-                if !has_ctx && !cand.pinned && base_knows_stem {
-                    continue;
-                }
-                let eff_prob = if in_vocab && !cand.pinned {
-                    let ramp = ((cand.context_sim - sim_req) / (0.94 - sim_req).max(0.05))
-                        .clamp(0.15, 1.0);
-                    cand.prob * 0.45 * ramp
-                } else {
-                    cand.prob
-                };
                 if let Some(existing) = fitting
                     .pieces
                     .iter_mut()
                     .find(|p| tr_to_lowercase(&p.word) == cand.lower)
                 {
-                    let sum = existing.prob + eff_prob;
+                    let sum = existing.prob + cand.prob;
                     let old_w = existing.whole.unwrap_or(0.6);
-                    existing.whole = Some(((old_w * existing.prob + eff_prob) / sum.max(1e-9)).clamp(0.0, 1.0));
+                    existing.whole = Some(
+                        ((old_w * existing.prob + cand.prob) / sum.max(1e-9)).clamp(0.0, 1.0),
+                    );
                     existing.prob = sum;
-                    fitting.all += eff_prob;
+                    fitting.all += cand.prob;
                 } else {
                     fitting.pieces.push(Piece {
                         word: cand.word,
-                        prob: eff_prob,
+                        prob: cand.prob,
                         whole: Some(1.0),
                     });
-                    fitting.all += eff_prob;
+                    fitting.all += cand.prob;
                     if !added_prior && !cand.pinned {
-                        fitting.all += if has_ctx {
-                            0.020
-                        } else if cand.promoted {
-                            0.045
-                        } else {
-                            0.075
-                        };
+                        fitting.all += if cand.promoted { 0.045 } else { 0.075 };
                         added_prior = true;
                     }
                 }
@@ -2145,20 +2075,6 @@ fn top_indices(values: &[f32], n: usize) -> Vec<usize> {
         }
     }
     top.into_iter().map(|(_, i)| i).collect()
-}
-
-/// Returns a unit-L2 normalized copy of `v`, or an empty vector if `v` has near-zero norm.
-fn normalize_unit_vec(v: &[f32]) -> Vec<f32> {
-    if v.is_empty() {
-        return Vec::new();
-    }
-    let norm2: f32 = v.iter().map(|&x| x * x).sum();
-    let norm = norm2.sqrt();
-    if !norm.is_finite() || norm <= 1e-12 {
-        return Vec::new();
-    }
-    let inv = 1.0 / norm;
-    v.iter().map(|&x| x * inv).collect()
 }
 
 #[cfg(test)]

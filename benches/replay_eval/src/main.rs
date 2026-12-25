@@ -30,7 +30,7 @@ use tracing_subscriber::EnvFilter;
 
 use semantic_llm::{
     space_style, BuiltinProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
-    MemoryConfig, MemoryMode, SemanticBackend, SemanticMode, SemanticRules, BUILTIN_RULES,
+    MemoryConfig, SemanticBackend, SemanticMode, SemanticRules, BUILTIN_RULES,
     DEFAULT_LLAMA_SERVER_PATH, GPU_N_PREDICT,
 };
 
@@ -107,21 +107,9 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     no_chain: bool,
 
-    /// Tier-1.5 word memory mode: `off`, `lexical`, `knn`, or `hybrid` (default `lexical`).
+    /// Tier-1.5 word memory mode: `off` or `lexical` (default `lexical`).
     #[arg(long, default_value = "lexical")]
     memory_mode: String,
-
-    /// Max context prototypes per word in Tier-1.5 word memory.
-    #[arg(long)]
-    memory_protos: Option<usize>,
-
-    /// Prototype merge cosine threshold in Tier-1.5 word memory.
-    #[arg(long)]
-    memory_merge: Option<f32>,
-
-    /// Minimum kNN similarity threshold in Tier-1.5 word memory.
-    #[arg(long)]
-    memory_min_sim: Option<f32>,
 
     /// Optional TSV personal evaluation file (`<learn|eval>\t<session>\t<domain>\t<sentence>`).
     #[arg(long)]
@@ -207,33 +195,12 @@ fn parse_nlp(pairs: &[String]) -> Result<NlpConfig, String> {
 }
 
 fn build_memory_config(args: &CliArgs) -> Result<(MemoryConfig, bool), String> {
-    let mut cfg = MemoryConfig::default();
     let enabled = match args.memory_mode.as_str() {
         "off" => false,
-        "lexical" => {
-            cfg.mode = MemoryMode::LexicalOnly;
-            true
-        }
-        "knn" => {
-            cfg.mode = MemoryMode::KnnOnly;
-            true
-        }
-        "hybrid" => {
-            cfg.mode = MemoryMode::Hybrid;
-            true
-        }
-        other => return Err(format!("Unknown --memory-mode '{other}' (expected off|lexical|knn|hybrid)")),
+        "lexical" => true,
+        other => return Err(format!("Unknown --memory-mode '{other}' (expected off|lexical)")),
     };
-    if let Some(p) = args.memory_protos {
-        cfg.max_prototypes = p;
-    }
-    if let Some(m) = args.memory_merge {
-        cfg.merge_cosine = m;
-    }
-    if let Some(s) = args.memory_min_sim {
-        cfg.min_knn_sim = s;
-    }
-    Ok((cfg, enabled))
+    Ok((MemoryConfig::default(), enabled))
 }
 
 fn start_llm(args: &CliArgs) -> Result<Option<Arc<SemanticBackend>>, String> {
@@ -362,10 +329,9 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
                 b.set_learning_enabled(false);
                 let snap = b.memory_snapshot();
                 println!(
-                    "Loaded Tier-1.5 memory ({}): promoted={} contexts={} oov={} (learning frozen)",
+                    "Loaded Tier-1.5 memory ({}): promoted={} oov={} (learning frozen)",
                     load_path.display(),
                     snap.promoted_count,
-                    snap.total_contexts,
                     snap.oov_count
                 );
             } else if args.prefill_memory.is_some() {
@@ -427,8 +393,7 @@ fn run_personal_eval(
     args: &CliArgs,
     options: &ReplayOptions,
 ) -> Result<bool, String> {
-    use core_types::{AppCategory, InputState, StyleProfileStore};
-    use semantic_llm::{build_prompt_context, DEFAULT_PROMPT_WINDOW_WORDS};
+    use core_types::{AppCategory, StyleProfileStore};
 
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read personal eval file '{}': {e}", path.display()))?;
@@ -478,26 +443,15 @@ fn run_personal_eval(
                           app: AppCategory,
                           sentence: &str| {
         let words: Vec<&str> = sentence.split_whitespace().collect();
-        let mut st = InputState::new();
         for (i, w) in words.iter().enumerate() {
-            if i > 0 {
-                st.push_char(' ');
-                if let Some(b) = builtin {
-                    let _ = b.predict_sync_for_app(&st, app);
-                }
-            }
             let prev: Vec<String> = words[i.saturating_sub(3)..i]
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect();
-            let ctx_key = build_prompt_context(&st, DEFAULT_PROMPT_WINDOW_WORDS)
-                .map(|c| c.context_key)
-                .unwrap_or_default();
             style.record_word(app, &prev, w);
             if let Some(b) = builtin {
-                b.record_word(&ctx_key, prev.last().map(String::as_str), w, app);
+                b.record_word("", prev.last().map(String::as_str), w, app);
             }
-            st.push_text(w);
         }
     };
 
@@ -633,8 +587,7 @@ fn prefill_builtin_memory(
     sessions_per_round: usize,
     save_path: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    use core_types::{AppCategory, InputState};
-    use semantic_llm::{build_prompt_context, DEFAULT_PROMPT_WINDOW_WORDS};
+    use core_types::AppCategory;
 
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read prefill file '{}': {e}", path.display()))?;
@@ -661,28 +614,15 @@ fn prefill_builtin_memory(
     builtin.set_learning_enabled(true);
     let chunk_size = (rows.len() / sessions_per_round.max(1)).max(1);
 
-    for round in 0..rounds {
+    for _round in 0..rounds {
         for (idx, &(app, sentence)) in rows.iter().enumerate() {
             if sessions_per_round > 1 && idx > 0 && idx % chunk_size == 0 {
                 builtin.start_new_memory_session();
             }
-            let mut st = InputState::new();
-            let mut prev: Option<String> = None;
-            for (i, w) in sentence.split_whitespace().enumerate() {
-                if i > 0 {
-                    st.push_char(' ');
-                    // Compute the hidden state once on the first pass; subsequent passes reuse
-                    // the already-stored prototypes without redundant forward passes.
-                    if round == 0 {
-                        let _ = builtin.predict_sync_for_app(&st, app);
-                    }
-                }
-                let key = build_prompt_context(&st, DEFAULT_PROMPT_WINDOW_WORDS)
-                    .map(|c| c.context_key)
-                    .unwrap_or_default();
-                builtin.record_word(&key, prev.as_deref(), w, app);
-                st.push_text(w);
-                prev = Some(w.to_string());
+            let mut prev: Option<&str> = None;
+            for w in sentence.split_whitespace() {
+                builtin.record_word("", prev, w, app);
+                prev = Some(w);
             }
         }
         builtin.start_new_memory_session();
@@ -690,13 +630,12 @@ fn prefill_builtin_memory(
 
     let snap = builtin.memory_snapshot();
     println!(
-        "Prefilled Tier-1.5 memory ({} rows, rounds={}, sessions/round={}): promoted={} session={} contexts={} oov={}",
+        "Prefilled Tier-1.5 memory ({} rows, rounds={}, sessions/round={}): promoted={} session={} oov={}",
         rows.len(),
         rounds,
         sessions_per_round,
         snap.promoted_count,
         snap.session_count,
-        snap.total_contexts,
         snap.oov_count
     );
     if let Some(out) = save_path {

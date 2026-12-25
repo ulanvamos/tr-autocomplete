@@ -1542,14 +1542,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             });
                         let _ = reply.send(res);
                     }
-                    DashboardCommand::PinWord {
-                        word,
-                        context,
-                        reply,
-                    } => {
+                    DashboardCommand::PinWord { word, reply } => {
                         let res = match controller.builtin_provider() {
                             Some(model) => model
-                                .pin_word(&word, context.as_deref(), core_types::AppCategory::General)
+                                .pin_word(&word, core_types::AppCategory::General)
                                 .and_then(|clean| {
                                     flush_tier15_memory_if_dirty(
                                         model,
@@ -2050,7 +2046,7 @@ mod tests {
         {
             let m1 = BuiltinProvider::open(&model_path, BUILTIN_RULES).expect("model loads");
             assert!(load_tier15_memory(&m1, &mem_path));
-            m1.pin_word("PoyrazAPI", None, core_types::AppCategory::Tech).expect("pin");
+            m1.pin_word("PoyrazAPI", core_types::AppCategory::Tech).expect("pin");
             m1.record_word("", None, "GeciciKelime", core_types::AppCategory::Chat);
             flush_tier15_memory_if_dirty(&m1, &mem_path, true).expect("flush");
         }

@@ -3596,7 +3596,7 @@ mod tests {
         assert_eq!(builtin.memory_snapshot().session_count, 0);
 
         // 7. reset_style_profile clears Tier-1.5 memory as well
-        builtin.pin_word("VadiDB", None, AppCategory::Tech).unwrap();
+        builtin.pin_word("VadiDB", AppCategory::Tech).unwrap();
         assert_eq!(builtin.memory_snapshot().promoted_count, 1);
         ctrl.reset_style_profile().unwrap();
         assert_eq!(builtin.memory_snapshot().promoted_count, 0);

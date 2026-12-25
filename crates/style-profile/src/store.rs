@@ -29,8 +29,7 @@ use crate::{dpapi, pii};
 pub const MIN_SESSIONS_FOR_PROMOTION: usize = 3;
 
 const LEGACY_PROFILE_SCHEMA_VERSION: u32 = 1;
-const PROFILE_SCHEMA_VERSION_V2: u32 = 2;
-const PROFILE_SCHEMA_VERSION: u32 = 3;
+const PROFILE_SCHEMA_VERSION: u32 = 2;
 /// Dedicated unigram hash budget so heavy n-gram volume never crowds out single words.
 const MAX_STAGING_UNI_HASHES: usize = 16_384;
 /// Dedicated bigram/trigram hash budget.
@@ -285,22 +284,12 @@ impl PromotedData {
     }
 }
 
-/// Legacy v1 binary payload (read-only migration support).
+/// Legacy v1 binary payload (read-only migration support for released v1.5.0 profiles).
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedProfileV1 {
     schema_version: u32,
     current_session: u64,
     promoted: PromotedData,
-}
-
-/// Legacy v2 binary payload (read-only migration support).
-#[derive(Debug, Serialize, Deserialize)]
-struct PersistedProfileV2 {
-    schema_version: u32,
-    current_session: u64,
-    staging_salt: [u8; 16],
-    promoted: PromotedData,
-    staging_hashes: HashMap<[u8; 16], CompactStagingEntry>,
 }
 
 /// Binary payload encrypted with DPAPI before writing to `redb`.
@@ -1360,22 +1349,9 @@ fn load_persisted_blob(db: &Database) -> Result<Option<PersistedProfile>, CoreEr
     match version {
         PROFILE_SCHEMA_VERSION => {
             let persisted: PersistedProfile = bincode::deserialize(&decrypted).map_err(|e| {
-                StyleProfileError::Serialization(format!("bincode v3 deserialize failed: {e}"))
-            })?;
-            Ok(Some(persisted))
-        }
-        PROFILE_SCHEMA_VERSION_V2 => {
-            let v2: PersistedProfileV2 = bincode::deserialize(&decrypted).map_err(|e| {
                 StyleProfileError::Serialization(format!("bincode v2 deserialize failed: {e}"))
             })?;
-            Ok(Some(PersistedProfile {
-                schema_version: PROFILE_SCHEMA_VERSION,
-                current_session: v2.current_session,
-                staging_salt: v2.staging_salt,
-                promoted: v2.promoted,
-                staging_uni_hashes: v2.staging_hashes,
-                staging_ngram_hashes: HashMap::new(),
-            }))
+            Ok(Some(persisted))
         }
         LEGACY_PROFILE_SCHEMA_VERSION => {
             let v1: PersistedProfileV1 = bincode::deserialize(&decrypted).map_err(|e| {

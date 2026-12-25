@@ -28,7 +28,7 @@ pub use client::{
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
 pub use builtin::{BuiltinProvider, BUILTIN_RULES};
-pub use tier15_lm::{MemoryConfig, MemoryMode, WordMemorySnapshot, WordMemorySummaryItem};
+pub use tier15_lm::{MemoryConfig, WordMemorySnapshot, WordMemorySummaryItem};
 pub use gguf::space_style;
 pub use embedding::{
     cosine_similarity, delete_vector_cache, l2_normalize, parse_embedding_response, resolve_default_embedding_model_path,

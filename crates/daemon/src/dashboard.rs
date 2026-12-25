@@ -230,10 +230,9 @@ pub enum DashboardCommand {
     GetWordMemory {
         reply: Sender<Result<String, String>>,
     },
-    /// Explicitly adds and pins a user word (with optional example sentence) into Tier-1.5 memory.
+    /// Explicitly adds and pins a user word into Tier-1.5 word memory.
     PinWord {
         word: String,
-        context: Option<String>,
         reply: Sender<Result<String, String>>,
     },
     /// Forgets a single word from both style profile (including n-grams & hashes) and Tier-1.5 memory.
@@ -331,8 +330,6 @@ struct SnippetBody {
 #[derive(Deserialize)]
 struct PinWordBody {
     word: String,
-    #[serde(default)]
-    context: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1577,7 +1574,6 @@ fn handle_connection(
                 let (tx, rx) = bounded(1);
                 let _ = cmd_tx.send(DashboardCommand::PinWord {
                     word: body.word,
-                    context: body.context,
                     reply: tx,
                 });
                 match rx.recv_timeout(Duration::from_secs(5)) {
@@ -2015,9 +2011,8 @@ mod tests {
                             .send(Ok(r#"{"tier15_active":true,"tier15":{},"style":{}}"#.into()))
                             .unwrap();
                     }
-                    DashboardCommand::PinWord { word, context, reply } => {
+                    DashboardCommand::PinWord { word, reply } => {
                         assert_eq!(word, "PoyrazAPI");
-                        assert_eq!(context.as_deref(), Some("Sabah PoyrazAPI baktım"));
                         reply.send(Ok("PoyrazAPI".into())).unwrap();
                     }
                     DashboardCommand::ForgetWord { word, reply } => {
@@ -2036,7 +2031,7 @@ mod tests {
         assert!(get_resp.starts_with("HTTP/1.1 200"));
         assert!(get_resp.contains("\"tier15_active\":true"));
 
-        let pin_body = r#"{"word":"PoyrazAPI","context":"Sabah PoyrazAPI baktım"}"#;
+        let pin_body = r#"{"word":"PoyrazAPI"}"#;
         let pin_resp = http_request(
             port,
             &format!(

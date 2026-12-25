@@ -1,9 +1,9 @@
-//! Personalized contextual word memory & OOV lexicon for Tier 1.5.
+//! Personalized lexical word memory & OOV lexicon for Tier 1.5.
 //!
-//! Uses the 30M model's 384-dim final hidden state (`state.xb`, captured for free before `lm_head`)
-//! together with optional exact previous-word transitions and a two-tier privacy lifecycle:
-//! - **Session RAM tier:** Activates inside the active session only once a word is seen at least
-//!   `min_session_count` times (default 2, preventing single typos from being suggested).
+//! Tracks the user's personal words (proper nouns, project names, acronyms, technical terms)
+//! together with exact previous-word transitions using a two-tier privacy lifecycle:
+//! - **Session RAM tier:** Activates inside the active session only after repeated use
+//!   (blocking single typos from ever being suggested).
 //! - **Promoted tier (DPAPI-encrypted by caller):** Words seen in >= 3 distinct sessions (or
 //!   explicitly pinned by the user) persist durably. Unpromoted words are NEVER serialized in
 //!   plaintext — only salted 128-bit hashes track cross-restart session counts inside the blob.
@@ -28,127 +28,21 @@ const MAX_STAGING_ENTRIES: usize = 2_048;
 const MAX_STAGING_HASHES: usize = 16_384;
 const MAX_REJECT_ENTRIES: usize = 512;
 const MAX_PREV_WORDS_PER_ENTRY: usize = 8;
-const KNN_TEMPERATURE: f32 = 0.08;
+const SOFTMAX_TEMPERATURE: f32 = 0.08;
+const MIN_BIGRAM_SCORE: f32 = 0.62;
 
-/// Which contextual signal drives next-word & mid-word memory scoring (also used for ablation).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryMode {
-    /// Neural kNN-LM (384-dim `state.xb`) + exact previous-word transitions + OOV prefix.
-    Hybrid,
-    /// Pure neural kNN-LM (384-dim `state.xb`) + OOV prefix (no lexical bigram signal).
-    KnnOnly,
-    /// Pure lexical personal lexicon + exact previous-word transitions + OOV prefix (no vectors).
-    LexicalOnly,
-}
-
-/// Tunable hyperparameters for [`ContextualWordMemory`].
+/// Hyperparameters for [`WordMemory`].
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryConfig {
-    pub mode: MemoryMode,
-    /// Max quantized 384-dim context prototypes kept per `(app, word)`.
-    pub max_prototypes: usize,
-    /// Cosine similarity threshold above which a new context merges into an existing prototype.
-    pub merge_cosine: f32,
-    /// Minimum cosine similarity for a context prototype to contribute kNN mass.
-    pub min_knn_sim: f32,
-    /// Maximum kNN interpolation weight `lambda` for promoted/pinned entries.
+    /// Maximum bigram interpolation weight `lambda` for promoted/pinned entries.
     pub max_lambda_promoted: f32,
-    /// Maximum kNN interpolation weight `lambda` for session-only RAM entries.
-    pub max_lambda_session: f32,
-    /// Minimum times an unpromoted, unpinned word must appear before being suggested (typo guard).
-    pub min_session_count: u32,
 }
 
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
-            // LexicalOnly (personal OOV lexicon + bigram transitions) is the default:
-            // on the 160-sentence 4-persona benchmark it captures 99% of the personalization gain
-            // (+1.5 pp KSR, +2.2 pp Acc, +4.4 pp MidW) with ~10x smaller memory and near-zero latency.
-            mode: MemoryMode::LexicalOnly,
-            max_prototypes: 3,
-            merge_cosine: 0.72,
-            min_knn_sim: 0.62,
             max_lambda_promoted: 0.36,
-            max_lambda_session: 0.24,
-            min_session_count: 2,
         }
-    }
-}
-
-/// Compact `i8`-quantized prototype of the model's 384-dim pre-LM-head hidden state.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuantizedContext {
-    pub vec_i8: Vec<i8>,
-    pub norm: f32,
-    pub hits: u32,
-}
-
-impl QuantizedContext {
-    pub fn from_unit_f32(vec: &[f32]) -> Option<Self> {
-        if vec.is_empty() {
-            return None;
-        }
-        let mut q = Vec::with_capacity(vec.len());
-        let mut norm2 = 0.0f32;
-        for &v in vec {
-            let clamped = (v * 127.0).round().clamp(-127.0, 127.0) as i8;
-            let f = clamped as f32;
-            norm2 += f * f;
-            q.push(clamped);
-        }
-        let norm = norm2.sqrt();
-        (norm > 1e-6).then_some(Self { vec_i8: q, norm, hits: 1 })
-    }
-
-    #[inline]
-    pub fn cosine_with_unit_f32(&self, unit_query: &[f32]) -> f32 {
-        if self.vec_i8.len() != unit_query.len() || self.norm <= 1e-6 {
-            return 0.0;
-        }
-        let mut sums = [0.0f32; 8];
-        let (cq, cv) = (unit_query.chunks_exact(8), self.vec_i8.chunks_exact(8));
-        let rest: f32 = cq
-            .remainder()
-            .iter()
-            .zip(cv.remainder())
-            .map(|(&q, &v)| q * (v as f32))
-            .sum();
-        for (q, v) in cq.zip(cv) {
-            for i in 0..8 {
-                sums[i] += q[i] * (v[i] as f32);
-            }
-        }
-        let dot = sums.iter().sum::<f32>() + rest;
-        (dot / self.norm).clamp(-1.0, 1.0)
-    }
-
-    pub fn merge_unit_f32(&mut self, unit_vec: &[f32]) {
-        if self.vec_i8.len() != unit_vec.len() || self.norm <= 1e-6 {
-            return;
-        }
-        let w_old = self.hits.min(16) as f32;
-        let inv_old = 1.0 / self.norm;
-        let mut norm2 = 0.0f32;
-        let blended: Vec<f32> = self
-            .vec_i8
-            .iter()
-            .zip(unit_vec)
-            .map(|(&oq, &nv)| {
-                let v = (oq as f32) * inv_old * w_old + nv;
-                norm2 += v * v;
-                v
-            })
-            .collect();
-        let inv_n = 1.0 / norm2.sqrt().max(1e-12);
-        let mut q_norm2 = 0.0f32;
-        for (dst, v) in self.vec_i8.iter_mut().zip(blended) {
-            let q = ((v * inv_n) * 127.0).round().clamp(-127.0, 127.0) as i8;
-            q_norm2 += (q as f32) * (q as f32);
-            *dst = q;
-        }
-        self.norm = q_norm2.sqrt().max(1e-6);
-        self.hits = self.hits.saturating_add(1);
     }
 }
 
@@ -163,39 +57,11 @@ pub struct WordEntry {
     pub rejected: u32,
     pub last_session: u64,
     pub pinned: bool,
-    pub contexts: Vec<QuantizedContext>,
     #[serde(default)]
     pub prev_words: Vec<(String, u32)>,
 }
 
 impl WordEntry {
-    fn add_context(&mut self, unit_vec: &[f32], cfg: &MemoryConfig) {
-        if unit_vec.is_empty() || cfg.max_prototypes == 0 || cfg.mode == MemoryMode::LexicalOnly {
-            return;
-        }
-        if let Some((best_i, best_sim)) = self
-            .contexts
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (i, p.cosine_with_unit_f32(unit_vec)))
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-        {
-            if best_sim >= cfg.merge_cosine {
-                self.contexts[best_i].merge_unit_f32(unit_vec);
-                return;
-            }
-        }
-        let Some(fresh) = QuantizedContext::from_unit_f32(unit_vec) else {
-            return;
-        };
-        if self.contexts.len() < cfg.max_prototypes {
-            self.contexts.push(fresh);
-        } else if let Some((min_i, _)) = self.contexts.iter().enumerate().min_by_key(|(_, c)| c.hits)
-        {
-            self.contexts[min_i] = fresh;
-        }
-    }
-
     fn add_prev_word(&mut self, prev: Option<&str>) {
         let Some((_, prev_low)) = prev.and_then(sanitize_memory_word) else {
             return;
@@ -206,7 +72,9 @@ impl WordEntry {
         }
         if self.prev_words.len() < MAX_PREV_WORDS_PER_ENTRY {
             self.prev_words.push((prev_low, 1));
-        } else if let Some((min_i, _)) = self.prev_words.iter().enumerate().min_by_key(|(_, (_, c))| *c) {
+        } else if let Some((min_i, _)) =
+            self.prev_words.iter().enumerate().min_by_key(|(_, (_, c))| *c)
+        {
             self.prev_words[min_i] = (prev_low, 1);
         }
     }
@@ -220,7 +88,11 @@ impl WordEntry {
         let r = self.rejected as f32;
         let accept_ratio = (a + 1.0) / (a + r + 1.0);
         let gap = current_session.saturating_sub(self.last_session) as f32;
-        let recency = if self.pinned { 1.0 } else { 1.0 / (1.0 + 0.015 * gap) };
+        let recency = if self.pinned {
+            1.0
+        } else {
+            1.0 / (1.0 + 0.015 * gap)
+        };
         (base * accept_ratio * recency).max(0.05)
     }
 
@@ -233,7 +105,11 @@ impl WordEntry {
             return 1.0;
         }
         let net = self.rejected.saturating_sub(self.accepted);
-        if net == 0 { 1.0 } else { (1.0 / (1.0 + 0.65 * net as f32)).clamp(0.15, 1.0) }
+        if net == 0 {
+            1.0
+        } else {
+            (1.0 / (1.0 + 0.65 * net as f32)).clamp(0.15, 1.0)
+        }
     }
 }
 
@@ -268,19 +144,18 @@ struct PersistedWordMemory {
     rejections: Vec<([u8; 16], u32, u64)>,
 }
 
-/// A candidate word returned by [`ContextualWordMemory`] for fusion with Tier-1.5 logits.
+/// A candidate word returned by [`WordMemory`] for fusion with Tier-1.5 logits.
 #[derive(Debug, Clone)]
 pub struct MemoryCandidate {
     pub word: String,
     pub lower: String,
     pub prob: f32,
-    pub context_sim: f32,
     pub count: u32,
     pub promoted: bool,
     pub pinned: bool,
 }
 
-/// Result of querying [`ContextualWordMemory`] for the current typing slot.
+/// Result of querying [`WordMemory`] for the current typing slot.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryQueryResult {
     pub lambda: f32,
@@ -296,70 +171,67 @@ pub struct WordMemorySummaryItem {
     pub count: u32,
     pub accepted: u32,
     pub rejected: u32,
-    pub contexts: usize,
     pub pinned: bool,
     pub promoted: bool,
+    pub is_oov: bool,
     pub sessions_seen: u8,
     pub sessions_required: u8,
-    pub apps: Vec<u8>,
-    pub is_oov: bool,
 }
 
-/// Aggregated snapshot of the Tier-1.5 personal word memory for UI display and JSON export.
+/// Full UI snapshot combining durable promoted words and current-session staging words.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WordMemorySnapshot {
     pub current_session: u64,
     pub promoted_count: usize,
     pub session_count: usize,
-    pub total_contexts: usize,
     pub oov_count: usize,
     pub promoted: Vec<WordMemorySummaryItem>,
     pub session: Vec<WordMemorySummaryItem>,
 }
 
-/// Flat contiguous entry stored in [`SearchIndex`] sorted by `(lower, app_tag)`.
+/// Flat entry stored in [`SearchIndex`], sorted by `lower` for `O(log N)` prefix lookup.
+#[derive(Debug, Clone)]
 struct FlatEntry {
-    word: String,
     lower: String,
+    word: String,
     app_tag: u8,
-    count: u32,
-    accepted: u32,
-    pinned: bool,
     promoted: bool,
-    quality: f32,
+    pinned: bool,
+    count: u32,
     char_len: u16,
-    proto_start: u32,
-    proto_len: u16,
+    quality: f32,
     prev_words: Vec<(String, u32)>,
 }
 
-/// Cache-friendly contiguous search index rebuilt lazily only after mutations.
-#[derive(Default)]
+/// Precomputed read-only search index rebuilt lazily only after writes (amortized O(1) queries).
+#[derive(Debug, Default)]
 struct SearchIndex {
     valid: bool,
-    dim: usize,
+    /// Sorted by `(lower, app_tag)` so `query_prefix` uses `O(log N)` `partition_point`.
     entries: Vec<FlatEntry>,
-    /// Contiguous `i8` prototypes (`total_protos * dim` bytes) for sequential L2/L3 cache sweeps.
-    vecs: Vec<i8>,
-    /// Precomputed `1.0 / norm` per prototype.
-    inv_norms: Vec<f32>,
-    /// Maps prototype index -> `entries` index.
-    proto_entry: Vec<u32>,
+    /// Inverted index `prev_lower -> [(entry_idx, hits)]` for promoted/pinned entries with `hits >= 2`.
+    prev_index: HashMap<String, Vec<(usize, u32)>>,
 }
 
+#[derive(Debug)]
 struct MemoryState {
     salt: [u8; 16],
     current_session: u64,
     promoted: HashMap<(u8, String), WordEntry>,
+    /// Volatile RAM-only staging entries for the current session (never persisted in plaintext).
     staging: HashMap<(u8, String), WordEntry>,
+    /// Salted 128-bit hashes persisted inside the DPAPI blob so 3-session promotion survives restarts.
     staging_hashes: HashMap<[u8; 16], SessionTracker>,
+    /// Rejections persisted by salted hash (for base-LM words not promoted into `promoted`).
     persisted_rejects: HashMap<[u8; 16], (u32, u64)>,
+    /// Volatile plaintext lookup of rejected words from the current session.
     session_rejects: HashMap<(u8, String), u32>,
+    /// Lazily rebuilt flat search index for microsecond-scale queries.
     index: SearchIndex,
 }
 
-impl Default for MemoryState {
-    fn default() -> Self {
+impl MemoryState {
+    fn new_empty() -> Self {
         Self {
             salt: generate_salt(),
             current_session: 1,
@@ -371,112 +243,75 @@ impl Default for MemoryState {
             index: SearchIndex::default(),
         }
     }
-}
 
-impl MemoryState {
     #[inline]
     fn invalidate_index(&mut self) {
         self.index.valid = false;
     }
 
-    fn rebuild_index(&mut self, cfg: &MemoryConfig) {
-        let session = self.current_session;
-        let mut entries: Vec<(FlatEntry, &[QuantizedContext])> = Vec::with_capacity(
-            self.promoted.len() + self.staging.len(),
-        );
-        let mut dim = 0usize;
+    fn rebuild_index(&mut self) {
+        let mut entries: Vec<FlatEntry> =
+            Vec::with_capacity(self.promoted.len() + self.staging.len());
+        let cur_session = self.current_session;
 
-        for (entry, is_promoted) in self
+        for (is_promoted, entry) in self
             .promoted
             .values()
-            .map(|e| (e, true))
-            .chain(self.staging.values().map(|e| (e, false)))
+            .map(|e| (true, e))
+            .chain(self.staging.values().map(|e| (false, e)))
         {
             if entry.is_heavily_rejected() {
                 continue;
             }
-            if !is_promoted && !entry.pinned && entry.accepted == 0 && entry.count < cfg.min_session_count {
+            entries.push(FlatEntry {
+                lower: entry.lower.clone(),
+                word: entry.word.clone(),
+                app_tag: entry.app_tag,
+                promoted: is_promoted,
+                pinned: entry.pinned,
+                count: entry.count,
+                char_len: entry.lower.chars().count().min(u16::MAX as usize) as u16,
+                quality: entry.quality(cur_session),
+                prev_words: entry.prev_words.clone(),
+            });
+        }
+        entries.sort_by(|a, b| a.lower.cmp(&b.lower).then(a.app_tag.cmp(&b.app_tag)));
+
+        let mut prev_index: HashMap<String, Vec<(usize, u32)>> = HashMap::new();
+        for (idx, entry) in entries.iter().enumerate() {
+            if !entry.promoted && !entry.pinned {
                 continue;
             }
-            if dim == 0 {
-                if let Some(c) = entry.contexts.first() {
-                    dim = c.vec_i8.len();
+            for (prev, hits) in &entry.prev_words {
+                if *hits >= 2 {
+                    prev_index.entry(prev.clone()).or_default().push((idx, *hits));
                 }
             }
-            let flat = FlatEntry {
-                word: entry.word.clone(),
-                lower: entry.lower.clone(),
-                app_tag: entry.app_tag,
-                count: entry.count,
-                accepted: entry.accepted,
-                pinned: entry.pinned,
-                promoted: is_promoted,
-                quality: entry.quality(session),
-                char_len: entry.lower.chars().count().min(u16::MAX as usize) as u16,
-                proto_start: 0,
-                proto_len: 0,
-                prev_words: entry.prev_words.clone(),
-            };
-            entries.push((flat, entry.contexts.as_slice()));
-        }
-
-        // Sort lexicographically by `(lower, app_tag)` for O(log N) prefix search via `partition_point`.
-        entries.sort_unstable_by(|a, b| {
-            a.0.lower
-                .cmp(&b.0.lower)
-                .then_with(|| a.0.app_tag.cmp(&b.0.app_tag))
-        });
-
-        let total_protos: usize = entries.iter().map(|(_, c)| c.len()).sum();
-        let mut vecs = Vec::with_capacity(total_protos * dim);
-        let mut inv_norms = Vec::with_capacity(total_protos);
-        let mut proto_entry = Vec::with_capacity(total_protos);
-        let mut flat_entries = Vec::with_capacity(entries.len());
-
-        for (entry_idx, (mut flat, ctxs)) in entries.into_iter().enumerate() {
-            let start = proto_entry.len() as u32;
-            let mut len = 0u16;
-            if dim > 0 {
-                for c in ctxs {
-                    if c.vec_i8.len() == dim && c.norm > 1e-6 {
-                        vecs.extend_from_slice(&c.vec_i8);
-                        inv_norms.push(1.0 / c.norm);
-                        proto_entry.push(entry_idx as u32);
-                        len = len.saturating_add(1);
-                    }
-                }
-            }
-            flat.proto_start = start;
-            flat.proto_len = len;
-            flat_entries.push(flat);
         }
 
         self.index = SearchIndex {
             valid: true,
-            dim,
-            entries: flat_entries,
-            vecs,
-            inv_norms,
-            proto_entry,
+            entries,
+            prev_index,
         };
     }
 }
 
-/// Thread-safe kNN-LM contextual neural word memory & personal OOV lexicon.
-pub struct ContextualWordMemory {
+/// Thread-safe personalized lexical word memory for Tier-1.5.
+pub struct WordMemory {
     config: MemoryConfig,
     state: RwLock<MemoryState>,
     dirty: AtomicBool,
     has_rejections: AtomicBool,
 }
 
-impl Default for ContextualWordMemory {
+impl Default for WordMemory {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ContextualWordMemory {
+impl WordMemory {
     pub fn new() -> Self {
         Self::with_config(MemoryConfig::default())
     }
@@ -484,73 +319,15 @@ impl ContextualWordMemory {
     pub fn with_config(config: MemoryConfig) -> Self {
         Self {
             config,
-            state: RwLock::new(MemoryState::default()),
+            state: RwLock::new(MemoryState::new_empty()),
             dirty: AtomicBool::new(false),
             has_rejections: AtomicBool::new(false),
         }
     }
 
     #[inline]
-    pub fn has_rejections(&self) -> bool {
-        self.has_rejections.load(Ordering::Acquire)
-    }
-
     pub fn config(&self) -> MemoryConfig {
         self.config
-    }
-
-    /// Loads durable promoted entries and salted staging hashes from a `bincode` payload,
-    /// advancing `current_session` by 1 so each process startup naturally begins a new session.
-    pub fn load_bytes(&self, bytes: &[u8]) -> Result<(), String> {
-        let persisted: PersistedWordMemory = bincode::deserialize(bytes)
-            .map_err(|e| format!("Tier-1.5 kelime hafızası çözülemedi: {e}"))?;
-        if persisted.schema_version != MEMORY_SCHEMA_VERSION {
-            return Err(format!("Desteklenmeyen kelime hafızası sürümü: {}", persisted.schema_version));
-        }
-        let mut guard = self.state.write().map_err(|_| "Kelime hafızası kilitlenemedi".to_string())?;
-        guard.salt = persisted.salt;
-        guard.current_session = persisted.current_session.saturating_add(1).max(1);
-        guard.promoted = persisted.promoted.into_iter().map(|e| ((e.app_tag, e.lower.clone()), e)).collect();
-        guard.staging.clear();
-        guard.staging_hashes = persisted.staging_hashes.into_iter().collect();
-        guard.persisted_rejects = persisted.rejections.into_iter().map(|(h, c, s)| (h, (c, s))).collect();
-        guard.session_rejects.clear();
-        guard.invalidate_index();
-        let any_rej = !guard.persisted_rejects.is_empty()
-            || guard.promoted.values().any(|e| e.rejected > 0);
-        self.has_rejections.store(any_rej, Ordering::Release);
-        self.dirty.store(false, Ordering::Release);
-        Ok(())
-    }
-
-    /// Serializes promoted entries + salted staging hashes to binary bytes (DPAPI-encrypted by caller).
-    /// Unpromoted word text and context vectors in `staging` are NEVER serialized, and `prev_words`
-    /// inside promoted entries are filtered to promoted-only words so once-seen words never leak.
-    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
-        let guard = self.state.read().map_err(|_| "Kelime hafızası okunamadı".to_string())?;
-        let promoted_lowers: HashSet<&str> =
-            guard.promoted.values().map(|e| e.lower.as_str()).collect();
-        let promoted: Vec<WordEntry> = guard
-            .promoted
-            .values()
-            .map(|e| {
-                let mut cloned = e.clone();
-                cloned
-                    .prev_words
-                    .retain(|(w, _)| promoted_lowers.contains(w.as_str()));
-                cloned
-            })
-            .collect();
-        let payload = PersistedWordMemory {
-            schema_version: MEMORY_SCHEMA_VERSION,
-            salt: guard.salt,
-            current_session: guard.current_session,
-            promoted,
-            staging_hashes: guard.staging_hashes.iter().map(|(&k, &v)| (k, v)).collect(),
-            rejections: guard.persisted_rejects.iter().map(|(&k, &(c, s))| (k, c, s)).collect(),
-        };
-        bincode::serialize(&payload)
-            .map_err(|e| format!("Tier-1.5 kelime hafızası serileştirilemedi: {e}"))
     }
 
     #[inline]
@@ -559,35 +336,117 @@ impl ContextualWordMemory {
     }
 
     #[inline]
+    pub fn has_rejections(&self) -> bool {
+        self.has_rejections.load(Ordering::Acquire)
+    }
+
     pub fn mark_clean(&self) {
         self.dirty.store(false, Ordering::Release);
     }
 
-    pub fn start_new_session(&self) {
-        if let Ok(mut guard) = self.state.write() {
-            guard.current_session = guard.current_session.saturating_add(1).max(1);
-            guard.invalidate_index();
-            self.dirty.store(true, Ordering::Release);
-        }
-    }
-
     pub fn current_session(&self) -> u64 {
-        self.state.read().map(|g| g.current_session).unwrap_or(1)
+        self.state.read().map_or(1, |s| s.current_session)
     }
 
+    /// Advances the session counter (called on startup and after long idle gaps).
+    pub fn start_new_session(&self) -> u64 {
+        let Ok(mut guard) = self.state.write() else {
+            return 1;
+        };
+        guard.current_session = guard.current_session.saturating_add(1).max(1);
+        guard.invalidate_index();
+        self.dirty.store(true, Ordering::Release);
+        guard.current_session
+    }
+
+    /// Clears everything in RAM (both promoted and volatile staging). Caller must also delete disk file.
     pub fn reset(&self) {
         if let Ok(mut guard) = self.state.write() {
-            *guard = MemoryState::default();
+            *guard = MemoryState::new_empty();
             self.has_rejections.store(false, Ordering::Release);
             self.dirty.store(true, Ordering::Release);
         }
     }
 
-    /// Observes a typed or accepted word with its 384-dim unit context vector and optional previous word.
+    /// Serializes ONLY promoted words (with `prev_words` restricted to promoted entries), salted
+    /// staging hashes, and salted rejection hashes. Unpromoted words NEVER appear in plaintext.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| "word memory lock poisoned".to_string())?;
+        let promoted_lowers: HashSet<&str> =
+            guard.promoted.values().map(|e| e.lower.as_str()).collect();
+        let promoted: Vec<WordEntry> = guard
+            .promoted
+            .values()
+            .cloned()
+            .map(|mut e| {
+                e.prev_words
+                    .retain(|(prev, _)| promoted_lowers.contains(prev.as_str()));
+                e
+            })
+            .collect();
+        let payload = PersistedWordMemory {
+            schema_version: MEMORY_SCHEMA_VERSION,
+            salt: guard.salt,
+            current_session: guard.current_session,
+            promoted,
+            staging_hashes: guard.staging_hashes.iter().map(|(&k, &v)| (k, v)).collect(),
+            rejections: guard
+                .persisted_rejects
+                .iter()
+                .map(|(&k, &(c, s))| (k, c, s))
+                .collect(),
+        };
+        bincode::serialize(&payload).map_err(|e| format!("word memory serialize failed: {e}"))
+    }
+
+    /// Loads persisted bytes produced by [`Self::to_bytes`] and advances the session counter for
+    /// this new run.
+    pub fn load_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        let payload: PersistedWordMemory =
+            bincode::deserialize(bytes).map_err(|e| format!("word memory deserialize failed: {e}"))?;
+        if payload.schema_version != MEMORY_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported word memory schema version: {}",
+                payload.schema_version
+            ));
+        }
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "word memory lock poisoned".to_string())?;
+        guard.salt = payload.salt;
+        guard.current_session = payload.current_session.saturating_add(1);
+        guard.promoted.clear();
+        let mut any_rejects = !payload.rejections.is_empty();
+        for e in payload.promoted {
+            if e.rejected > 0 {
+                any_rejects = true;
+            }
+            guard.promoted.insert((e.app_tag, e.lower.clone()), e);
+        }
+        guard.staging.clear();
+        guard.session_rejects.clear();
+        guard.staging_hashes = payload.staging_hashes.into_iter().collect();
+        guard.persisted_rejects = payload
+            .rejections
+            .into_iter()
+            .map(|(k, c, s)| (k, (c, s)))
+            .collect();
+        guard.invalidate_index();
+        self.has_rejections.store(any_rejects, Ordering::Release);
+        self.dirty.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Records a word typed or accepted by the user.
+    ///
+    /// Caller MUST already have passed `raw_word` through `style_profile::is_sensitive_or_pii`.
     pub fn observe_word(
         &self,
         raw_word: &str,
-        context_vec: &[f32],
         prev_word: Option<&str>,
         app_tag: u8,
         accepted: bool,
@@ -595,15 +454,12 @@ impl ContextualWordMemory {
         let Some((clean_word, lower)) = sanitize_memory_word(raw_word) else {
             return false;
         };
-        // Common Turkish function words ("bir", "ve", "için", ...) are already well-modeled by
-        // the 30M base weights; skip them so personal memory focuses on meaningful user vocabulary.
         if is_common_word(&lower) {
             return false;
         }
         let Ok(mut guard) = self.state.write() else {
             return false;
         };
-
         let session = guard.current_session;
         let key = (app_tag, lower.clone());
         let hash_key = keyed_hash(&guard.salt, app_tag, &lower);
@@ -617,7 +473,6 @@ impl ContextualWordMemory {
             if should_update_display_casing(&entry.word, &clean_word) {
                 entry.word = clean_word;
             }
-            entry.add_context(context_vec, &self.config);
             entry.add_prev_word(prev_word);
             guard.invalidate_index();
             self.dirty.store(true, Ordering::Release);
@@ -636,7 +491,6 @@ impl ContextualWordMemory {
             rejected: 0,
             last_session: session,
             pinned: false,
-            contexts: Vec::new(),
             prev_words: Vec::new(),
         });
         entry.count = entry.count.saturating_add(1).max(tracker.count);
@@ -647,7 +501,6 @@ impl ContextualWordMemory {
         if should_update_display_casing(&entry.word, &clean_word) {
             entry.word = clean_word;
         }
-        entry.add_context(context_vec, &self.config);
         entry.add_prev_word(prev_word);
 
         if ready {
@@ -667,7 +520,11 @@ impl ContextualWordMemory {
         } else {
             guard.staging_hashes.insert(hash_key, tracker);
             prune_map(&mut guard.staging_hashes, MAX_STAGING_HASHES, |t| {
-                (false, t.seen_len as u64, t.last_session.min(u32::MAX as u64) as u32)
+                (
+                    false,
+                    t.seen_len as u64,
+                    t.last_session.min(u32::MAX as u64) as u32,
+                )
             });
             prune_map(&mut guard.staging, MAX_STAGING_ENTRIES, |e| {
                 (false, e.last_session, e.count)
@@ -680,17 +537,14 @@ impl ContextualWordMemory {
     }
 
     /// Explicitly pins a user-added word directly into durable promoted memory.
-    pub fn pin_word(
-        &self,
-        raw_word: &str,
-        context_vec: &[f32],
-        prev_word: Option<&str>,
-        app_tag: u8,
-    ) -> Result<String, String> {
+    pub fn pin_word(&self, raw_word: &str, app_tag: u8) -> Result<String, String> {
         let Some((clean_word, lower)) = sanitize_memory_word(raw_word) else {
             return Err("Geçerli bir kelime girin (en az 2 harf, boşluksuz).".to_string());
         };
-        let mut guard = self.state.write().map_err(|_| "Kelime hafızası kilitlenemedi".to_string())?;
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| "Kelime hafızası kilitlenemedi".to_string())?;
         let session = guard.current_session;
         let key = (app_tag, lower.clone());
         let hash_key = keyed_hash(&guard.salt, app_tag, &lower);
@@ -711,7 +565,6 @@ impl ContextualWordMemory {
                     rejected: 0,
                     last_session: session,
                     pinned: true,
-                    contexts: Vec::new(),
                     prev_words: Vec::new(),
                 },
                 |mut s| {
@@ -726,8 +579,6 @@ impl ContextualWordMemory {
         entry.rejected = 0;
         entry.last_session = session;
         entry.count = entry.count.max(1);
-        entry.add_context(context_vec, &self.config);
-        entry.add_prev_word(prev_word);
         prune_map(&mut guard.promoted, MAX_PROMOTED_ENTRIES, |e| {
             (e.pinned, e.last_session, e.count + e.accepted * 2)
         });
@@ -763,7 +614,9 @@ impl ContextualWordMemory {
         let p = guard.persisted_rejects.entry(hash_key).or_insert((0, session));
         p.0 = p.0.saturating_add(1);
         p.1 = session;
-        prune_map(&mut guard.persisted_rejects, MAX_REJECT_ENTRIES, |&(c, s)| (false, s, c));
+        prune_map(&mut guard.persisted_rejects, MAX_REJECT_ENTRIES, |&(c, s)| {
+            (false, s, c)
+        });
         guard.invalidate_index();
         self.has_rejections.store(true, Ordering::Release);
         self.dirty.store(true, Ordering::Release);
@@ -807,7 +660,7 @@ impl ContextualWordMemory {
         }
     }
 
-    /// Removes a word across all apps from promoted, staging, hashes, and rejections.
+    /// Removes a word across all apps from promoted, staging, `prev_words`, hashes, and rejections.
     pub fn forget_word(&self, raw_word: &str) -> bool {
         let trimmed = raw_word.trim();
         if trimmed.is_empty() {
@@ -852,18 +705,19 @@ impl ContextualWordMemory {
 
     pub fn query(
         &self,
-        context_vec: &[f32],
         app_tag: u8,
         typed_lower: &str,
         prev_word: Option<&str>,
         limit: usize,
     ) -> MemoryQueryResult {
-        // Fast path: check under read lock whether the flat search index is already built.
         let needs_rebuild = {
             let Ok(guard) = self.state.read() else {
                 return MemoryQueryResult::default();
             };
-            if guard.promoted.is_empty() && guard.staging.is_empty() && guard.session_rejects.is_empty() {
+            if guard.promoted.is_empty()
+                && guard.staging.is_empty()
+                && guard.session_rejects.is_empty()
+            {
                 return MemoryQueryResult::default();
             }
             !guard.index.valid
@@ -871,7 +725,7 @@ impl ContextualWordMemory {
         if needs_rebuild {
             if let Ok(mut wguard) = self.state.write() {
                 if !wguard.index.valid {
-                    wguard.rebuild_index(&self.config);
+                    wguard.rebuild_index();
                 }
             }
         }
@@ -886,23 +740,36 @@ impl ContextualWordMemory {
             for ((ea, lower), &rej) in &guard.session_rejects {
                 if *ea == app_tag || *ea == 0 {
                     let m = (1.0 / (1.0 + 0.65 * rej as f32)).clamp(0.15, 1.0);
-                    rejections.entry(lower.clone()).and_modify(|v| *v = v.min(m)).or_insert(m);
+                    rejections
+                        .entry(lower.clone())
+                        .and_modify(|v| *v = v.min(m))
+                        .or_insert(m);
                 }
             }
             for ((ea, lower), entry) in &guard.promoted {
                 if (*ea == app_tag || *ea == 0) && entry.rejected > 0 {
                     let m = entry.reject_multiplier();
                     if m < 1.0 {
-                        rejections.entry(lower.clone()).and_modify(|v| *v = v.min(m)).or_insert(m);
+                        rejections
+                            .entry(lower.clone())
+                            .and_modify(|v| *v = v.min(m))
+                            .or_insert(m);
                     }
                 }
             }
         }
 
         if typed_lower.is_empty() {
-            self.query_next_word(&guard.index, context_vec, app_tag, prev_lower.as_deref(), limit, rejections)
+            self.query_next_word(&guard.index, app_tag, prev_lower.as_deref(), limit, rejections)
         } else {
-            self.query_prefix(&guard.index, context_vec, app_tag, typed_lower, prev_lower.as_deref(), limit, rejections)
+            self.query_prefix(
+                &guard.index,
+                app_tag,
+                typed_lower,
+                prev_lower.as_deref(),
+                limit,
+                rejections,
+            )
         }
     }
 
@@ -925,82 +792,41 @@ impl ContextualWordMemory {
         1.0
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn query_next_word(
         &self,
         index: &SearchIndex,
-        context_vec: &[f32],
         app_tag: u8,
         prev_lower: Option<&str>,
         limit: usize,
         rejections: HashMap<String, f32>,
     ) -> MemoryQueryResult {
-        if limit == 0 || index.entries.is_empty() {
-            return MemoryQueryResult { lambda: 0.0, candidates: Vec::new(), rejections };
-        }
-        let use_knn = self.config.mode != MemoryMode::LexicalOnly
-            && index.dim > 0
-            && context_vec.len() == index.dim;
-        let use_lex = self.config.mode != MemoryMode::KnnOnly && prev_lower.is_some();
-
-        // Contiguous L2/L3 cache sweep computing pure i8 x i8 -> i32 dot products across all prototypes.
-        let mut best_knn = vec![0.0f32; index.entries.len()];
-        if use_knn {
-            if let Some(q_ctx) = QuantizedContext::from_unit_f32(context_vec) {
-                let q_inv = 1.0 / q_ctx.norm;
-                let dim = index.dim;
-                for (p_idx, (&e_idx, &inv_n)) in
-                    index.proto_entry.iter().zip(&index.inv_norms).enumerate()
-                {
-                    let off = p_idx * dim;
-                    let sim = dot_i8_i8(&q_ctx.vec_i8, &index.vecs[off..off + dim]) * q_inv * inv_n;
-                    let slot = &mut best_knn[e_idx as usize];
-                    if sim > *slot {
-                        *slot = sim;
-                    }
-                }
-            }
+        let Some(prev) = prev_lower else {
+            return MemoryQueryResult {
+                lambda: 0.0,
+                candidates: Vec::new(),
+                rejections,
+            };
+        };
+        let Some(postings) = index.prev_index.get(prev) else {
+            return MemoryQueryResult {
+                lambda: 0.0,
+                candidates: Vec::new(),
+                rejections,
+            };
+        };
+        if limit == 0 || postings.is_empty() {
+            return MemoryQueryResult {
+                lambda: 0.0,
+                candidates: Vec::new(),
+                rejections,
+            };
         }
 
-        // Map lower -> (display, signal_strength [0..1], weight, promoted, count, strong, pinned)
-        let mut hits: HashMap<&str, (&str, f32, f32, bool, u32, bool, bool)> = HashMap::new();
-        for (i, entry) in index.entries.iter().enumerate() {
-            let knn_sim = best_knn[i];
-            let lex_hits = if use_lex {
-                prev_lower.map_or(0, |p| {
-                    entry.prev_words.iter().find(|(w, _)| w == p).map_or(0, |(_, c)| *c)
-                })
-            } else {
-                0
-            };
-            // Require >= 2 exact prev-word occurrences (or pinned) so single coincidental bigrams
-            // in a filled 1,000+ word memory don't fire on unrelated sentences.
-            let lex_sim = if lex_hits >= 2 {
-                (0.62 + 0.08 * (lex_hits as f32).ln()).min(0.84)
-            } else if lex_hits == 1 && entry.pinned {
-                0.60
-            } else {
-                0.0
-            };
-            let sim = match self.config.mode {
-                MemoryMode::KnnOnly => knn_sim,
-                MemoryMode::LexicalOnly => lex_sim,
-                MemoryMode::Hybrid => {
-                    knn_sim.max(lex_sim)
-                        + if knn_sim >= self.config.min_knn_sim && lex_hits >= 2 { 0.05 } else { 0.0 }
-                }
-            };
-            let min_sim_req = if entry.promoted || entry.pinned {
-                self.config.min_knn_sim
-            } else {
-                if entry.count < 2 && entry.accepted == 0 {
-                    continue;
-                }
-                0.90
-            };
-            if sim < min_sim_req {
-                continue;
-            }
+        // Map lower -> (display, score, weight, promoted, count, pinned)
+        let mut hits: HashMap<&str, (&str, f32, f32, bool, u32, bool)> = HashMap::new();
+        for &(entry_idx, lex_hits) in postings {
+            let entry = &index.entries[entry_idx];
+            let score = (MIN_BIGRAM_SCORE + 0.08 * (lex_hits as f32).ln()).min(0.84);
             let app_mul = if entry.app_tag == app_tag {
                 1.0
             } else if entry.app_tag == 0 || entry.pinned {
@@ -1008,64 +834,67 @@ impl ContextualWordMemory {
             } else {
                 0.68
             };
-            let tier_mul = if entry.promoted { 1.0 } else { 0.72 };
-            let weight = app_mul * tier_mul * entry.quality;
-            let strong = entry.pinned || entry.accepted > 0;
+            let weight = app_mul * entry.quality;
             hits.entry(entry.lower.as_str())
                 .and_modify(|cur| {
-                    if sim > cur.1 || (sim == cur.1 && entry.app_tag == app_tag) {
+                    if score > cur.1 || (score == cur.1 && entry.app_tag == app_tag) {
                         cur.0 = entry.word.as_str();
-                        cur.1 = sim;
+                        cur.1 = score;
                     }
                     cur.2 += weight;
                     cur.3 |= entry.promoted;
                     cur.4 = cur.4.max(entry.count);
-                    cur.5 |= strong;
-                    cur.6 |= entry.pinned;
+                    cur.5 |= entry.pinned;
                 })
                 .or_insert((
                     entry.word.as_str(),
-                    sim,
+                    score,
                     weight,
                     entry.promoted,
                     entry.count,
-                    strong,
                     entry.pinned,
                 ));
         }
 
         if hits.is_empty() {
-            return MemoryQueryResult { lambda: 0.0, candidates: Vec::new(), rejections };
+            return MemoryQueryResult {
+                lambda: 0.0,
+                candidates: Vec::new(),
+                rejections,
+            };
         }
         let mut ranked: Vec<_> = hits
             .into_iter()
-            .map(|(l, v)| (l, v.0, v.1, v.2, v.3, v.4, v.5, v.6))
+            .map(|(l, v)| (l, v.0, v.1, v.2, v.3, v.4, v.5))
             .collect();
         ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
-        // Keep top 24 hits in the softmax denominator so filled-memory background noise naturally
-        // lowers `top1_prob` (concentration gate) instead of being hidden by a tiny truncation cap.
+        // Keep top 24 hits in the softmax denominator so high-fanout bigrams naturally lower
+        // `top.prob` (concentration gate) instead of being artificially sharpened.
         ranked.truncate(limit.max(24));
 
-        let max_sim = ranked[0].2;
+        let max_score = ranked[0].2;
         let mut weights = Vec::with_capacity(ranked.len());
         let mut sum_w = 0.0f32;
-        for &(_, _, sim, w, _, _, _, _) in &ranked {
-            let s = ((sim - max_sim) / KNN_TEMPERATURE).exp() * w;
+        for &(_, _, score, w, _, _, _) in &ranked {
+            let s = ((score - max_score) / SOFTMAX_TEMPERATURE).exp() * w;
             weights.push(s);
             sum_w += s;
         }
         if sum_w <= 1e-12 {
-            return MemoryQueryResult { lambda: 0.0, candidates: Vec::new(), rejections };
+            return MemoryQueryResult {
+                lambda: 0.0,
+                candidates: Vec::new(),
+                rejections,
+            };
         }
 
         let mut candidates: Vec<MemoryCandidate> = ranked
             .into_iter()
             .zip(weights)
-            .map(|((lower, word, sim, _, promoted, count, _, pinned), w)| MemoryCandidate {
+            .map(|((lower, word, _, _, promoted, count, pinned), w)| MemoryCandidate {
                 word: word.to_string(),
                 lower: lower.to_string(),
                 prob: w / sum_w,
-                context_sim: sim,
                 count,
                 promoted,
                 pinned,
@@ -1074,24 +903,28 @@ impl ContextualWordMemory {
         candidates.sort_by(|a, b| b.prob.total_cmp(&a.prob));
 
         let top = &candidates[0];
-        let top_floor = if top.promoted || top.pinned { self.config.min_knn_sim } else { 0.90 };
-        let sim_ramp = ((max_sim - top_floor) / (0.92 - top_floor).max(0.05)).clamp(0.0, 1.0);
-        let ev = if top.pinned { 1.0 } else { (top.count as f32) / (top.count as f32 + 1.5) };
-        // Concentration gate: when many unrelated words match similarly in a filled 1,000+ word
-        // memory, `top.prob` is small -> smoothly collapses `lambda` toward 0!
+        let ramp = ((max_score - MIN_BIGRAM_SCORE) / (0.92 - MIN_BIGRAM_SCORE)).clamp(0.0, 1.0);
+        let ev = if top.pinned {
+            1.0
+        } else {
+            (top.count as f32) / (top.count as f32 + 1.5)
+        };
+        // Concentration gate: when a generic prev_word precedes many words equally, collapse lambda.
         let conc = ((top.prob - 0.25) / 0.45).clamp(0.0, 1.0);
-        let cap = if top.promoted { self.config.max_lambda_promoted } else { self.config.max_lambda_session };
-        let lambda = (cap * sim_ramp * ev * conc).clamp(0.0, cap);
+        let cap = self.config.max_lambda_promoted;
+        let lambda = (cap * ramp * ev * conc).clamp(0.0, cap);
 
         candidates.truncate(limit);
-        MemoryQueryResult { lambda, candidates, rejections }
+        MemoryQueryResult {
+            lambda,
+            candidates,
+            rejections,
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn query_prefix(
         &self,
         index: &SearchIndex,
-        context_vec: &[f32],
         app_tag: u8,
         typed_lower: &str,
         prev_lower: Option<&str>,
@@ -1100,29 +933,29 @@ impl ContextualWordMemory {
     ) -> MemoryQueryResult {
         let typed_chars = typed_lower.chars().count();
         if typed_chars < 2 || limit == 0 || index.entries.is_empty() {
-            return MemoryQueryResult { lambda: 0.0, candidates: Vec::new(), rejections };
+            return MemoryQueryResult {
+                lambda: 0.0,
+                candidates: Vec::new(),
+                rejections,
+            };
         }
-        let use_knn = self.config.mode != MemoryMode::LexicalOnly
-            && index.dim > 0
-            && context_vec.len() == index.dim;
-        let use_lex = self.config.mode != MemoryMode::KnnOnly && prev_lower.is_some();
 
-        // O(log N) binary search directly to entries starting with `typed_lower`!
-        let start = index.entries.partition_point(|e| e.lower.as_str() < typed_lower);
+        // O(log N) binary search directly to entries starting with `typed_lower`.
+        let start = index
+            .entries
+            .partition_point(|e| e.lower.as_str() < typed_lower);
         if start >= index.entries.len() || !index.entries[start].lower.starts_with(typed_lower) {
-            return MemoryQueryResult { lambda: 0.0, candidates: Vec::new(), rejections };
+            return MemoryQueryResult {
+                lambda: 0.0,
+                candidates: Vec::new(),
+                rejections,
+            };
         }
 
-        let q_ctx = if use_knn {
-            QuantizedContext::from_unit_f32(context_vec)
-        } else {
-            None
-        };
-        let q_inv = q_ctx.as_ref().map_or(0.0, |q| 1.0 / q.norm);
-        let dim = index.dim;
+        let prev_is_informative = prev_lower.is_some_and(|p| !is_common_word(p));
 
-        // Map lower -> (display, mass, best_sim, count, promoted, pinned)
-        let mut matches: HashMap<&str, (&str, f32, f32, u32, bool, bool)> = HashMap::new();
+        // Map lower -> (display, mass, count, promoted, pinned)
+        let mut matches: HashMap<&str, (&str, f32, u32, bool, bool)> = HashMap::new();
         const MAX_PREFIX_SCAN: usize = 64;
         for entry in index.entries[start..].iter().take(MAX_PREFIX_SCAN) {
             if !entry.lower.starts_with(typed_lower) {
@@ -1131,41 +964,15 @@ impl ContextualWordMemory {
             if entry.lower.as_str() == typed_lower {
                 continue;
             }
-            let sim = if let Some(ref q) = q_ctx {
-                let ps = entry.proto_start as usize;
-                let pe = ps + entry.proto_len as usize;
-                let mut best = 0.0f32;
-                for p in ps..pe {
-                    let off = p * dim;
-                    let s = dot_i8_i8(&q.vec_i8, &index.vecs[off..off + dim])
-                        * q_inv
-                        * index.inv_norms[p];
-                    if s > best {
-                        best = s;
-                    }
-                }
-                best
-            } else {
-                0.0
-            };
-            let lex_hits = if use_lex {
-                prev_lower.map_or(0, |p| {
-                    entry.prev_words.iter().find(|(w, _)| w == p).map_or(0, |(_, c)| *c)
-                })
-            } else {
-                0
-            };
-            // Mid-word context boost requires a tighter threshold than word-boundary kNN so noisy
-            // vectors in a 1,000+ word filled memory never trigger false-positive prefix completions.
-            let sim_req = if entry.promoted || entry.pinned {
-                (self.config.min_knn_sim + 0.14).min(0.78)
-            } else {
-                0.90
-            };
-            let prev_is_informative = prev_lower.is_some_and(|p| !core_types::is_common_word(p));
-            let has_ctx = sim >= sim_req || (entry.promoted && prev_is_informative && lex_hits >= 3);
+            let lex_hits = prev_lower.map_or(0, |p| {
+                entry
+                    .prev_words
+                    .iter()
+                    .find(|(w, _)| w == p)
+                    .map_or(0, |(_, c)| *c)
+            });
             let coverage = (typed_chars as f32) / (entry.char_len.max(typed_chars as u16) as f32);
-            if !has_ctx && !entry.pinned {
+            if !entry.pinned {
                 if entry.promoted && (typed_chars < 3 || coverage < 0.45) {
                     continue;
                 }
@@ -1180,17 +987,24 @@ impl ContextualWordMemory {
             } else {
                 0.70
             };
-            let ctx_mul = if sim >= sim_req {
-                1.0 + 2.0 * ((sim - sim_req) / (0.92 - sim_req).max(0.05)).clamp(0.0, 1.0)
+            let ctx_mul = 1.0
+                + if prev_is_informative && lex_hits >= 2 {
+                    0.6 * (lex_hits as f32).ln_1p()
+                } else {
+                    0.0
+                };
+            let base_mass = if entry.pinned {
+                0.045
+            } else if entry.promoted {
+                0.028
             } else {
-                1.0
-            } + if prev_is_informative && lex_hits >= 2 {
-                0.6 * (lex_hits as f32).ln_1p()
-            } else {
-                0.0
+                0.018
             };
-            let base_mass = if entry.pinned { 0.045 } else if entry.promoted { 0.028 } else { 0.018 };
-            let mass = base_mass * app_mul * ctx_mul * entry.quality.min(3.5) * (0.65 + 0.70 * coverage);
+            let mass = base_mass
+                * app_mul
+                * ctx_mul
+                * entry.quality.min(3.5)
+                * (0.65 + 0.70 * coverage);
             matches
                 .entry(entry.lower.as_str())
                 .and_modify(|cur| {
@@ -1198,15 +1012,13 @@ impl ContextualWordMemory {
                         cur.0 = entry.word.as_str();
                         cur.1 = mass;
                     }
-                    cur.2 = cur.2.max(sim);
-                    cur.3 = cur.3.max(entry.count);
-                    cur.4 |= entry.promoted;
-                    cur.5 |= entry.pinned;
+                    cur.2 = cur.2.max(entry.count);
+                    cur.3 |= entry.promoted;
+                    cur.4 |= entry.pinned;
                 })
                 .or_insert((
                     entry.word.as_str(),
                     mass,
-                    sim,
                     entry.count,
                     entry.promoted,
                     entry.pinned,
@@ -1215,11 +1027,10 @@ impl ContextualWordMemory {
 
         let mut candidates: Vec<MemoryCandidate> = matches
             .into_iter()
-            .map(|(lower, (word, mass, sim, count, promoted, pinned))| MemoryCandidate {
+            .map(|(lower, (word, mass, count, promoted, pinned))| MemoryCandidate {
                 word: word.to_string(),
                 lower: lower.to_string(),
                 prob: mass.min(0.45),
-                context_sim: sim,
                 count,
                 promoted,
                 pinned,
@@ -1227,7 +1038,11 @@ impl ContextualWordMemory {
             .collect();
         candidates.sort_by(|a, b| b.prob.total_cmp(&a.prob));
         candidates.truncate(limit);
-        MemoryQueryResult { lambda: 0.0, candidates, rejections }
+        MemoryQueryResult {
+            lambda: 0.0,
+            candidates,
+            rejections,
+        }
     }
 
     /// Builds a clean UI/export snapshot, marking which words are OOV relative to `is_in_base_vocab`.
@@ -1238,7 +1053,9 @@ impl ContextualWordMemory {
         let Ok(guard) = self.state.read() else {
             return WordMemorySnapshot::default();
         };
-        let aggregate = |entries: &HashMap<(u8, String), WordEntry>, promoted_flag: bool| -> Vec<WordMemorySummaryItem> {
+        let aggregate = |entries: &HashMap<(u8, String), WordEntry>,
+                         promoted_flag: bool|
+         -> Vec<WordMemorySummaryItem> {
             let mut by_lower: HashMap<&str, WordMemorySummaryItem> = HashMap::new();
             for entry in entries.values() {
                 let sessions_seen = if promoted_flag || entry.pinned {
@@ -1253,11 +1070,11 @@ impl ContextualWordMemory {
                         item.count = item.count.saturating_add(entry.count);
                         item.accepted = item.accepted.saturating_add(entry.accepted);
                         item.rejected = item.rejected.saturating_add(entry.rejected);
-                        item.contexts += entry.contexts.len();
                         item.pinned |= entry.pinned;
                         item.sessions_seen = item.sessions_seen.max(sessions_seen);
-                        if !item.apps.contains(&entry.app_tag) { item.apps.push(entry.app_tag); }
-                        if should_update_display_casing(&item.word, &entry.word) { item.word = entry.word.clone(); }
+                        if should_update_display_casing(&item.word, &entry.word) {
+                            item.word = entry.word.clone();
+                        }
                     })
                     .or_insert_with(|| WordMemorySummaryItem {
                         word: entry.word.clone(),
@@ -1265,32 +1082,30 @@ impl ContextualWordMemory {
                         count: entry.count,
                         accepted: entry.accepted,
                         rejected: entry.rejected,
-                        contexts: entry.contexts.len(),
                         pinned: entry.pinned,
                         promoted: promoted_flag,
+                        is_oov: !is_in_base_vocab(&entry.lower),
                         sessions_seen,
                         sessions_required: MEMORY_MIN_SESSIONS_FOR_PROMOTION as u8,
-                        apps: vec![entry.app_tag],
-                        is_oov: !is_in_base_vocab(&entry.lower),
                     });
             }
-            let mut list: Vec<_> = by_lower.into_values().collect();
-            list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| b.count.cmp(&a.count)).then_with(|| a.lower.cmp(&b.lower)));
+            let mut list: Vec<WordMemorySummaryItem> = by_lower.into_values().collect();
+            list.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.count.cmp(&a.count))
+                    .then_with(|| a.lower.cmp(&b.lower))
+            });
             list
         };
 
         let promoted = aggregate(&guard.promoted, true);
-        let promoted_lowers: HashSet<&str> = promoted.iter().map(|i| i.lower.as_str()).collect();
-        let mut session = aggregate(&guard.staging, false);
-        session.retain(|i| !promoted_lowers.contains(i.lower.as_str()));
-
-        let total_contexts = promoted.iter().chain(&session).map(|i| i.contexts).sum();
+        let session = aggregate(&guard.staging, false);
         let oov_count = promoted.iter().chain(&session).filter(|i| i.is_oov).count();
         WordMemorySnapshot {
             current_session: guard.current_session,
             promoted_count: promoted.len(),
             session_count: session.len(),
-            total_contexts,
             oov_count,
             promoted,
             session,
@@ -1298,9 +1113,11 @@ impl ContextualWordMemory {
     }
 }
 
-/// Cleans and validates a word before entering Tier-1.5 word memory (defense-in-depth alongside PII filter).
+/// Validates and trims a candidate word for Tier-1.5 personal memory, returning `(display, lower)`.
 pub fn sanitize_memory_word(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw.trim().trim_matches(|c: char| !c.is_alphanumeric() && !is_apostrophe(c));
+    let trimmed = raw
+        .trim()
+        .trim_matches(|c: char| !c.is_alphanumeric() && !is_apostrophe(c));
     let char_count = trimmed.chars().count();
     if !(2..=40).contains(&char_count) || trimmed.chars().any(char::is_whitespace) {
         return None;
@@ -1310,9 +1127,13 @@ pub fn sanitize_memory_word(raw: &str) -> Option<(String, String)> {
     }
     let (mut alpha, mut digit) = (0usize, 0usize);
     for ch in trimmed.chars() {
-        if ch.is_alphabetic() { alpha += 1; }
-        else if ch.is_ascii_digit() { digit += 1; }
-        else if !is_apostrophe(ch) && ch != '-' && ch != '_' { return None; }
+        if ch.is_alphabetic() {
+            alpha += 1;
+        } else if ch.is_ascii_digit() {
+            digit += 1;
+        } else if !is_apostrophe(ch) && ch != '-' && ch != '_' {
+            return None;
+        }
     }
     if alpha < 2 || digit > alpha {
         return None;
@@ -1320,15 +1141,18 @@ pub fn sanitize_memory_word(raw: &str) -> Option<(String, String)> {
     Some((trimmed.to_string(), tr_to_lowercase(trimmed)))
 }
 
-fn should_update_display_casing(existing: &str, candidate: &str) -> bool {
-    let ex_up = existing.chars().any(char::is_uppercase);
-    let ca_up = candidate.chars().any(char::is_uppercase);
-    let ca_all_up = candidate.chars().filter(|c| c.is_alphabetic()).all(char::is_uppercase);
-    !ex_up && ca_up && !ca_all_up
+fn should_update_display_casing(existing: &str, incoming: &str) -> bool {
+    let inc_has_upper = incoming.chars().any(char::is_uppercase);
+    let ext_has_upper = existing.chars().any(char::is_uppercase);
+    let inc_has_mixed = incoming.chars().skip(1).any(char::is_uppercase);
+    let ext_has_mixed = existing.chars().skip(1).any(char::is_uppercase);
+    (inc_has_mixed && !ext_has_mixed) || (inc_has_upper && !ext_has_upper)
 }
 
 fn generate_salt() -> [u8; 16] {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
     let pid = std::process::id();
     let mut r1 = RandomState::new().build_hasher();
     r1.write_u128(nanos);
@@ -1342,22 +1166,6 @@ fn generate_salt() -> [u8; 16] {
     let mut out = [0u8; 16];
     out.copy_from_slice(&h.finalize()[..16]);
     out
-}
-
-#[inline]
-fn dot_i8_i8(a: &[i8], b: &[i8]) -> f32 {
-    let mut sums = [0i32; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
-    let mut rest = 0i32;
-    for (&x, &y) in ca.remainder().iter().zip(cb.remainder()) {
-        rest += (x as i32) * (y as i32);
-    }
-    for (x, y) in ca.zip(cb) {
-        for i in 0..8 {
-            sums[i] += (x[i] as i32) * (y[i] as i32);
-        }
-    }
-    (sums[0] + sums[1] + sums[2] + sums[3] + sums[4] + sums[5] + sums[6] + sums[7] + rest) as f32
 }
 
 fn keyed_hash(salt: &[u8; 16], app_tag: u8, lower: &str) -> [u8; 16] {
@@ -1380,7 +1188,8 @@ where
     if map.len() < high_water {
         return;
     }
-    let mut victims: Vec<(K, (bool, u64, u32))> = map.iter().map(|(k, v)| (k.clone(), rank_fn(v))).collect();
+    let mut victims: Vec<(K, (bool, u64, u32))> =
+        map.iter().map(|(k, v)| (k.clone(), rank_fn(v))).collect();
     let drop_count = map.len() - max_len;
     victims.select_nth_unstable_by_key(drop_count, |(_, rank)| *rank);
     for (k, (pinned, _, _)) in victims.into_iter().take(drop_count) {
@@ -1394,107 +1203,87 @@ where
 mod tests {
     use super::*;
 
-    fn unit_vec(dim: usize, hot: usize) -> Vec<f32> {
-        let mut v = vec![0.0f32; dim];
-        v[hot % dim] = 1.0;
-        v
-    }
-
-    fn unit_mix(dim: usize, a: usize, b: usize, wa: f32, wb: f32) -> Vec<f32> {
-        let mut v = vec![0.0f32; dim];
-        v[a % dim] = wa;
-        v[b % dim] = wb;
-        let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-        for x in &mut v { *x /= n; }
-        v
-    }
-
     #[test]
     fn typo_guard_blocks_single_occurrence_and_promotes_on_session_three() {
-        let mem = ContextualWordMemory::new();
-        let ctx = unit_vec(384, 7);
+        let mem = WordMemory::new();
 
-        // Single typo in session 1 must NOT be suggested yet!
-        assert!(mem.observe_word("PoyrazAPI", &ctx, Some("servis"), 4, false));
-        assert!(mem.query(&ctx, 4, "", Some("servis"), 5).candidates.is_empty());
-        assert!(mem.query(&ctx, 4, "poyra", Some("servis"), 5).candidates.is_empty());
+        // Single typo in session 1 must NOT be suggested yet.
+        assert!(mem.observe_word("PoyrazAPI", Some("servis"), 4, false));
+        assert!(mem.query(4, "", Some("servis"), 5).candidates.is_empty());
+        assert!(mem.query(4, "poyra", Some("servis"), 5).candidates.is_empty());
 
-        // Repeated occurrence (4x in session 1) activates session-instant RAM memory!
-        assert!(mem.observe_word("PoyrazAPI", &ctx, Some("servis"), 4, false));
-        assert!(mem.observe_word("PoyrazAPI", &ctx, Some("servis"), 4, false));
-        assert!(mem.observe_word("PoyrazAPI", &ctx, Some("servis"), 4, false));
-        let res1 = mem.query(&ctx, 4, "poyra", Some("servis"), 5);
+        // Repeated occurrence (4x in session 1) activates session-instant RAM memory.
+        assert!(mem.observe_word("PoyrazAPI", Some("servis"), 4, false));
+        assert!(mem.observe_word("PoyrazAPI", Some("servis"), 4, false));
+        assert!(mem.observe_word("PoyrazAPI", Some("servis"), 4, false));
+        let res1 = mem.query(4, "poyra", Some("servis"), 5);
         assert!(!res1.candidates.is_empty());
         assert_eq!(res1.candidates[0].word, "PoyrazAPI");
         assert!(!res1.candidates[0].promoted);
 
-        // Serialized bytes before session 3 MUST NOT contain plaintext unpromoted word!
+        // Serialized bytes before session 3 MUST NOT contain plaintext unpromoted word.
         let bytes_s1 = mem.to_bytes().expect("serialize s1");
-        assert!(!bytes_s1.windows(b"PoyrazAPI".len()).any(|w| w == b"PoyrazAPI" || w == b"poyrazapi"));
+        assert!(
+            !bytes_s1
+                .windows(b"PoyrazAPI".len())
+                .any(|w| w == b"PoyrazAPI" || w == b"poyrazapi")
+        );
 
         // Restart -> Session 2
-        let mem2 = ContextualWordMemory::new();
+        let mem2 = WordMemory::new();
         mem2.load_bytes(&bytes_s1).expect("load s1");
         assert_eq!(mem2.current_session(), 2);
-        assert!(mem2.observe_word("PoyrazAPI", &ctx, Some("servis"), 4, false));
+        assert!(mem2.observe_word("PoyrazAPI", Some("servis"), 4, false));
         let bytes_s2 = mem2.to_bytes().expect("serialize s2");
-        assert!(!bytes_s2.windows(b"PoyrazAPI".len()).any(|w| w == b"PoyrazAPI" || w == b"poyrazapi"));
+        assert!(
+            !bytes_s2
+                .windows(b"PoyrazAPI".len())
+                .any(|w| w == b"PoyrazAPI" || w == b"poyrazapi")
+        );
 
         // Restart -> Session 3 -> PROMOTED!
-        let mem3 = ContextualWordMemory::new();
+        let mem3 = WordMemory::new();
         mem3.load_bytes(&bytes_s2).expect("load s2");
         assert_eq!(mem3.current_session(), 3);
-        assert!(mem3.observe_word("PoyrazAPI", &ctx, Some("servis"), 4, false));
-        assert!(mem3.observe_word("PoyrazAPI", &ctx, Some("servis"), 4, false));
-        let res3 = mem3.query(&ctx, 4, "", Some("servis"), 5);
+        assert!(mem3.observe_word("PoyrazAPI", Some("servis"), 4, false));
+        assert!(mem3.observe_word("PoyrazAPI", Some("servis"), 4, false));
+        let res3 = mem3.query(4, "", Some("servis"), 5);
         assert!(!res3.candidates.is_empty());
         assert!(res3.candidates[0].promoted);
         assert!(res3.lambda > 0.0, "promoted bigram should yield positive lambda");
 
         // Restart -> Session 4 -> survives reload!
         let bytes_s3 = mem3.to_bytes().expect("serialize s3");
-        let mem4 = ContextualWordMemory::new();
+        let mem4 = WordMemory::new();
         mem4.load_bytes(&bytes_s3).expect("load s3");
-        let res4 = mem4.query(&ctx, 4, "poyra", Some("servis"), 5);
+        let res4 = mem4.query(4, "poyra", Some("servis"), 5);
         assert_eq!(res4.candidates[0].word, "PoyrazAPI");
         assert!(res4.candidates[0].promoted);
     }
 
     #[test]
-    fn context_clustering_and_prefix_oov_completion() {
-        let mem = ContextualWordMemory::with_config(MemoryConfig {
-            mode: MemoryMode::Hybrid,
-            ..MemoryConfig::default()
-        });
-        let ctx_a = unit_mix(384, 1, 2, 0.9, 0.4);
-        let ctx_a2 = unit_mix(384, 1, 2, 0.85, 0.5);
-        let ctx_b = unit_vec(384, 200);
-
-        mem.pin_word("VadiDB", &ctx_a, Some("sunucu"), 4).expect("pin");
-        mem.observe_word("VadiDB", &ctx_a2, Some("sunucu"), 4, true);
-        mem.observe_word("VadiDB", &ctx_b, Some("kümeye"), 4, false);
-
+    fn pinned_word_completes_oov_prefix() {
+        let mem = WordMemory::new();
+        mem.pin_word("VadiDB", 4).expect("pin");
         let snap = mem.snapshot(|_| false);
         assert_eq!(snap.promoted_count, 1);
-        assert_eq!(snap.promoted[0].contexts, 2);
         assert!(snap.promoted[0].is_oov);
 
-        let unrelated = unit_vec(384, 300);
-        let pref = mem.query(&unrelated, 4, "vadi", None, 5);
+        let pref = mem.query(4, "vadi", None, 5);
         assert_eq!(pref.candidates.len(), 1);
         assert_eq!(pref.candidates[0].word, "VadiDB");
+        assert!(pref.candidates[0].pinned);
     }
 
     #[test]
     fn rejections_dampen_and_forget_removes_word() {
-        let mem = ContextualWordMemory::new();
-        let ctx = unit_vec(384, 12);
-        mem.observe_word("selamlar", &ctx, None, 1, false);
-        mem.observe_word("selamlar", &ctx, None, 1, false);
+        let mem = WordMemory::new();
+        mem.observe_word("selamlar", None, 1, false);
+        mem.observe_word("selamlar", None, 1, false);
         mem.record_rejected("selamlar", 1);
         mem.record_rejected("selamlar", 1);
 
-        assert!(mem.query(&ctx, 1, "", None, 5).candidates.is_empty());
+        assert!(mem.query(1, "", None, 5).candidates.is_empty());
         assert!(mem.rejection_factor_for("selamlar", 1) < 0.5);
         assert!(mem.forget_word("selamlar"));
         assert_eq!(mem.rejection_factor_for("selamlar", 1), 1.0);
@@ -1502,23 +1291,24 @@ mod tests {
 
     #[test]
     fn prev_words_never_leak_unpromoted_word_and_forget_cleans_all_references() {
-        let mem = ContextualWordMemory::new();
-        let ctx = unit_vec(384, 3);
-        // Promote "ilettim" and "eskiproje" across 3 sessions
+        let mem = WordMemory::new();
+        // Promote "ilettim" and "EskiProje" across 3 sessions.
         for _ in 0..3 {
-            mem.observe_word("ilettim", &ctx, None, 1, false);
-            mem.observe_word("EskiProje", &ctx, None, 1, false);
+            mem.observe_word("ilettim", None, 1, false);
+            mem.observe_word("EskiProje", None, 1, false);
             mem.start_new_session();
         }
-        // Observe an unpromoted once-seen word right before promoted "ilettim"
-        mem.observe_word("GizliProjeAdi", &unit_vec(384, 4), None, 1, false);
-        mem.observe_word("ilettim", &ctx, Some("GizliProjeAdi"), 1, false);
-        // Also observe promoted "EskiProje" right before "ilettim"
-        mem.observe_word("ilettim", &ctx, Some("EskiProje"), 1, false);
+        // Observe an unpromoted once-seen word right before promoted "ilettim".
+        mem.observe_word("GizliProjeAdi", None, 1, false);
+        mem.observe_word("ilettim", Some("GizliProjeAdi"), 1, false);
+        // Also observe promoted "EskiProje" right before "ilettim".
+        mem.observe_word("ilettim", Some("EskiProje"), 1, false);
 
         let bytes = mem.to_bytes().expect("serialize");
         assert!(
-            !bytes.windows(b"gizliprojeadi".len()).any(|w| w == b"gizliprojeadi"),
+            !bytes
+                .windows(b"gizliprojeadi".len())
+                .any(|w| w == b"gizliprojeadi"),
             "once-seen unpromoted word leaked into serialized prev_words!"
         );
         assert!(
@@ -1526,79 +1316,66 @@ mod tests {
             "promoted word should be present before forget"
         );
 
-        // Forget both words: neither may remain in any prev_words or serialized blob
+        // Forget both words: neither may remain in any prev_words or serialized blob.
         assert!(mem.forget_word("GizliProjeAdi"));
         assert!(mem.forget_word("EskiProje"));
         let bytes_after = mem.to_bytes().expect("serialize after forget");
-        assert!(!bytes_after.windows(b"gizliprojeadi".len()).any(|w| w == b"gizliprojeadi"));
-        assert!(!bytes_after.windows(b"eskiproje".len()).any(|w| w == b"eskiproje"));
+        assert!(
+            !bytes_after
+                .windows(b"gizliprojeadi".len())
+                .any(|w| w == b"gizliprojeadi")
+        );
+        assert!(
+            !bytes_after
+                .windows(b"eskiproje".len())
+                .any(|w| w == b"eskiproje")
+        );
     }
 
     #[test]
     fn full_2000_word_query_stays_fast() {
-        let make_v = |i: usize| {
-            let mut x: Vec<f32> = (0..384)
-                .map(|k| (((i * 7919 + k * 104729) % 1000) as f32 / 500.0) - 1.0)
-                .collect();
-            let n = x.iter().map(|a| a * a).sum::<f32>().sqrt();
-            for a in &mut x {
-                *a /= n;
+        let m = WordMemory::new();
+        for _s in 0..3 {
+            for i in 0..2000 {
+                let tag: String = (0..5)
+                    .map(|d| (b'a' + ((i / 10usize.pow(d)) % 10) as u8) as char)
+                    .collect();
+                let prev = if i % 200 == 0 {
+                    "rapor".to_string()
+                } else {
+                    format!("onceki{}", i % 200)
+                };
+                m.observe_word(&format!("kelime{tag}x"), Some(&prev), 1, false);
             }
-            x
-        };
-        for (label, mode) in [("lexical", MemoryMode::LexicalOnly), ("hybrid", MemoryMode::Hybrid)] {
-            let m = ContextualWordMemory::with_config(MemoryConfig {
-                mode,
-                ..MemoryConfig::default()
-            });
-            for s in 0..3 {
-                for i in 0..2000 {
-                    let tag: String = (0..5)
-                        .map(|d| (b'a' + ((i / 10usize.pow(d)) % 10) as u8) as char)
-                        .collect();
-                    let prev = if i % 200 == 0 {
-                        "rapor".to_string()
-                    } else {
-                        format!("onceki{}", i % 200)
-                    };
-                    m.observe_word(
-                        &format!("kelime{tag}x"),
-                        &make_v(i * 3 + s),
-                        Some(&prev),
-                        1,
-                        false,
-                    );
-                }
-                m.start_new_session();
-            }
-            let q = make_v(5);
-            // Warm index once
-            let _ = m.query(&q, 1, "", Some("rapor"), 16);
-            let mut next_ms: Vec<f64> = (0..200)
-                .map(|_| {
-                    let a = std::time::Instant::now();
-                    std::hint::black_box(m.query(&q, 1, "", Some("rapor"), 16));
-                    a.elapsed().as_secs_f64() * 1e3
-                })
-                .collect();
-            next_ms.sort_by(f64::total_cmp);
-            let mut pref_ms: Vec<f64> = (0..200)
-                .map(|_| {
-                    let a = std::time::Instant::now();
-                    std::hint::black_box(m.query(&q, 1, "kel", Some("rapor"), 16));
-                    a.elapsed().as_secs_f64() * 1e3
-                })
-                .collect();
-            pref_ms.sort_by(f64::total_cmp);
-            eprintln!(
-                "FULL_2000({label}) promoted={} next_p50={:.3}ms next_p95={:.3}ms pref_p50={:.3}ms pref_p95={:.3}ms",
-                m.snapshot(|_| false).promoted_count,
-                next_ms[100],
-                next_ms[190],
-                pref_ms[100],
-                pref_ms[190]
-            );
-            assert!(pref_ms[100] < 1.0, "{label} prefix P50 too slow: {:.3}ms", pref_ms[100]);
+            m.start_new_session();
         }
+        // Warm index once.
+        let _ = m.query(1, "", Some("rapor"), 16);
+        let mut next_ms: Vec<f64> = (0..200)
+            .map(|_| {
+                let a = std::time::Instant::now();
+                std::hint::black_box(m.query(1, "", Some("rapor"), 16));
+                a.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        next_ms.sort_by(f64::total_cmp);
+        let mut pref_ms: Vec<f64> = (0..200)
+            .map(|_| {
+                let a = std::time::Instant::now();
+                std::hint::black_box(m.query(1, "kel", Some("rapor"), 16));
+                a.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        pref_ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "FULL_2000 promoted={} next_p50={:.3}ms next_p95={:.3}ms pref_p50={:.3}ms pref_p95={:.3}ms",
+            m.snapshot(|_| false).promoted_count,
+            next_ms[100],
+            next_ms[190],
+            pref_ms[100],
+            pref_ms[190]
+        );
+        assert!(pref_ms[100] < 0.5, "prefix P50 too slow: {:.3}ms", pref_ms[100]);
+        assert!(next_ms[100] < 0.5, "next-word P50 too slow: {:.3}ms", next_ms[100]);
     }
 }
