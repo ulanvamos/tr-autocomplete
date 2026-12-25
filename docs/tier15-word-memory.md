@@ -8,6 +8,9 @@ Bu not, [memory.rs](../crates/tier15-lm/src/memory.rs) (`query_next_word`, `quer
 - **İki katmanlı yaşam döngüsü:**
   - *Oturum içi RAM katmanı:* Yazım hatalarının önerilmemesi için en az 4 tekrar ve dar önek koşullarıyla yalnızca aktif oturumda çalışır; diske düz metin yazılmaz.
   - *Kalıcı katman:* En az 3 farklı oturumda görülen (veya kullanıcının elle eklediği) kelimeler DPAPI ile şifreli `tier15_word_memory.dat` dosyasına yazılır. Kalıcılaşmamış kelimelerin oturum takibi yalnızca şifreli blob içindeki tuzlu 128-bit SHA-256 hash'leriyle yapılır. Kalıcı kelimelerin `prev_words` listesi kaydedilirken yalnızca kendisi de kalıcı olan önceki kelimeler korunur.
+- **Öğrenme boşluğu bekler:** Tuşlar kelimeyi her işarette böldüğü için `ayse@ornek.com` ya da `Zumrut#2026` parça parça zararsız görünür. Bu yüzden iki boşluk arasındaki bütün parça tek seferde süzülür ([learnable.rs](../crates/style-profile/src/learnable.rs)); reddedilirse hiçbir parçası kelime, önceki kelime, ikili, üçlü ya da hash olarak girmez. Kabul edilen öneriler de aynı kapıdan geçer.
+- **Bozuk ya da kilitli dosya:** Üzerine yazılmaz. Ekleme ve unutma hata döndürür, sayfa sıfırlamayı önerir ([word_memory.rs](../crates/daemon/src/word_memory.rs)).
+- **Kabul reddi azaltır:** Her kabul bir reddi siler; sık reddedilen kelime yeniden önerilebilir.
 
 ## Eşik Tablosu ve Seçim Verileri
 
@@ -37,7 +40,7 @@ Tüm eşikler yalnızca `data/dev` (boş başlangıç ve 1.351 kalıcı kelimeli
 
 | Koşul / Eşik | Görevi | Seçim verisi ve etkisi |
 |---|---|---|
-| `prev_index` yalnızca kalıcı/elle ekli ve `hits >= 2` | Dolu hafızada tekil tesadüfi ikililerin alakasız cümlelerde ateşlenmesini önler ve sorguyu `O(k)` yapar (2.000 kelimede `P50 0.005 ms`). | `ev/` dolu hafıza (`LLM Top1 9.0% -> 9.3%`, `Blend Top1 8.7% -> 8.9%`). |
+| `followers` dizini yalnızca kalıcı/elle ekli ve `hits >= 2` | Dolu hafızada tekil tesadüfi ikililerin alakasız cümlelerde ateşlenmesini önler ve sorguyu `O(k)` yapar (2.000 kelimede `P50 0.005 ms`). | `ev/` dolu hafıza (`LLM Top1 9.0% -> 9.3%`, `Blend Top1 8.7% -> 8.9%`). |
 | `MIN_BIGRAM_SCORE = 0.62`, `SOFTMAX_TEMPERATURE = 0.08`, `max_lambda_promoted = 0.36` | İkili tekrar sayısı arttıkça `(1 - lambda) * LM + lambda * memory` harmanlama ağırlığını kademeli artırır (`ev = count / (count + 1.5)`). | `ev/` + `personal_tune.txt`. |
 | Yoğunlaşma kapısı `conc = ((top.prob - 0.25) / 0.45).clamp(0, 1)` | Aynı önceki kelimeden sonra çok sayıda farklı kelime geliyorsa (düşük `top.prob`), `lambda`'yı sıfıra yaklaştırarak belirsiz ikilileri bastırır. | `ev/` dolu hafıza (`Top1NW` düşüşünü engeller). |
 
