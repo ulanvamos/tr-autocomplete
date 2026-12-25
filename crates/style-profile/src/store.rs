@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_types::{
@@ -23,6 +24,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, warn};
 
+use crate::background::BackgroundWrite;
 use crate::{dpapi, pii};
 
 /// Minimum number of distinct sessions a token or n-gram must appear in before promotion.
@@ -428,14 +430,15 @@ struct ExportedTrigram {
 /// Uses fast in-memory `HashMap` lookups for sub-0.1ms `score_boost` reranking and
 /// DPAPI-encrypted `redb` storage for durable local persistence.
 pub struct LocalStyleProfile {
-    db: Option<Database>,
+    db: Option<Arc<Database>>,
     current_session: u64,
     staging_salt: [u8; 16],
     staging: VolatileStaging,
     staging_uni_hashes: HashMap<[u8; 16], CompactStagingEntry>,
     staging_ngram_hashes: HashMap<[u8; 16], CompactStagingEntry>,
     promoted: PromotedData,
-    dirty: AtomicBool,
+    dirty: Arc<AtomicBool>,
+    background: BackgroundWrite,
 }
 
 impl LocalStyleProfile {
@@ -482,7 +485,7 @@ impl LocalStyleProfile {
                 profile.staging_uni_hashes = p.staging_uni_hashes;
                 profile.staging_ngram_hashes = p.staging_ngram_hashes;
             }
-            profile.dirty = AtomicBool::new(dropped || respelled || combined);
+            profile.dirty = Arc::new(AtomicBool::new(dropped || respelled || combined));
             debug!(
                 unigrams = profile.promoted.unigrams.len(),
                 bigrams = profile.promoted.bigrams.len(),
@@ -492,7 +495,7 @@ impl LocalStyleProfile {
                 "loaded encrypted style profile"
             );
         }
-        profile.db = Some(db);
+        profile.db = Some(Arc::new(db));
         Ok(profile)
     }
 
@@ -506,7 +509,8 @@ impl LocalStyleProfile {
             staging_uni_hashes: HashMap::new(),
             staging_ngram_hashes: HashMap::new(),
             promoted: PromotedData::default(),
-            dirty: AtomicBool::new(false),
+            dirty: Arc::default(),
+            background: BackgroundWrite::default(),
         })
     }
 
@@ -518,35 +522,8 @@ impl LocalStyleProfile {
             return Ok(());
         };
 
-        let profile = encrypted(&PersistedProfileRef {
-            schema_version: PROFILE_SCHEMA_VERSION,
-            current_session: self.current_session,
-            promoted: &self.promoted,
-        })?;
-        let pending = encrypted(&PersistedPendingRef {
-            current_session: self.current_session,
-            staging_salt: self.staging_salt,
-            staging_uni_hashes: &self.staging_uni_hashes,
-            staging_ngram_hashes: &self.staging_ngram_hashes,
-        })?;
-
-        let write_txn = db
-            .begin_write()
-            .map_err(|e| StyleProfileError::Database(format!("begin write failed: {e}")))?;
-        {
-            let mut table = write_txn
-                .open_table(PROFILE_TABLE)
-                .map_err(|e| StyleProfileError::Database(format!("open table failed: {e}")))?;
-            for (key, blob) in [(KEY_PROFILE_BLOB, &profile), (KEY_PENDING_BLOB, &pending)] {
-                table
-                    .insert(key, blob.as_slice())
-                    .map_err(|e| StyleProfileError::Database(format!("insert blob failed: {e}")))?;
-            }
-        }
-        write_txn
-            .commit()
-            .map_err(|e| StyleProfileError::Database(format!("commit flush failed: {e}")))?;
-
+        self.background.wait();
+        write_records(db, &self.serialized()?)?;
         self.dirty.store(false, Ordering::Relaxed);
         debug!(
             unigrams = self.promoted.unigrams.len(),
@@ -557,8 +534,51 @@ impl LocalStyleProfile {
         Ok(())
     }
 
+    /// Like [`Self::flush_if_dirty`], but only copies the data now and leaves encrypting and
+    /// writing to another thread. If that fails, the next call tries again.
+    pub fn flush_in_background(&self) -> Result<(), CoreError> {
+        let Some(db) = self.db.as_ref().filter(|_| self.dirty.load(Ordering::Acquire)) else {
+            return Ok(());
+        };
+        if self.background.is_busy() {
+            return Ok(());
+        }
+        let records = self.serialized()?;
+        self.dirty.store(false, Ordering::Release);
+        let (db, dirty) = (Arc::clone(db), Arc::clone(&self.dirty));
+        let started = self.background.start(move || {
+            if let Err(err) = write_records(&db, &records) {
+                warn!(error = %err, "style profile could not be saved; trying again later");
+                dirty.store(true, Ordering::Release);
+            }
+        });
+        if !started {
+            self.dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    /// The profile and what is pending, not yet encrypted.
+    fn serialized(&self) -> Result<Records, CoreError> {
+        Ok(Records {
+            profile: encoded(&PersistedProfileRef {
+                schema_version: PROFILE_SCHEMA_VERSION,
+                current_session: self.current_session,
+                promoted: &self.promoted,
+            })?,
+            pending: encoded(&PersistedPendingRef {
+                current_session: self.current_session,
+                staging_salt: self.staging_salt,
+                staging_uni_hashes: &self.staging_uni_hashes,
+                staging_ngram_hashes: &self.staging_ngram_hashes,
+            })?,
+        })
+    }
+
     /// Flushes to disk only when promoted data has changed since the last flush.
     pub fn flush_if_dirty(&self) -> Result<(), CoreError> {
+        // A failed write in the background makes it dirty again.
+        self.background.wait();
         if self.dirty.load(Ordering::Acquire) {
             self.flush()
         } else {
@@ -723,6 +743,7 @@ impl LocalStyleProfile {
 
 impl Drop for LocalStyleProfile {
     fn drop(&mut self) {
+        self.background.wait();
         if self.db.is_some() && self.dirty.load(Ordering::Relaxed) {
             if let Err(err) = self.flush() {
                 warn!(error = %err, "failed to flush style profile on drop");
@@ -1140,6 +1161,9 @@ impl StyleProfileStore for LocalStyleProfile {
     }
 
     fn reset(&mut self) -> Result<(), CoreError> {
+        self.background.wait();
+        // If the file cannot be changed now, the next flush writes the empty profile over it.
+        self.dirty.store(true, Ordering::Relaxed);
         self.staging.clear();
         self.staging_uni_hashes.clear();
         self.staging_ngram_hashes.clear();
@@ -1389,10 +1413,38 @@ fn prune_staging_hashes(map: &mut HashMap<[u8; 16], CompactStagingEntry>, max_le
     }
 }
 
-fn encrypted<T: Serialize>(payload: &T) -> Result<Vec<u8>, CoreError> {
-    let bytes = bincode::serialize(payload)
-        .map_err(|e| StyleProfileError::Serialization(format!("bincode serialize failed: {e}")))?;
-    dpapi::protect(&bytes)
+/// Both records before encryption.
+struct Records {
+    profile: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+fn encoded<T: Serialize>(payload: &T) -> Result<Vec<u8>, CoreError> {
+    bincode::serialize(payload).map_err(|e| {
+        StyleProfileError::Serialization(format!("bincode serialize failed: {e}")).into()
+    })
+}
+
+/// Encrypts both records and writes them at once.
+fn write_records(db: &Database, records: &Records) -> Result<(), CoreError> {
+    let profile = dpapi::protect(&records.profile)?;
+    let pending = dpapi::protect(&records.pending)?;
+    let write_txn = db
+        .begin_write()
+        .map_err(|e| StyleProfileError::Database(format!("begin write failed: {e}")))?;
+    {
+        let mut table = write_txn
+            .open_table(PROFILE_TABLE)
+            .map_err(|e| StyleProfileError::Database(format!("open table failed: {e}")))?;
+        for (key, blob) in [(KEY_PROFILE_BLOB, &profile), (KEY_PENDING_BLOB, &pending)] {
+            table
+                .insert(key, blob.as_slice())
+                .map_err(|e| StyleProfileError::Database(format!("insert blob failed: {e}")))?;
+        }
+    }
+    write_txn
+        .commit()
+        .map_err(|e| StyleProfileError::Database(format!("commit flush failed: {e}")).into())
 }
 
 fn decoded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, CoreError> {
@@ -1906,7 +1958,7 @@ mod tests {
     fn put_record<T: Serialize>(path: &Path, key: &str, payload: &T) {
         let db = Database::create(path).unwrap();
         let write = db.begin_write().unwrap();
-        let blob = encrypted(payload).unwrap();
+        let blob = dpapi::protect(&encoded(payload).unwrap()).unwrap();
         write.open_table(PROFILE_TABLE).unwrap().insert(key, blob.as_slice()).unwrap();
         write.commit().unwrap();
     }
@@ -2125,5 +2177,35 @@ mod tests {
             p.record_accepted(APP, &prev, "için");
         }
         assert_eq!(p.score_boost(APP, &prev, "için"), 0.0);
+    }
+
+    #[test]
+    fn a_write_in_the_background_is_not_lost_and_never_overtakes_a_reset() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("p.redb");
+        let mut profile = LocalStyleProfile::open(&path).unwrap();
+        profile.promoted = promoted_word("merhaba");
+        profile.dirty.store(true, Ordering::Relaxed);
+        profile.flush_in_background().unwrap();
+        // Closed at once, with something new since the copy was made.
+        profile.record_word(APP, &[], "merhaba");
+        drop(profile);
+        let mut profile = LocalStyleProfile::open(&path).unwrap();
+        assert_eq!(profile.promoted.unigrams[&UnigramKey((APP, "merhaba".into()))].count, 6);
+
+        profile.record_word(APP, &[], "merhaba");
+        profile.flush_in_background().unwrap();
+        profile.reset().unwrap();
+        drop(profile);
+        assert_eq!(record(&path, KEY_PROFILE_BLOB), None);
+
+        let mut profile = LocalStyleProfile::open(&path).unwrap();
+        profile.promoted = promoted_word("merhaba");
+        profile.dirty.store(true, Ordering::Relaxed);
+        profile.flush_in_background().unwrap();
+        assert!(profile.forget_word("merhaba"));
+        profile.flush_if_dirty().unwrap();
+        drop(profile);
+        assert_eq!(LocalStyleProfile::open(&path).unwrap().promoted_counts(), (0, 0, 0));
     }
 }

@@ -1,11 +1,13 @@
 //! The file and the export of the word memory of the built-in model.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use core_types::AppCategory;
 use semantic_llm::BuiltinProvider;
+use style_profile::BackgroundWrite;
 use tracing::warn;
 
 use crate::secure_file::{self, ReadError, Stored};
@@ -26,6 +28,7 @@ enum Problem {
 pub struct WordMemoryFile {
     path: PathBuf,
     problem: Option<Problem>,
+    background: BackgroundWrite,
 }
 
 impl WordMemoryFile {
@@ -57,7 +60,7 @@ impl WordMemoryFile {
                 })
             }
         };
-        Self { path, problem }
+        Self { path, problem, background: BackgroundWrite::default() }
     }
 
     /// What the user should know and do if the file cannot be used.
@@ -78,11 +81,34 @@ impl WordMemoryFile {
 
     /// Writes what has changed. Does nothing while the file cannot be used.
     pub fn save(&self, model: &BuiltinProvider) -> Result<(), String> {
+        // A failed write in the background makes the memory dirty again.
+        self.background.wait();
         if self.problem.is_some() || !model.is_memory_dirty() {
             return Ok(());
         }
         secure_file::write_encrypted(&self.path, &model.export_memory_bytes()?)?;
         model.mark_memory_clean();
+        Ok(())
+    }
+
+    /// Like [`Self::save`], but only copies the words now and leaves encrypting and writing to
+    /// another thread. If that fails, the next call tries again.
+    pub fn save_in_background(&self, model: &Arc<BuiltinProvider>) -> Result<(), String> {
+        if self.problem.is_some() || !model.is_memory_dirty() || self.background.is_busy() {
+            return Ok(());
+        }
+        let bytes = model.export_memory_bytes()?;
+        model.mark_memory_clean();
+        let (path, saved) = (self.path.clone(), Arc::clone(model));
+        let started = self.background.start(move || {
+            if let Err(err) = secure_file::write_encrypted(&path, &bytes) {
+                warn!(error = %err, "Word memory could not be saved; trying again later");
+                saved.mark_memory_dirty();
+            }
+        });
+        if !started {
+            model.mark_memory_dirty();
+        }
         Ok(())
     }
 
@@ -102,6 +128,7 @@ impl WordMemoryFile {
 
     /// Deletes the file and any copies of it, after which it can be used again.
     pub fn delete(&mut self) -> Result<(), String> {
+        self.background.wait();
         Self::delete_at(&self.path)?;
         self.problem = None;
         Ok(())
@@ -245,5 +272,35 @@ mod tests {
         });
         assert_eq!(WordMemoryFile::open(&path, &model()).problem(), None);
         release.join().unwrap();
+    }
+
+    #[test]
+    fn a_write_in_the_background_is_not_lost_and_never_overtakes_a_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("words.dat");
+        let first = Arc::new(model());
+        let mut file = WordMemoryFile::open(&path, &first);
+        first.pin_word("PoyrazAPI", AppCategory::General).unwrap();
+        file.save_in_background(&first).unwrap();
+        first.pin_word("VadiDB", AppCategory::General).unwrap();
+        file.save(&first).unwrap();
+        let second = model();
+        let _ = WordMemoryFile::open(&path, &second);
+        assert_eq!(second.memory_snapshot().promoted_count, 2);
+
+        first.pin_word("Karsuna", AppCategory::General).unwrap();
+        file.save_in_background(&first).unwrap();
+        file.delete().unwrap();
+        assert!(!path.exists());
+
+        // A folder in place of the file: writing fails and is tried again.
+        fs::create_dir(&path).unwrap();
+        first.mark_memory_dirty();
+        file.save_in_background(&first).unwrap();
+        file.background.wait();
+        assert!(first.is_memory_dirty());
+        fs::remove_dir(&path).unwrap();
+        file.save(&first).unwrap();
+        assert!(path.exists());
     }
 }

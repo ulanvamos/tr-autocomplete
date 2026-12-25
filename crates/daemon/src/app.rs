@@ -1708,11 +1708,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
 
         if last_memory_flush.elapsed() >= MEMORY_FLUSH_INTERVAL {
             last_memory_flush = Instant::now();
-            if let Err(err) = controller.style().flush_if_dirty() {
+            if let Err(err) = controller.style().flush_in_background() {
                 warn!(error = %err, "Failed periodic flush of style profile");
             }
             if let (Some(model), Some(file)) = (controller.builtin_provider(), &word_file) {
-                if let Err(err) = file.save(model) {
+                if let Err(err) = file.save_in_background(model) {
                     warn!(error = %err, "Failed periodic flush of Tier-1.5 word memory");
                 }
             }

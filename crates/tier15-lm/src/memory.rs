@@ -339,6 +339,11 @@ impl WordMemory {
         self.dirty.store(false, Ordering::Release);
     }
 
+    /// For a caller that marked the memory clean but could not save it after all.
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+    }
+
     pub fn current_session(&self) -> u64 {
         self.state.read().map_or(1, |s| s.current_session)
     }

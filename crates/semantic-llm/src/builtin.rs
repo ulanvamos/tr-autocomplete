@@ -178,6 +178,10 @@ impl BuiltinProvider {
         self.shared.memory.mark_clean();
     }
 
+    pub fn mark_memory_dirty(&self) {
+        self.shared.memory.mark_dirty();
+    }
+
     pub fn start_new_memory_session(&self) {
         self.shared.memory.start_new_session();
     }
