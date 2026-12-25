@@ -135,6 +135,7 @@ pub struct KumruSemanticProvider {
     mode: Arc<AtomicU8>,
     power_probe: Arc<dyn PowerProbe>,
     generation_id: Arc<AtomicU64>,
+    answered_generation: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
     restart_count: Arc<AtomicU32>,
     shortlist_cache: Arc<Mutex<CachedShortlist>>,
@@ -200,6 +201,7 @@ impl KumruSemanticProvider {
 
         let mode = Arc::new(AtomicU8::new(config.mode as u8));
         let generation_id = Arc::new(AtomicU64::new(0));
+        let answered_generation = Arc::new(AtomicU64::new(0));
         let healthy = Arc::new(AtomicBool::new(false));
         let restart_count = Arc::new(AtomicU32::new(0));
         let shortlist_cache = Arc::new(Mutex::new(CachedShortlist::default()));
@@ -209,6 +211,7 @@ impl KumruSemanticProvider {
         let worker_mode = Arc::clone(&mode);
         let worker_power = Arc::clone(&power_probe);
         let worker_gen = Arc::clone(&generation_id);
+        let worker_answered = Arc::clone(&answered_generation);
         let worker_healthy = Arc::clone(&healthy);
         let worker_restarts = Arc::clone(&restart_count);
         let worker_cache = Arc::clone(&shortlist_cache);
@@ -223,6 +226,7 @@ impl KumruSemanticProvider {
                     worker_mode,
                     worker_power,
                     worker_gen,
+                    worker_answered,
                     worker_healthy,
                     worker_restarts,
                     worker_cache,
@@ -241,6 +245,7 @@ impl KumruSemanticProvider {
             mode,
             power_probe,
             generation_id,
+            answered_generation,
             healthy,
             restart_count,
             shortlist_cache,
@@ -317,6 +322,13 @@ impl KumruSemanticProvider {
     #[inline]
     pub fn current_generation_id(&self) -> u64 {
         self.generation_id.load(Ordering::Acquire)
+    }
+
+    /// Returns the newest `generation_id` the worker is done with, whether it produced suggestions,
+    /// none at all, or timed out.
+    #[inline]
+    pub fn answered_generation_id(&self) -> u64 {
+        self.answered_generation.load(Ordering::Acquire)
     }
 
     /// Returns a clone of the non-blocking result receiver channel.
@@ -517,6 +529,7 @@ fn run_worker_loop(
     mode: Arc<AtomicU8>,
     power_probe: Arc<dyn PowerProbe>,
     generation_id: Arc<AtomicU64>,
+    answered_generation: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
     restart_count: Arc<AtomicU32>,
     shortlist_cache: Arc<Mutex<CachedShortlist>>,
@@ -525,8 +538,11 @@ fn run_worker_loop(
     res_tx: Sender<SemanticPredictionResult>,
 ) {
     let idle_tick = Duration::from_millis(250);
+    let mut taken_generation = 0u64;
 
     loop {
+        // Every way of finishing a request leads back here.
+        answered_generation.store(taken_generation, Ordering::Release);
         let first_cmd = match cmd_rx.recv_timeout(idle_tick) {
             Ok(cmd) => Some(cmd),
             Err(RecvTimeoutError::Timeout) => None,
@@ -560,6 +576,10 @@ fn run_worker_loop(
                     break;
                 }
             }
+        }
+
+        if let Some(req) = &latest_predict {
+            taken_generation = req.generation_id;
         }
 
         if should_shutdown {

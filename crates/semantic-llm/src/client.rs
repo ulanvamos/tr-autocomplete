@@ -373,7 +373,10 @@ fn confident_continuation(resp: &CompletionResponse) -> Vec<String> {
         while pos < text.len() && !text[pos].0.is_whitespace() {
             pos += 1;
         }
-        if start == pos || (pos == text.len() && resp.stop_type != "eos") {
+        // At the very end the word is only complete if the model itself stopped there, by ending the
+        // text ("eos") or by reaching a stop string such as a line break ("word").
+        let finished = matches!(resp.stop_type.as_str(), "eos" | "word");
+        if start == pos || (pos == text.len() && !finished) {
             break;
         }
         let raw: String = text[start..pos].iter().map(|(c, _)| *c).collect();
@@ -875,6 +878,10 @@ mod tests {
 
         let unsure = resp(&[(" arz", 0.6), (" ederim", 0.2), (" size", 0.9)], "limit");
         assert_eq!(top(&unsure), "arz");
+
+        // A stop string such as a line break also ends the last word.
+        let stopped = resp(&[(" arz", 0.6), (" ederim", 0.95)], "word");
+        assert_eq!(top(&stopped), "arz ederim");
 
         // One token spanning two words still has to be probable enough.
         let spanning = resp(&[(" arz ederim", 0.3)], "eos");

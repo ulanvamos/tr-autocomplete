@@ -390,10 +390,18 @@ fn spawn_hidden(cmd: &mut Command) -> std::io::Result<Child> {
 
 /// Computes the lowercase hex SHA-256 of a file.
 pub fn sha256_file(path: &Path) -> Result<String, String> {
+    sha256_file_cancellable(path, &AtomicBool::new(false)).map(Option::unwrap_or_default)
+}
+
+/// Like [`sha256_file`], but returns `Ok(None)` soon after `cancel` is set.
+pub fn sha256_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<Option<String>, String> {
     let mut file = fs::File::open(path).map_err(|e| format!("Dosya açılamadı: {e}"))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         let n = file
             .read(&mut buf)
             .map_err(|e| format!("Dosya okunamadı: {e}"))?;
@@ -402,7 +410,9 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(Some(
+        hasher.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+    ))
 }
 
 #[cfg(test)]

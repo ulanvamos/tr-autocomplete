@@ -409,6 +409,34 @@ mod tests {
     }
 
     #[test]
+    fn answered_generation_advances_even_without_suggestions() {
+        let server = FakeLlamaServer::spawn(|path, _body| {
+            let body = if path == "/health" {
+                r#"{"status":"ok"}"#
+            } else {
+                r#"{"content":"","completion_probabilities":[]}"#
+            };
+            (200, body.to_string(), Duration::ZERO)
+        });
+        let provider = KumruSemanticProvider::with_endpoint_and_power(
+            "127.0.0.1",
+            server.port,
+            KumruConfig::default(),
+            Arc::new(SystemPowerProbe::with_override(
+                PowerOverride::ForceAcOnline,
+            )),
+        );
+        let state = InputState::from_text("Çok teşekkür ");
+        let generation = provider.request_prediction(&state).expect("request sent");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while provider.answered_generation_id() < generation {
+            assert!(std::time::Instant::now() < deadline, "never answered");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(provider.poll_latest_result(&state).unwrap().shortlist.is_empty());
+    }
+
+    #[test]
     fn hard_timeout_drops_slow_server_responses() {
         let server = FakeLlamaServer::spawn(|path, _body| {
             if path == "/health" {

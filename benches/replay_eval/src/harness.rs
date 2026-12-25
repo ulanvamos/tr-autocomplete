@@ -11,7 +11,7 @@ use core_types::{
     Suggestion, SuggestionEngine,
 };
 
-use semantic_llm::{build_prompt_context, KumruSemanticProvider, DEFAULT_PROMPT_WINDOW_WORDS};
+use semantic_llm::KumruSemanticProvider;
 
 use crate::config::DaemonConfig;
 use crate::controller::DaemonController;
@@ -291,18 +291,11 @@ fn wait_for_llm<E: SuggestionEngine, S: StyleProfileStore>(
     ts_ms: u64,
 ) {
     let Some(llm) = llm else { return };
-    let mut state = controller.input_state().clone();
-    if !state.current_word().is_empty() {
-        state.push_char(' ');
-    }
-    let Some(ctx) = build_prompt_context(&state, DEFAULT_PROMPT_WINDOW_WORDS) else {
-        return;
-    };
+    let requested = llm.current_generation_id();
     let deadline = Instant::now() + LLM_WAIT;
-    while Instant::now() < deadline && llm.cached_shortlist_for(&ctx.context_key).is_empty() {
+    while Instant::now() < deadline && llm.answered_generation_id() < requested {
         std::thread::sleep(Duration::from_millis(1));
     }
-    std::thread::sleep(Duration::from_millis(2));
     controller.tick(ts_ms);
 }
 

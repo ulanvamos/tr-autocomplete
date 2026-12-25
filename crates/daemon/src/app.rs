@@ -1270,6 +1270,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             ui_dirty = true;
         }
 
+        // On every pass, so activity is counted on the day it happened even around midnight or when
+        // the dashboard could not start.
+        usage.absorb(&metrics, local_day());
+        usage.save_if_due();
+
         // Activate newly installed or selected models without a restart.
         if reload_pending && last_reload_check.elapsed() >= MODEL_RELOAD_INTERVAL {
             last_reload_check = Instant::now();
@@ -1291,9 +1296,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                 }
                 let mode = parse_semantic_mode_key(&user_settings.semantic_mode)
                     .unwrap_or(SemanticMode::Auto);
-                if matches!(mode, SemanticMode::Auto | SemanticMode::On)
-                    && resolved_llm_model.is_file()
-                {
+                let local_ready = matches!(mode, SemanticMode::Auto | SemanticMode::On)
+                    && resolved_llm_model.is_file();
+                // An idle provider (engine switched off) is replaced too: it would otherwise come
+                // back later with the old model and a note search that has been shut down.
+                if local_ready || controller.kumru_provider().is_some() {
                     // Free the old model's memory before the new one loads.
                     if let Some(old) = controller.kumru_provider() {
                         old.shutdown();
@@ -1304,7 +1311,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         provider.set_rag_engine(Arc::clone(rag));
                     }
                     controller = controller.with_kumru_provider(provider);
-                    active_model_display = friendly_model_label(&resolved_llm_model);
+                    active_model_display = if local_ready {
+                        friendly_model_label(&resolved_llm_model)
+                    } else {
+                        "Tier-1".to_string()
+                    };
                     tray.set_semantic_backend_label(&active_model_display);
                     tray.set_semantic_enabled(controller.is_semantic_enabled());
                     info!(model = %resolved_llm_model.display(), "Local model activated without restart");
@@ -1324,8 +1335,6 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
 
         if let Some(ref srv) = dashboard_server {
             if ui_dirty || last_dashboard_sync.elapsed() >= Duration::from_millis(300) {
-                usage.absorb(&metrics, local_day());
-                usage.save_if_due();
                 srv.update_state(build_dashboard_snapshot(
                     &controller,
                     dock_visible,

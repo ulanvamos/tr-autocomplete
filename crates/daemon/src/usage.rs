@@ -92,7 +92,8 @@ impl UsageStore {
         }
     }
 
-    /// Adds everything that happened in this session since the previous call.
+    /// Adds everything that happened in this session since the previous call to `today`. Call it
+    /// right after activity, not only when saving, so nothing lands on the wrong day.
     pub fn absorb(&mut self, m: &SessionMetrics, today: i64) {
         let now = Counters {
             shown: m.suggestions_shown,
@@ -201,7 +202,8 @@ impl UsageStore {
     }
 }
 
-/// Local calendar day as days since 1970-01-01.
+/// Local calendar day as days since 1970-01-01. The app only runs on Windows; other targets, which
+/// exist so the crate compiles there, use the UTC day.
 #[must_use]
 pub fn local_day() -> i64 {
     #[cfg(windows)]

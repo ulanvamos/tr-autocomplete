@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::runtime::{sha256_file, RuntimeManager, RuntimeStatus};
+use crate::runtime::{sha256_file_cancellable, RuntimeManager, RuntimeStatus};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -266,13 +266,16 @@ impl ModelManager {
                 .is_ok_and(|d| d.values().any(|st| st.active))
     }
 
-    /// Marks the pending selections as running after a live reload.
+    /// Records the models started by a live reload. A selection made while the reload was running
+    /// stays pending until it is loaded itself.
     pub fn mark_reloaded(&self, llm: &Path, rag: &Path) {
         self.set_active_llm_file(llm.to_string_lossy().into_owned());
         self.set_active_rag_file(rag.to_string_lossy().into_owned());
-        for pending in [&self.pending_llm_file, &self.pending_rag_file] {
+        for (pending, loaded) in [(&self.pending_llm_file, llm), (&self.pending_rag_file, rag)] {
             if let Ok(mut g) = pending.lock() {
-                *g = None;
+                if g.as_deref().is_some_and(|p| self.llm_dir.join(p) == loaded) {
+                    *g = None;
+                }
             }
         }
     }
@@ -649,6 +652,37 @@ impl ModelManager {
         let spawn_res = thread::Builder::new()
             .name(format!("trflow-dl-{}", spec.id))
             .spawn(move || {
+                let finish = || {
+                    let published = publish_download(
+                        &part_path,
+                        &final_path,
+                        expected_bytes,
+                        expected_sha256.as_deref(),
+                        &worker_artifact_lock,
+                        &cancel_flag,
+                    );
+                    match published {
+                        Ok(done) => {
+                            info!(model = %model_id, done, "Model download finished");
+                            if let Ok(mut g) = downloads.lock() {
+                                g.remove(&model_id);
+                            }
+                        }
+                        Err(msg) => {
+                            warn!(model = %model_id, "{msg}");
+                            set_dl_error(&downloads, &model_id, msg);
+                        }
+                    }
+                };
+
+                // Cancelled while the finished file was being checked: only the check is left.
+                if expected_bytes > 0
+                    && fs::metadata(&part_path).is_ok_and(|m| m.len() == expected_bytes)
+                {
+                    finish();
+                    return;
+                }
+
                 info!(model = %model_id, url = %url, "Starting background GGUF download");
                 let mut cmd = Command::new("curl.exe");
                 cmd.args([
@@ -720,67 +754,7 @@ impl ModelManager {
                     match child.try_wait() {
                         Ok(Some(status)) => {
                             if status.success() {
-                                let _publish_guard = worker_artifact_lock
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if cancel_flag.load(Ordering::Acquire) {
-                                    if let Ok(mut g) = downloads.lock() {
-                                        g.remove(&model_id);
-                                    }
-                                    info!(model = %model_id, "Model download cancelled before publish");
-                                    return;
-                                }
-                                match fs::metadata(&part_path) {
-                                    Ok(meta) if canonical_size_valid(meta.len(), expected_bytes) => {
-                                        if let Err(msg) =
-                                            verify_model_checksum(&part_path, expected_sha256.as_deref())
-                                        {
-                                            warn!(model = %model_id, "{msg}");
-                                            let _ = fs::remove_file(&part_path);
-                                            set_dl_error(&downloads, &model_id, msg);
-                                            return;
-                                        }
-                                        if let Err(e) = remove_file_ignoring_not_found(&final_path) {
-                                            set_dl_error(
-                                                &downloads,
-                                                &model_id,
-                                                format!("Eski model dosyası kaldırılamadı: {e}"),
-                                            );
-                                            return;
-                                        }
-                                        match fs::rename(&part_path, &final_path) {
-                                            Ok(()) => {
-                                                info!(model = %model_id, path = %final_path.display(), "Model download completed");
-                                                if let Ok(mut g) = downloads.lock() {
-                                                    g.remove(&model_id);
-                                                }
-                                            }
-                                            Err(e) => {
-                                                set_dl_error(
-                                                    &downloads,
-                                                    &model_id,
-                                                    format!("Dosya taşınamadı: {e}"),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    Ok(meta) => {
-                                        let msg = format!(
-                                            "İndirilen dosya boyutu beklenenle uyuşmuyor ({} / {} bayt). Dosya bozuk veya eksik olabilir.",
-                                            meta.len(),
-                                            expected_bytes
-                                        );
-                                        warn!(model = %model_id, "{msg}");
-                                        set_dl_error(&downloads, &model_id, msg);
-                                    }
-                                    Err(e) => {
-                                        set_dl_error(
-                                            &downloads,
-                                            &model_id,
-                                            format!("İndirilen geçici dosya okunamadı: {e}"),
-                                        );
-                                    }
-                                }
+                                finish();
                             } else {
                                 let msg = format!(
                                     "İndirme başarısız (kod {:?}). İnternet bağlantını kontrol edip tekrar dene.",
@@ -1000,16 +974,46 @@ fn alias_size_valid(actual_bytes: u64, expected_bytes: u64) -> bool {
     }
 }
 
-/// Verifies a finished download against the catalog checksum (skipped when the catalog has none).
-fn verify_model_checksum(path: &Path, expected: Option<&str>) -> Result<(), String> {
-    let Some(expected) = expected else {
-        return Ok(());
-    };
-    if sha256_file(path)?.eq_ignore_ascii_case(expected.trim()) {
-        Ok(())
-    } else {
-        Err("İndirilen model doğrulanamadı (SHA-256 uyuşmuyor). Dosya silindi, tekrar dene.".to_string())
+/// Checks a finished download and moves it into place. Returns `Ok(false)` if it was cancelled, in
+/// which case the partial file is kept. The checksum of a multi-gigabyte file takes a while, so it
+/// is computed before taking the artifact lock and stops when the download is cancelled.
+fn publish_download(
+    part_path: &Path,
+    final_path: &Path,
+    expected_bytes: u64,
+    expected_sha256: Option<&str>,
+    artifact_lock: &Mutex<()>,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    let actual_bytes = fs::metadata(part_path)
+        .map_err(|e| format!("İndirilen geçici dosya okunamadı: {e}"))?
+        .len();
+    if !canonical_size_valid(actual_bytes, expected_bytes) {
+        return Err(format!(
+            "İndirilen dosya boyutu beklenenle uyuşmuyor ({actual_bytes} / {expected_bytes} bayt). Dosya bozuk veya eksik olabilir."
+        ));
     }
+    if let Some(expected) = expected_sha256 {
+        let Some(actual) = sha256_file_cancellable(part_path, cancel)? else {
+            return Ok(false);
+        };
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            let _ = fs::remove_file(part_path);
+            return Err(
+                "İndirilen model doğrulanamadı (SHA-256 uyuşmuyor). Dosya silindi, tekrar dene."
+                    .to_string(),
+            );
+        }
+    }
+
+    let _publish_guard = artifact_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if cancel.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    remove_file_ignoring_not_found(final_path)
+        .map_err(|e| format!("Eski model dosyası kaldırılamadı: {e}"))?;
+    fs::rename(part_path, final_path).map_err(|e| format!("Dosya taşınamadı: {e}"))?;
+    Ok(true)
 }
 
 fn file_basename(raw: &str) -> String {
@@ -1435,6 +1439,55 @@ mod tests {
             snap2.custom_llm_path.as_deref(),
             Some(custom_path.to_string_lossy().as_ref())
         );
+    }
+
+    #[test]
+    fn reload_keeps_a_selection_made_meanwhile() {
+        let dir = tempdir().expect("tempdir");
+        let mgr = ModelManager::new_offline_for_test(
+            dir.path().to_path_buf(),
+            dir.path().join("llama-server.exe"),
+            Path::new(""),
+            Path::new(""),
+        );
+        mgr.set_pending_llm_file("yeni.gguf".to_string());
+        mgr.set_pending_rag_file("rag.gguf".to_string());
+        mgr.mark_reloaded(&dir.path().join("eski.gguf"), &dir.path().join("rag.gguf"));
+        let snap = mgr.snapshot();
+        assert_eq!(snap.active_llm_file, "eski.gguf");
+        assert_eq!(snap.pending_llm_file.as_deref(), Some("yeni.gguf"));
+        assert_eq!(snap.pending_rag_file, None);
+        mgr.mark_reloaded(&dir.path().join("yeni.gguf"), &dir.path().join("rag.gguf"));
+        assert_eq!(mgr.snapshot().pending_llm_file, None);
+    }
+
+    #[test]
+    fn finished_downloads_are_verified_without_holding_the_lock() {
+        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let dir = tempdir().expect("tempdir");
+        let (part, done) = (dir.path().join("m.part"), dir.path().join("m.gguf"));
+        let lock = Mutex::new(());
+        let (run, stop) = (AtomicBool::new(false), AtomicBool::new(true));
+        let write = |bytes: &[u8]| fs::write(&part, bytes).unwrap();
+
+        // Cancelled: the finished part file stays for the next attempt.
+        write(b"abc");
+        assert_eq!(publish_download(&part, &done, 3, Some(ABC), &lock, &stop), Ok(false));
+        assert!(part.exists() && !done.exists());
+
+        // A wrong checksum is found even while something else holds the lock.
+        write(b"abd");
+        {
+            let _held = lock.lock().unwrap();
+            assert!(publish_download(&part, &done, 3, Some(ABC), &lock, &run).is_err());
+        }
+        assert!(!part.exists());
+
+        write(b"abcd");
+        assert!(publish_download(&part, &done, 3, Some(ABC), &lock, &run).is_err());
+        write(b"abc");
+        assert_eq!(publish_download(&part, &done, 3, Some(ABC), &lock, &run), Ok(true));
+        assert!(!part.exists() && done.exists());
     }
 
     #[test]

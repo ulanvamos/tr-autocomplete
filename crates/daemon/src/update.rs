@@ -48,10 +48,11 @@ impl UpdateChecker {
         let _ = thread::Builder::new()
             .name("trflow-update-check".to_string())
             .spawn(move || match fetch_latest_tag() {
-                Some(tag) if is_newer(&tag, APP_VERSION) => {
-                    let _ = latest.set(tag.trim_start_matches(['v', 'V']).to_string());
+                Some(tag) => {
+                    if let Some(version) = newer_version(&tag, APP_VERSION) {
+                        let _ = latest.set(version);
+                    }
                 }
-                Some(_) => {}
                 None => debug!("Release check skipped (offline or rate limited)"),
             });
         checker
@@ -92,8 +93,10 @@ fn parse_version(v: &str) -> Option<[u32; 3]> {
     parts.next().is_none().then_some(out)
 }
 
-fn is_newer(candidate: &str, current: &str) -> bool {
-    matches!((parse_version(candidate), parse_version(current)), (Some(a), Some(b)) if a > b)
+/// Returns the candidate as a clean `x.y.z` if it is newer than `current`.
+fn newer_version(candidate: &str, current: &str) -> Option<String> {
+    let (new, old) = (parse_version(candidate)?, parse_version(current)?);
+    (new > old).then(|| format!("{}.{}.{}", new[0], new[1], new[2]))
 }
 
 #[cfg(test)]
@@ -102,10 +105,11 @@ mod tests {
 
     #[test]
     fn compares_versions_numerically_and_ignores_unknown_tags() {
-        assert!(is_newer("v1.10.0", "1.9.9"));
-        assert!(!is_newer("v1.0.0", "1.1.0"));
-        assert!(!is_newer("1.1.0", "1.1.0"));
-        assert!(!is_newer("v2.0.0-beta", "1.1.0"));
-        assert!(!is_newer("<script>", "1.1.0"));
+        assert_eq!(newer_version("v1.10.0", "1.9.9").as_deref(), Some("1.10.0"));
+        assert_eq!(newer_version(" v1.2.0 \n", "1.1.0").as_deref(), Some("1.2.0"));
+        assert_eq!(newer_version("v1.0.0", "1.1.0"), None);
+        assert_eq!(newer_version("1.1.0", "1.1.0"), None);
+        assert_eq!(newer_version("v2.0.0-beta", "1.1.0"), None);
+        assert_eq!(newer_version("<script>", "1.1.0"), None);
     }
 }
