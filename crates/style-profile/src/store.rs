@@ -38,6 +38,23 @@ const COMBINED_SCHEMA_VERSION: u32 = 2;
 const MAX_STAGING_UNI_HASHES: usize = 16_384;
 /// Dedicated bigram/trigram hash budget.
 const MAX_STAGING_NGRAM_HASHES: usize = 16_384;
+/// Most learned words, pairs and triples. Those not used for longest go first.
+const MAX_PROMOTED_WORDS: usize = 10_000;
+const MAX_PROMOTED_NGRAMS: usize = 20_000;
+/// Most words, pairs and triples of this session that are not learned yet, each.
+const MAX_STAGED: usize = 20_000;
+
+/// How much is kept of one kind of entry.
+#[derive(Clone, Copy)]
+struct Limits {
+    promoted: usize,
+    hashes: usize,
+}
+const WORD_LIMITS: Limits =
+    Limits { promoted: MAX_PROMOTED_WORDS, hashes: MAX_STAGING_UNI_HASHES };
+const NGRAM_LIMITS: Limits =
+    Limits { promoted: MAX_PROMOTED_NGRAMS, hashes: MAX_STAGING_NGRAM_HASHES };
+
 const PROFILE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("style_profile_v1");
 const KEY_PROFILE_BLOB: &str = "encrypted_profile_blob";
 /// What is not yet learned lives in a record of its own that 1.5.0 does not look at.
@@ -695,7 +712,7 @@ impl LocalStyleProfile {
         promoted: &'a mut HashMap<K, PromotedEntry>,
         staging: &mut HashMap<K, CompactStagingEntry>,
         staging_hashes: &mut HashMap<[u8; 16], CompactStagingEntry>,
-        hash_limit: usize,
+        limits: Limits,
         unpromoted_rejects: &mut HashMap<K, u32>,
         key: K,
         hash_key: [u8; 16],
@@ -703,7 +720,7 @@ impl LocalStyleProfile {
         dirty: &AtomicBool,
     ) -> Option<&'a mut PromotedEntry>
     where
-        K: Eq + std::hash::Hash,
+        K: Eq + std::hash::Hash + Clone,
     {
         if promoted.contains_key(&key) {
             let entry = promoted.get_mut(&key)?;
@@ -725,6 +742,7 @@ impl LocalStyleProfile {
             staging_hashes.remove(&hash_key);
             staging.remove(&key);
             let prior_rejects = unpromoted_rejects.remove(&key).unwrap_or(0);
+            limit(promoted, limits.promoted, |e| (e.last_session, e.count + e.accepted * 2));
             let entry = promoted.entry(key).or_insert(PromotedEntry {
                 count: tracker.count,
                 accepted: 0,
@@ -735,8 +753,9 @@ impl LocalStyleProfile {
         }
 
         staging_hashes.insert(hash_key, tracker);
-        prune_staging_hashes(staging_hashes, hash_limit);
+        limit(staging_hashes, limits.hashes, staged_rank);
         staging.insert(key, tracker);
+        limit(staging, MAX_STAGED, staged_rank);
         None
     }
 }
@@ -767,7 +786,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.unigrams,
             &mut self.staging.unigrams,
             &mut self.staging_uni_hashes,
-            MAX_STAGING_UNI_HASHES,
+            WORD_LIMITS,
             &mut self.staging.unpromoted_unigram_rejects,
             UnigramKey((app, norm_word.clone())),
             uni_hash,
@@ -788,7 +807,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.bigrams,
             &mut self.staging.bigrams,
             &mut self.staging_ngram_hashes,
-            MAX_STAGING_NGRAM_HASHES,
+            NGRAM_LIMITS,
             &mut self.staging.unpromoted_bigram_rejects,
             BigramKey((app, prev1.clone(), norm_word.clone())),
             bi_hash,
@@ -804,7 +823,7 @@ impl StyleProfileStore for LocalStyleProfile {
                     &mut self.promoted.trigrams,
                     &mut self.staging.trigrams,
                     &mut self.staging_ngram_hashes,
-                    MAX_STAGING_NGRAM_HASHES,
+                    NGRAM_LIMITS,
                     &mut self.staging.unpromoted_trigram_rejects,
                     TrigramKey((app, prev2, prev1, norm_word)),
                     tri_hash,
@@ -831,7 +850,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.unigrams,
             &mut self.staging.unigrams,
             &mut self.staging_uni_hashes,
-            MAX_STAGING_UNI_HASHES,
+            WORD_LIMITS,
             &mut self.staging.unpromoted_unigram_rejects,
             uni_key,
             uni_hash,
@@ -858,7 +877,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.bigrams,
             &mut self.staging.bigrams,
             &mut self.staging_ngram_hashes,
-            MAX_STAGING_NGRAM_HASHES,
+            NGRAM_LIMITS,
             &mut self.staging.unpromoted_bigram_rejects,
             bi_key,
             bi_hash,
@@ -880,7 +899,7 @@ impl StyleProfileStore for LocalStyleProfile {
                     &mut self.promoted.trigrams,
                     &mut self.staging.trigrams,
                     &mut self.staging_ngram_hashes,
-                    MAX_STAGING_NGRAM_HASHES,
+                    NGRAM_LIMITS,
                     &mut self.staging.unpromoted_trigram_rejects,
                     tri_key,
                     tri_hash,
@@ -1395,22 +1414,28 @@ fn hash_trigram(salt: &[u8; 16], app: AppCategory, prev2: &str, prev1: &str, wor
     hash_parts(salt, 3, app, &[prev2, prev1, word])
 }
 
-/// Batch-prunes staging hashes only when exceeding `max_len` by 25% (amortized O(1)),
-/// evicting lowest `seen_len` first so 2-session candidates survive heavy 1-session traffic.
-fn prune_staging_hashes(map: &mut HashMap<[u8; 16], CompactStagingEntry>, max_len: usize) {
-    let high_water = max_len + (max_len / 4).max(64);
-    if map.len() < high_water {
+/// Removes the lowest ranked entries that are too many. Does nothing until there are 25% too many,
+/// so that not every new word costs a pass over all.
+fn limit<K, V, R>(map: &mut HashMap<K, V>, max_len: usize, rank: impl Fn(&V) -> R)
+where
+    K: Eq + std::hash::Hash + Clone,
+    R: Ord + Copy,
+{
+    if map.len() < max_len + (max_len / 4).max(64) {
         return;
     }
-    let mut victims: Vec<([u8; 16], (u8, u64, u32))> = map
-        .iter()
-        .map(|(&k, v)| (k, (v.seen_len, v.latest_session(), v.count)))
-        .collect();
     let drop_count = map.len() - max_len;
-    victims.select_nth_unstable_by_key(drop_count, |(_, rank)| *rank);
-    for (k, _) in victims.into_iter().take(drop_count) {
-        map.remove(&k);
+    let mut ranked: Vec<(&K, R)> = map.iter().map(|(k, v)| (k, rank(v))).collect();
+    ranked.select_nth_unstable_by_key(drop_count, |(_, rank)| *rank);
+    let victims: Vec<K> = ranked[..drop_count].iter().map(|(k, _)| (*k).clone()).collect();
+    for key in victims {
+        map.remove(&key);
     }
+}
+
+/// Fewest sessions first, so what is about to be learned survives a lot of one-time words.
+fn staged_rank(entry: &CompactStagingEntry) -> (u8, u64, u32) {
+    (entry.seen_len, entry.latest_session(), entry.count)
 }
 
 /// Both records before encryption.
@@ -2207,5 +2232,37 @@ mod tests {
         profile.flush_if_dirty().unwrap();
         drop(profile);
         assert_eq!(LocalStyleProfile::open(&path).unwrap().promoted_counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn the_profile_does_not_grow_without_end() {
+        let mut p = LocalStyleProfile::in_memory().unwrap();
+        p.current_session = 9;
+        let word = |i: usize| -> String {
+            (0..6).map(|d| (b'a' + ((i / 10usize.pow(d)) % 10) as u8) as char).collect()
+        };
+        let entry = |last_session| PromotedEntry { count: 3, last_session, ..Default::default() };
+        for i in 0..MAX_PROMOTED_NGRAMS * 2 {
+            let (a, b) = (word(i), word(i + 1));
+            p.promoted.unigrams.insert(UnigramKey((APP, a.clone())), entry(1));
+            p.promoted.bigrams.insert(BigramKey((APP, a.clone(), b.clone())), entry(1));
+            p.promoted.trigrams.insert(TrigramKey((APP, a.clone(), b.clone(), a.clone())), entry(1));
+            p.staging.unigrams.insert(UnigramKey((APP, a.clone())), Default::default());
+            p.staging.bigrams.insert(BigramKey((APP, a.clone(), b.clone())), Default::default());
+            p.staging.trigrams.insert(TrigramKey((APP, a.clone(), b, a)), Default::default());
+        }
+        p.promoted.unigrams.insert(UnigramKey((APP, "poyraz".into())), entry(9));
+        for _ in 0..3 {
+            p.record_word(APP, &["dün".into(), "akşam".into()], "geldim");
+            p.start_new_session();
+        }
+        let (words, pairs, triples) = p.promoted_counts();
+        assert!(words <= MAX_PROMOTED_WORDS + 1, "{words}");
+        assert!(pairs <= MAX_PROMOTED_NGRAMS + 1 && triples <= MAX_PROMOTED_NGRAMS + 1);
+        let (words, pairs, triples) = p.staging_counts();
+        assert!(words <= MAX_STAGED + 1 && pairs <= MAX_STAGED + 1 && triples <= MAX_STAGED + 1);
+        for kept in ["poyraz", "geldim"] {
+            assert!(p.is_persisted_word(APP, kept), "{kept}");
+        }
     }
 }
