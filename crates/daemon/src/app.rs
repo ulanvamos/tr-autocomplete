@@ -1591,7 +1591,6 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         } else {
                             tier15_memory_writable = true;
                         }
-                        controller.engine().clear_session_cache();
                         if let Err(e) = controller.forget_typing_context() {
                             errors.push(format!("Yazma bağlamı: {e}"));
                         }

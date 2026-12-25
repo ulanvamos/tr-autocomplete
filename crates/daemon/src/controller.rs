@@ -810,8 +810,11 @@ where
         Ok(now_enabled)
     }
 
-    /// Resets the persisted user style profile and Tier-1.5 personal word memory.
+    /// Resets the persisted user style profile and Tier-1.5 personal word memory, and what the
+    /// light engine remembers of this session.
     pub fn reset_style_profile(&mut self) -> Result<(), CoreError> {
+        self.accepted_words.clear();
+        self.engine.clear_session_cache();
         self.style.reset()?;
         if let Some(b) = self.builtin_provider() {
             b.reset_memory();
@@ -821,8 +824,10 @@ where
     }
 
     /// Removes a single learned word from both the style profile (including n-grams & hashes)
-    /// and Tier-1.5 contextual word memory.
+    /// and Tier-1.5 contextual word memory. The light engine forgets the whole session, because it
+    /// also knows which words stood next to this one.
     pub fn forget_word(&mut self, word: &str) -> bool {
+        self.engine.clear_session_cache();
         let from_style = self.style.forget_word(word);
         let from_tier15 = self.builtin_provider().is_some_and(|b| b.forget_word(word));
         from_style || from_tier15
@@ -3846,5 +3851,58 @@ mod tests {
         accept(&mut ctrl);
         press(&mut ctrl, ", ");
         assert!(ctrl.style().is_staged_word(AppCategory::General, "merhaba"));
+    }
+
+    /// Only counts how often its session memory is cleared.
+    #[derive(Default)]
+    struct ForgetfulEngine(AtomicUsize);
+
+    impl SuggestionEngine for ForgetfulEngine {
+        fn suggest(&self, _: &InputState, _: AppCategory, _: bool) -> Option<Suggestion> {
+            None
+        }
+        fn suggest_candidates(
+            &self,
+            _: &InputState,
+            _: AppCategory,
+            _: bool,
+            _: usize,
+        ) -> Vec<Suggestion> {
+            Vec::new()
+        }
+        fn clear_session_cache(&self) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn forgetting_and_resetting_clear_the_session_memory_of_the_light_engine() {
+        let mut ctrl = DaemonController::new(
+            MockPlatform::new_verified(),
+            ForgetfulEngine::default(),
+            MockStyleStore::default(),
+            MockRenderer::default(),
+            DaemonConfig::default(),
+        );
+        ctrl.forget_word("zorbukale");
+        assert_eq!(ctrl.engine().0.load(Ordering::Acquire), 1);
+        ctrl.reset_style_profile().unwrap();
+        assert_eq!(ctrl.engine().0.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn every_spelling_of_the_apostrophe_is_the_same_word() {
+        for typed in ["Kerem'in", "Kerem\u{2019}in", "'Kerem'in", "\u{2018}Kerem\u{2019}in\u{2019}"] {
+            for forgotten in ["Kerem'in", "kerem\u{2019}in", "'kerem'in", "Kerem'in'"] {
+                let (mut ctrl, model) = learning_controller();
+                ctrl.style.record_word(AppCategory::General, &[], typed);
+                model.record_word("", None, typed, AppCategory::General);
+                let before = model.memory_snapshot();
+                assert_eq!(before.session[0].word, "Kerem'in", "{typed}");
+                assert!(ctrl.forget_word(forgotten));
+                assert_eq!(ctrl.style().staging_counts().0, 0, "{typed} / {forgotten}");
+                assert_eq!(model.memory_snapshot().session_count, 0, "{typed} / {forgotten}");
+            }
+        }
     }
 }

@@ -795,13 +795,6 @@ impl TurkishNlpEngine {
         }
     }
 
-    /// Clears the in-memory session recency cache.
-    pub fn clear_session_cache(&self) {
-        if let Ok(mut guard) = self.session_cache.lock() {
-            guard.clear();
-        }
-    }
-
     /// Returns a read-only reference to the underlying zero-copy [`ModelBundleReader`].
     #[inline]
     pub fn reader(&self) -> &ModelBundleReader {
@@ -2251,6 +2244,12 @@ impl TurkishNlpEngine {
 }
 
 impl SuggestionEngine for TurkishNlpEngine {
+    fn clear_session_cache(&self) {
+        if let Ok(mut guard) = self.session_cache.lock() {
+            guard.clear();
+        }
+    }
+
     fn suggest(
         &self,
         state: &InputState,

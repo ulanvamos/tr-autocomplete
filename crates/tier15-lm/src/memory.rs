@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use core_types::{is_apostrophe, is_common_word, tr_to_lowercase};
+use core_types::{is_apostrophe, is_common_word, plain_word_cow, tr_to_lowercase};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -662,11 +662,10 @@ impl WordMemory {
 
     /// Removes a word across all apps from promoted, staging, `prev_words`, hashes, and rejections.
     pub fn forget_word(&self, raw_word: &str) -> bool {
-        let trimmed = raw_word.trim();
-        if trimmed.is_empty() {
+        let lower = tr_to_lowercase(&plain_word_cow(raw_word));
+        if lower.is_empty() {
             return false;
         }
-        let lower = tr_to_lowercase(trimmed);
         let Ok(mut guard) = self.state.write() else {
             return false;
         };
@@ -1115,9 +1114,8 @@ impl WordMemory {
 
 /// Validates and trims a candidate word for Tier-1.5 personal memory, returning `(display, lower)`.
 pub fn sanitize_memory_word(raw: &str) -> Option<(String, String)> {
-    let trimmed = raw
-        .trim()
-        .trim_matches(|c: char| !c.is_alphanumeric() && !is_apostrophe(c));
+    let plain = plain_word_cow(raw.trim_matches(|c: char| !c.is_alphanumeric()));
+    let trimmed = plain.as_ref();
     let char_count = trimmed.chars().count();
     if !(2..=40).contains(&char_count) || trimmed.chars().any(char::is_whitespace) {
         return None;

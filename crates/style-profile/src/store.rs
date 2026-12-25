@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_types::{
-    normalize_apostrophes_cow, tr_to_lowercase_cow, AppCategory, CoreError, StyleProfileStore,
+    plain_word_cow, tr_to_lowercase_cow, AppCategory, CoreError, StyleProfileStore,
 };
 use redb::{Database, TableDefinition, TableError};
 use serde::{Deserialize, Serialize};
@@ -292,6 +292,41 @@ impl PromotedData {
         before != (self.unigrams.len(), self.bigrams.len(), self.trigrams.len())
     }
 
+    /// Joins entries that differ only in how the apostrophe was typed, so forgetting finds them
+    /// all. Returns `true` if any was not spelled the way words are kept now.
+    fn unify_spelling(&mut self) -> bool {
+        fn respell<K: Eq + std::hash::Hash>(
+            map: &mut HashMap<K, PromotedEntry>,
+            words: impl Fn(&mut K) -> Vec<&mut String>,
+        ) -> bool {
+            let mut changed = false;
+            let old = std::mem::take(map);
+            for (mut key, entry) in old {
+                for word in words(&mut key) {
+                    let plain = normalize_token_cow(word).into_owned();
+                    if plain != *word {
+                        *word = plain;
+                        changed = true;
+                    }
+                }
+                map.entry(key)
+                    .and_modify(|e| {
+                        e.count = e.count.saturating_add(entry.count);
+                        e.accepted = e.accepted.saturating_add(entry.accepted);
+                        e.rejected = e.rejected.saturating_add(entry.rejected);
+                        e.last_session = e.last_session.max(entry.last_session);
+                    })
+                    .or_insert(entry);
+            }
+            changed
+        }
+        let uni = respell(&mut self.unigrams, |k| vec![&mut k.0 .1]);
+        let bi = respell(&mut self.bigrams, |k| vec![&mut k.0 .1, &mut k.0 .2]);
+        let tri =
+            respell(&mut self.trigrams, |k| vec![&mut k.0 .1, &mut k.0 .2, &mut k.0 .3]);
+        uni || bi || tri
+    }
+
     fn clear(&mut self) {
         self.unigrams.clear();
         self.bigrams.clear();
@@ -436,6 +471,7 @@ impl LocalStyleProfile {
         let mut profile = Self::in_memory()?;
         if let Some((mut persisted, pending)) = loaded {
             let dropped = persisted.promoted.drop_sensitive();
+            let respelled = persisted.promoted.unify_spelling();
             let combined = persisted.schema_version != PROFILE_SCHEMA_VERSION;
             profile.current_session = persisted.current_session.saturating_add(1).max(1);
             profile.promoted = persisted.promoted;
@@ -446,7 +482,7 @@ impl LocalStyleProfile {
                 profile.staging_uni_hashes = p.staging_uni_hashes;
                 profile.staging_ngram_hashes = p.staging_ngram_hashes;
             }
-            profile.dirty = AtomicBool::new(dropped || combined);
+            profile.dirty = AtomicBool::new(dropped || respelled || combined);
             debug!(
                 unigrams = profile.promoted.unigrams.len(),
                 bigrams = profile.promoted.bigrams.len(),
@@ -1211,7 +1247,7 @@ fn sanitize_and_normalize_cow(raw: &str) -> Option<Cow<'_, str>> {
 /// Zero-allocation Turkish normalization returning `Cow::Borrowed` for already-normalized tokens.
 #[inline]
 fn normalize_token_cow(token: &str) -> Cow<'_, str> {
-    match normalize_apostrophes_cow(token) {
+    match plain_word_cow(token) {
         Cow::Borrowed(s) => tr_to_lowercase_cow(s),
         Cow::Owned(s) => match tr_to_lowercase_cow(&s) {
             Cow::Borrowed(_) => Cow::Owned(s),
@@ -2044,5 +2080,20 @@ mod tests {
             profile.flush_if_dirty().unwrap();
             assert!(!profile.dirty.load(Ordering::Relaxed));
         }
+    }
+
+    #[test]
+    fn old_spellings_of_the_apostrophe_are_joined_on_opening() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("p.redb");
+        let mut promoted = promoted_word("kerem'in");
+        promoted.unigrams.extend(promoted_word("kerem'in'").unigrams);
+        promoted.unigrams.extend(promoted_word("'kerem\u{2019}in").unigrams);
+        let old = PersistedProfile { schema_version: 1, current_session: 4, promoted };
+        put_record(&path, KEY_PROFILE_BLOB, &old);
+        let mut profile = LocalStyleProfile::open(&path).unwrap();
+        assert_eq!(profile.promoted.unigrams[&UnigramKey((APP, "kerem'in".into()))].count, 15);
+        assert!(profile.forget_word("Kerem\u{2019}in"));
+        assert_eq!(profile.promoted_counts(), (0, 0, 0));
     }
 }

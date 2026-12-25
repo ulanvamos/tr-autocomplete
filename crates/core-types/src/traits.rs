@@ -59,6 +59,9 @@ pub trait SuggestionEngine: Send + Sync {
         deasciify_enabled: bool,
         limit: usize,
     ) -> Vec<Suggestion>;
+
+    /// Forgets what the user typed in this session, if the engine keeps any of it.
+    fn clear_session_cache(&self) {}
 }
 
 /// Persistent per-app user style & personalization profile contract.

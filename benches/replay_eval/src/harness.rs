@@ -42,6 +42,10 @@ impl<E: SuggestionEngine> SuggestionEngine for EngineRef<'_, E> {
         self.0
             .suggest_candidates(state, app, deasciify_enabled, limit)
     }
+
+    fn clear_session_cache(&self) {
+        self.0.clear_session_cache();
+    }
 }
 
 /// Lightweight mutable reference adapter allowing a `StyleProfileStore` to be passed into
