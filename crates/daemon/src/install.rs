@@ -402,7 +402,12 @@ mod win {
         if known == ERROR_SUCCESS {
             return;
         }
-        if let Err(err) = create_shortcut(desktop_shortcut_path(), exe, dir) {
+        // Tried again with the next version if the desktop cannot be found now.
+        let Some(path) = desktop_shortcut_path() else {
+            warn!("The desktop folder could not be found");
+            return;
+        };
+        if let Err(err) = create_shortcut(Some(path), exe, dir) {
             warn!(error = %err, "Desktop shortcut could not be created");
             return;
         }
