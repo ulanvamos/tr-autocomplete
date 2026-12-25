@@ -815,10 +815,11 @@ where
     pub fn reset_style_profile(&mut self) -> Result<(), CoreError> {
         self.accepted_words.clear();
         self.engine.clear_session_cache();
-        self.style.reset()?;
         if let Some(b) = self.builtin_provider() {
             b.reset_memory();
         }
+        // Last, so that its failure does not leave the rest in memory.
+        self.style.reset()?;
         info!("User style profile and Tier-1.5 word memory reset");
         Ok(())
     }
@@ -2485,6 +2486,7 @@ mod tests {
         rejected: Vec<(AppCategory, Vec<String>, String)>,
         sessions: usize,
         reset_count: usize,
+        fail_reset: bool,
     }
 
     impl StyleProfileStore for MockStyleStore {
@@ -2516,6 +2518,9 @@ mod tests {
             self.accepted.clear();
             self.rejected.clear();
             self.reset_count += 1;
+            if self.fail_reset {
+                return Err(CoreError::Storage("dosya kilitli".into()));
+            }
             Ok(())
         }
 
@@ -3929,5 +3934,21 @@ mod tests {
         finished_while_typing(&mut ctrl, "dün geldim, (yarın) evet/hayır ");
         let learned: Vec<_> = ctrl.style().recorded_words.iter().map(|w| w.2.as_str()).collect();
         assert_eq!(learned, ["dün", "geldim", "yarın", "evet", "hayır"]);
+    }
+
+    #[test]
+    fn a_failed_style_reset_still_clears_the_word_memory() {
+        let model = Arc::new(
+            BuiltinProvider::open(
+                &semantic_llm::test_support::tiny_model(),
+                semantic_llm::BUILTIN_RULES,
+            )
+            .unwrap(),
+        );
+        let mut ctrl = make_controller().with_builtin_model(Arc::clone(&model));
+        model.pin_word("VadiDB", AppCategory::General).unwrap();
+        ctrl.style.fail_reset = true;
+        assert!(ctrl.reset_style_profile().is_err());
+        assert_eq!(model.memory_snapshot().promoted_count, 0);
     }
 }
