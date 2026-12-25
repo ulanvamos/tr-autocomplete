@@ -22,7 +22,9 @@ pub(crate) enum Place {
 /// Judges what was typed since the click by the text around the caret. `before` holds one character
 /// more than `typed` if there is one.
 pub(crate) fn judge(before: &str, after: &str, typed: &str) -> Place {
-    let in_word = |ch: char| ch.is_alphanumeric() || is_apostrophe(ch);
+    // Letters such as "ş" can also be written as a plain letter and a mark that follows it.
+    let is_mark = |ch| matches!(ch, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}');
+    let in_word = |ch: char| ch.is_alphanumeric() || is_apostrophe(ch) || is_mark(ch);
     let Some(in_front) = before.strip_suffix(typed) else {
         return Place::NotYetTyped;
     };
@@ -91,6 +93,10 @@ mod tests {
         assert_eq!(judge("7me", "", "me"), Place::InsideWord);
         assert_eq!(judge("'da", "", "da"), Place::InsideWord);
         assert_eq!(judge(" me", "r", "me"), Place::InsideWord);
+        // "ş" written as an s and a mark of its own, as on a Mac or in some PDF files.
+        assert_eq!(judge("s\u{327}me", "", "me"), Place::InsideWord);
+        assert_eq!(judge("\u{327}me", "", "me"), Place::InsideWord);
+        assert_eq!(judge(" me", "\u{306}", "me"), Place::InsideWord);
     }
 
     #[test]
