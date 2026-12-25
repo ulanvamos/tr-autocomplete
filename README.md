@@ -64,11 +64,11 @@ Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek 
 
 | Rol | Model | Repo | Quantizationlar |
 | :--- | :--- | :--- | :--- |
-| **LLM · 5B** | `TRFlow-Bilge-5B WSP` *(24L / 5.21B)* | [`ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf) | `Q4_K_M`, `IQ4_XS`, `IQ3_M` |
-| **LLM · 2B** | `Kumru-2B WSP` *(18L / 2.38B)* | [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) · [`kumru-2b-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-2b-tr-autocomplete-gguf) | `Q8_0`, `Q5_K_M`, `Q4_K_M`, `IQ4_XS` |
-| **LLM · 15L** | `Kumru-Mini-15L WSP` *(15L / 2.03B)* | [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) | `IQ4_XS` |
-| **RAG · 13L** | `TRFlow-Bilge-Mini-13L RAG` *(13L / 1.09B)* | [`ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf) | `Q8_0`, `Q4_K_M`, `Q3_K_M` |
-| **RAG · 16L** | `TRFlow-Bilge-1B RAG` *(16L / 1.27B)* | [`ulanvamos/ulanvamos-bilge-1b-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf) | `Q4_K_M`, `IQ4_XS`, `Q3_K_M` |
+| **LLM · 5B** | `TRFlow-Bilge-5B WSP` *(24L / 5.21B)* | [`ulanvamos/TRFlow-Bilge-5B-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Bilge-5B-WSP-GGUF) | `Q4_K_M`, `IQ4_XS`, `IQ3_M` |
+| **LLM · 2B** | `Kumru-2B WSP` *(18L / 2.38B)* | [`ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF) · [`kumru-2b-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/TRFlow-Kumru-2B-WSP-GGUF) | `Q8_0`, `Q5_K_M`, `Q4_K_M`, `IQ4_XS` |
+| **LLM · 15L** | `Kumru-Mini-15L WSP` *(15L / 2.03B)* | [`ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF) | `IQ4_XS` |
+| **RAG · 13L** | `TRFlow-Bilge-Mini-13L RAG` *(13L / 1.09B)* | [`ulanvamos/TRFlow-Bilge-Mini-13L-RAG-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Bilge-Mini-13L-RAG-GGUF) | `Q8_0`, `Q4_K_M`, `Q3_K_M` |
+| **RAG · 16L** | `TRFlow-Bilge-1B RAG` *(16L / 1.27B)* | [`ulanvamos/TRFlow-Bilge-1B-RAG-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Bilge-1B-RAG-GGUF) | `Q4_K_M`, `IQ4_XS`, `Q3_K_M` |
 
 ### Kıyas Özeti (400 Görünmeyen Türkçe Cümle)
 
