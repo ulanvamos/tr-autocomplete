@@ -8,6 +8,7 @@ members = [
     "crates/style-profile",
     "crates/overlay-ui",
     "crates/semantic-llm",
+    "crates/tier15-lm",
     "crates/daemon",
     "crates/setup",
     "benches/replay_eval",
@@ -71,3 +72,8 @@ nlp-engine = { path = "crates/nlp-engine" }
 style-profile = { path = "crates/style-profile" }
 overlay-ui = { path = "crates/overlay-ui" }
 semantic-llm = { path = "crates/semantic-llm" }
+tier15-lm = { path = "crates/tier15-lm" }
+
+# Unoptimised, one answer of the built-in model would take seconds.
+[profile.dev.package.tier15-lm]
+opt-level = 3

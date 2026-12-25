@@ -1,6 +1,7 @@
 //! Shared contracts, Turkish Unicode primitives, input state machine, and core traits
 //! for the `tr-autocomplete` workspace.
 
+pub mod common_words;
 pub mod error;
 pub mod input_state;
 pub mod tr_unicode;
@@ -8,6 +9,7 @@ pub mod traits;
 pub mod snippet;
 pub mod types;
 
+pub use common_words::is_common_word;
 pub use error::CoreError;
 pub use input_state::InputState;
 pub use tr_unicode::{

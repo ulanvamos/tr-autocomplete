@@ -17,6 +17,7 @@ use overlay_ui::{
     app_category_short_tr, Direct2DOverlayRenderer, DockState, FloatingDockWindow,
 };
 use semantic_llm::{
+    BuiltinProvider, BUILTIN_RULES,
     cloud_service, CloudService, CLOUD_SERVICES, CUSTOM_SERVICE_ID,
     delete_vector_cache, resolve_default_embedding_model_path, resolve_default_kumru_model_path, EmbeddingServerConfig,
     CloudConfig, CloudSemanticProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
@@ -161,6 +162,10 @@ pub struct CliArgs {
     /// Explicit path to a quantized GGUF model file (`-m`). Overrides `--llm-preset`.
     #[arg(long)]
     pub llm_model: Option<PathBuf>,
+
+    /// The small model that runs inside the app.
+    #[arg(long, default_value = "./artifacts/tier15/trflow-30m-q8_0.gguf")]
+    pub builtin_model: PathBuf,
 
     /// Path to the prebuilt CUDA `llama-server.exe` binary.
     #[arg(long, default_value = DEFAULT_LLAMA_SERVER_PATH)]
@@ -728,6 +733,17 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         .with_render_mode_decider(overlay_ui::decide_render_mode)
         .with_snippets(snippet_store.shared());
     let snippet_store = Arc::new(Mutex::new(snippet_store));
+    let builtin_path = resolve_cli_path(&args.builtin_model);
+    let builtin = match BuiltinProvider::open(&builtin_path, BUILTIN_RULES) {
+        Ok(model) => Some(Arc::new(model)),
+        Err(err) => {
+            warn!(error = %err, "The built-in model is not available; using the dictionary alone");
+            None
+        }
+    };
+    if let Some(model) = &builtin {
+        controller = controller.with_builtin_model(Arc::clone(model));
+    }
 
     let llm_server_path = resolve_cli_path(&args.llm_server);
     let mut resolved_llm_model = resolve_best_local_llm(&args, &user_settings);
@@ -809,6 +825,13 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         Some(TurkishRagEngine::start(rag_cfg, collect_rag_docs(&notes_store)))
     };
     let mut rag_engine = start_rag(&resolved_embedding_model);
+    let share_notes = |store: &Arc<Mutex<PersonalNotesStore>>| {
+        if let Some(model) = builtin.as_ref().filter(|_| !args.no_rag) {
+            let notes = collect_rag_docs(store);
+            model.set_notes(notes.into_iter().map(|n| (n.id, n.title, n.content)).collect());
+        }
+    };
+    share_notes(&notes_store);
     if let (Some(kumru), Some(rag)) = (controller.kumru_provider(), rag_engine.as_ref()) {
         kumru.set_rag_engine(Arc::clone(rag));
     }
@@ -839,7 +862,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
 
     let format_rag_status = |rag_opt: &Option<Arc<TurkishRagEngine>>| -> String {
         match rag_opt {
-            None => "Hafıza modeli kurulu değil".to_string(),
+            None if builtin.is_some() => "Şimdilik hafif motor bakıyor.".to_string(),
+            None => "Hafıza modeli kurulu değil.".to_string(),
             Some(rag) => {
                 let st = rag.status();
                 if st.healthy {
@@ -1300,6 +1324,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if let Some(ref rag) = rag_engine {
                             rag.sync_documents(collect_rag_docs(&notes_store));
                         }
+                        share_notes(&notes_store);
                     }
                     DashboardCommand::SetCloud {
                         service,
@@ -1444,6 +1469,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                 if let Some(ref rag) = rag_engine {
                                     rag.sync_documents(collect_rag_docs(&notes_store));
                                 }
+                                share_notes(&notes_store);
                                 ui_dirty = true;
                             }
                         }

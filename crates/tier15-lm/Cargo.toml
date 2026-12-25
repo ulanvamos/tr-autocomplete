@@ -1,0 +1,13 @@
+[package]
+name = "tier15-lm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust in-process GGUF Q8_0 Tier-1.5 Turkish autocomplete & embedded RAG engine (zero llama-server, zero GPU)"
+
+[dependencies]
+core-types = { workspace = true }
+clap = { workspace = true }
+memmap2 = { workspace = true }
+thiserror = { workspace = true }
+unicode-normalization = { workspace = true }

@@ -200,6 +200,20 @@ impl LocalAnswer {
         answer
     }
 
+    /// An answer from words with their probability among everything that fits `typed`.
+    #[must_use]
+    pub fn from_guesses(guesses: Vec<WordGuess>, typed: &str) -> Self {
+        let mut answer = Self {
+            typed: typed.to_string(),
+            ..Self::default()
+        };
+        for g in guesses {
+            answer.add(g.word, g.prob, g.whole);
+        }
+        answer.guesses.sort_by(|a, b| b.prob.total_cmp(&a.prob));
+        answer
+    }
+
     /// The same word can come from several tokens, e.g. with and without a space after it.
     fn add(&mut self, word: String, prob: f32, whole: f32) {
         let key = tr_to_lowercase(&word);

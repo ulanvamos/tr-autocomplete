@@ -21,7 +21,7 @@ use core_types::{
 };
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use semantic_llm::{
-    build_prompt_context, CloudSemanticProvider, KumruSemanticProvider, PowerProbe, SemanticBackend,
+    build_prompt_context, BuiltinProvider, CloudSemanticProvider, KumruSemanticProvider, PowerProbe, SemanticBackend,
     SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
@@ -331,6 +331,8 @@ where
     renderer: R,
     semantic: Arc<dyn SemanticProvider>,
     semantic_backend: Option<Arc<SemanticBackend>>,
+    /// The small model inside the app, for whenever the one above is off or not ready.
+    builtin_model: Option<Arc<SemanticBackend>>,
     generic_semantic_worker: Option<GenericSemanticWorker>,
     power_probe: Arc<dyn PowerProbe>,
     cached_semantic_slot: Option<(String, Vec<SemanticCandidate>)>,
@@ -373,6 +375,7 @@ where
             renderer,
             semantic: Arc::new(NoOpSemanticProvider),
             semantic_backend: None,
+            builtin_model: None,
             generic_semantic_worker: None,
             power_probe: Arc::new(SystemPowerProbe::new()),
             cached_semantic_slot: None,
@@ -454,6 +457,30 @@ where
         self.semantic_backend = Some(backend);
         self.generic_semantic_worker = None;
         self
+    }
+
+    /// Attaches the small model that ships with the app. It is part of the light engine: it answers
+    /// while the user's larger model is off, resting on battery or still starting.
+    pub fn with_builtin_model(mut self, model: Arc<BuiltinProvider>) -> Self {
+        self.builtin_model = Some(Arc::new(SemanticBackend::Builtin(model)));
+        self
+    }
+
+    /// The model to ask right now.
+    fn active_backend(&self) -> Option<&Arc<SemanticBackend>> {
+        let chosen = self.semantic_backend.as_ref();
+        let ready = chosen.filter(|b| {
+            b.is_power_permitted() && (b.is_healthy() || matches!(***b, SemanticBackend::Cloud(_)))
+        });
+        ready.or(self.builtin_model.as_ref()).or(chosen)
+    }
+
+    /// Whether any model may be asked in the current mode and power state.
+    fn may_ask_model(&self) -> bool {
+        match self.active_backend() {
+            Some(backend) => backend.is_power_permitted(),
+            None => self.is_semantic_power_permitted(),
+        }
     }
 
     /// Attaches a Phase-2 [`KumruSemanticProvider`] with full shortlist caching, server supervision,
@@ -771,6 +798,16 @@ where
             SnippetMatch::None => {}
         }
         let app = AppCategory::General;
+        if let Some(SemanticBackend::Builtin(model)) = self.active_backend().map(Arc::as_ref) {
+            // Quick enough to wait for.
+            if model.answer_for(&state).is_none() {
+                let _ = model.predict_sync(&state);
+            }
+            if let Some(best) = self.blended_suggestion_for(&state, app) {
+                let took = started.elapsed().as_secs_f32() * 1000.0;
+                return best.map(|(s, _)| (s, took));
+            }
+        }
         let sug = if let Some(suggester) = self.style_suggest_fn {
             suggester(
                 &self.engine,
@@ -1119,9 +1156,9 @@ where
     #[inline]
     fn is_cloud_backend(&self) -> bool {
         matches!(
-            self.semantic_backend.as_deref(),
+            self.active_backend().map(Arc::as_ref),
             Some(SemanticBackend::Cloud(_))
-        ) || self.semantic_mode() == SemanticMode::Gemini
+        ) || (self.builtin_model.is_none() && self.semantic_mode() == SemanticMode::Gemini)
     }
 
     fn arm_typing_pause_if_needed(&mut self, timestamp_ms: u64) {
@@ -1135,17 +1172,17 @@ where
 
     #[inline]
     fn has_semantic_backend(&self) -> bool {
-        self.semantic_backend.is_some() || self.generic_semantic_worker.is_some()
+        self.active_backend().is_some() || self.generic_semantic_worker.is_some()
     }
 
     fn dispatch_semantic_request(&mut self) {
-        if !self.has_semantic_backend() || !self.is_semantic_power_permitted() {
+        if !self.has_semantic_backend() || !self.may_ask_model() {
             return;
         }
         if self.input_state.is_desynced() || !self.focus.can_suggest() {
             return;
         }
-        if let Some(ref backend) = self.semantic_backend {
+        if let Some(backend) = self.active_backend() {
             let _ = backend.request_prediction_for_app(
                 &self.input_state,
                 Some(self.focus.app_category),
@@ -1167,7 +1204,7 @@ where
     }
 
     fn cancel_pending_semantic_requests(&self) {
-        if let Some(ref backend) = self.semantic_backend {
+        for backend in self.semantic_backend.iter().chain(&self.builtin_model) {
             backend.cancel_pending();
         }
         if let Some(ref worker) = self.generic_semantic_worker {
@@ -1181,17 +1218,17 @@ where
         self.cached_semantic_slot = None;
         self.chain_state = None;
         self.cancel_pending_semantic_requests();
-        if let Some(ref backend) = self.semantic_backend {
+        for backend in self.semantic_backend.iter().chain(&self.builtin_model) {
             backend.clear_shortlist_cache();
         }
     }
 
     fn poll_and_apply_async_semantic(&mut self, now_ms: u64) -> Result<bool, CoreError> {
-        if !self.is_semantic_power_permitted() {
+        if !self.may_ask_model() {
             return Ok(false);
         }
 
-        let res_opt = if let Some(ref backend) = self.semantic_backend {
+        let res_opt = if let Some(backend) = self.active_backend() {
             backend.poll_latest_result(self.chain_state.as_ref().unwrap_or(&self.input_state))
         } else if let Some(ref worker) = self.generic_semantic_worker {
             worker.poll_latest(self.chain_state.as_ref().unwrap_or(&self.input_state))
@@ -1210,7 +1247,7 @@ where
         }
 
         // The local model's answer is weighed against the Tier-1 engine.
-        if self.semantic_backend.is_some() {
+        if self.active_backend().is_some() {
             let chain = self.chain_state.clone();
             let next_word = chain.is_some() || self.input_state.current_word().is_empty();
             let real = chain.map(|c| std::mem::replace(&mut self.input_state, c));
@@ -1453,19 +1490,23 @@ where
     /// together. `None` if the model has nothing to say here, `Some(None)` if both together are not
     /// sure enough.
     fn blended_suggestion(&self) -> Option<Option<(Suggestion, String)>> {
-        let (answer, rules) = self
-            .semantic_backend
-            .as_ref()?
-            .local_answer(&self.input_state)?;
-        let typed = self.input_state.current_word();
-        let app = self.focus.app_category;
+        self.blended_suggestion_for(&self.input_state, self.focus.app_category)
+    }
+
+    fn blended_suggestion_for(
+        &self,
+        state: &InputState,
+        app: AppCategory,
+    ) -> Option<Option<(Suggestion, String)>> {
+        let (answer, rules) = self.active_backend()?.local_answer(state)?;
+        let typed = state.current_word();
         let tier1 = if typed.is_empty() {
             self.next_words_fn
-                .map(|f| f(&self.engine, &self.input_state, app, &self.style, 40))
+                .map(|f| f(&self.engine, state, app, &self.style, 40))
         } else {
             let deasciify = self.config.deasciify_enabled;
             self.word_ends_fn
-                .map(|f| f(&self.engine, &self.input_state, app, deasciify, &self.style, 40))
+                .map(|f| f(&self.engine, state, app, deasciify, &self.style, 40))
         };
         let tier1 = tier1.unwrap_or_default();
         // Corrections of what was typed are not completions; the Tier-1 engine decides those.
@@ -1483,7 +1524,7 @@ where
     }
 
     fn select_best_suggestion(&self) -> Option<(Suggestion, String)> {
-        if self.is_semantic_power_permitted() {
+        if self.may_ask_model() {
             if let Some(best) = self.blended_suggestion() {
                 return best;
             }
@@ -1513,13 +1554,13 @@ where
     }
 
     fn select_cached_semantic_suggestion(&self) -> Option<(Suggestion, String)> {
-        if !self.is_semantic_power_permitted() {
+        if !self.may_ask_model() {
             return None;
         }
         let current_word = self.input_state.current_word();
 
         // 1. Check semantic backend's internal slot shortlist cache if attached.
-        if let Some(ref backend) = self.semantic_backend {
+        if let Some(backend) = self.active_backend() {
             if let Some(sug) = backend.suggest_from_cached_shortlist(&self.input_state) {
                 if sug.confidence() >= self.config.min_confidence {
                     let target = self.resolve_candidate_target_word(current_word, &sug);
@@ -2917,6 +2958,47 @@ mod tests {
         assert!(!ctrl.toggle_semantic());
         assert_eq!(ctrl.semantic_mode(), SemanticMode::Off);
         assert!(!ctrl.is_semantic_enabled());
+    }
+
+    #[test]
+    fn the_small_model_steps_in_while_the_large_one_is_off() {
+        // The model file is not part of the repository; without it there is nothing to test.
+        let file = "artifacts/tier15/trflow-30m-q8_0.gguf";
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let Some(path) = root.ancestors().map(|d| d.join(file)).find(|p| p.is_file()) else {
+            return;
+        };
+        let small = BuiltinProvider::open(&path, semantic_llm::BUILTIN_RULES).unwrap();
+        let large = KumruSemanticProvider::with_endpoint(
+            "127.0.0.1",
+            1,
+            semantic_llm::KumruConfig { mode: SemanticMode::Off, ..Default::default() },
+        );
+        let mut ctrl = make_controller()
+            .with_kumru_provider(Arc::new(large))
+            .with_builtin_model(Arc::new(small));
+        let is_small = |c: &TestController| {
+            matches!(c.active_backend().map(Arc::as_ref), Some(SemanticBackend::Builtin(_)))
+        };
+        assert!(is_small(&ctrl) && ctrl.may_ask_model());
+        // What the user switched off still shows as off.
+        assert_eq!(ctrl.semantic_mode(), SemanticMode::Off);
+
+        for (text, at) in [("çok", 900), ("teşekkür", 1000)] {
+            let action = EditAction::InsertText { text: text.into(), timestamp_ms: at };
+            ctrl.handle_action(action).unwrap();
+            let action = EditAction::WordBoundary { ch: ' ', timestamp_ms: at + 50 };
+            ctrl.handle_action(action).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ctrl.active_backend().unwrap().local_answer(&ctrl.input_state).is_none() {
+            assert!(Instant::now() < deadline, "no answer");
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        // Switched on but not running yet: the small model goes on.
+        ctrl.set_semantic_mode(SemanticMode::On);
+        assert!(is_small(&ctrl));
     }
 
     #[test]

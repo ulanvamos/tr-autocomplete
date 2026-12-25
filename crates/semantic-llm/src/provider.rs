@@ -142,6 +142,32 @@ fn continues_sentence(before: &str, now: &str) -> bool {
     (0..=known.len() - 2).any(|skip| now.starts_with(&known[skip..]))
 }
 
+/// A note found for a sentence stays until the sentence ends: the model then reads the same
+/// beginning each time and only has to process the new words.
+#[derive(Default)]
+pub(crate) struct SentenceNote {
+    /// The sentence so far and the note.
+    found: Option<(String, String)>,
+}
+
+impl SentenceNote {
+    /// The note to put before `prompt`, or nothing. `find` looks one up for the current sentence.
+    pub(crate) fn for_prompt(
+        &mut self,
+        prompt: &str,
+        find: impl FnOnce(&str) -> Option<String>,
+    ) -> &str {
+        let sentence = current_sentence(prompt);
+        let kept = self
+            .found
+            .take()
+            .filter(|(before, _)| continues_sentence(before, sentence))
+            .map(|(_, text)| text);
+        self.found = kept.or_else(|| find(sentence)).map(|text| (sentence.to_string(), text));
+        self.found.as_ref().map_or("", |(_, text)| text)
+    }
+}
+
 enum WorkerBackend {
     Managed(Box<LlamaServerProcess>),
     External {
@@ -580,8 +606,7 @@ fn run_worker_loop(
     let idle_tick = Duration::from_millis(250);
     let mut taken_generation = 0u64;
     let mut last_health_check: Option<Instant> = None;
-    // Sentence being typed and the personal note that goes with it.
-    let mut note: Option<(String, String)> = None;
+    let mut note = SentenceNote::default();
 
     loop {
         // Every way of finishing a request leads back here.
@@ -696,21 +721,11 @@ fn run_worker_loop(
             continue;
         }
 
-        // A note found for this sentence stays until the sentence ends: the model then reads the same
-        // beginning each time and only has to process the new words.
-        let sentence = current_sentence(&req.context.prompt);
-        if !note.as_ref().is_some_and(|(s, _)| continues_sentence(s, sentence)) {
-            note = None;
-        }
-        let found = note.take().map(|(_, text)| text).or_else(|| {
+        let prefix = note.for_prompt(&req.context.prompt, |_| {
             let rag = rag_engine.lock().ok().and_then(|g| g.as_ref().cloned())?;
             rag.retrieve_context(&req.context.prompt, 1, 260)
         });
-        note = found.map(|text| (sentence.to_string(), text));
-        let enriched_prompt = match &note {
-            Some((_, prefix)) => format!("{prefix}{}", req.context.prompt),
-            None => req.context.prompt.clone(),
-        };
+        let enriched_prompt = format!("{prefix}{}", req.context.prompt);
         let next_word = req.context.current_word.is_empty();
         let spaces_last = config.space_style == SpaceStyle::Last;
         let prompt = if next_word && spaces_last {

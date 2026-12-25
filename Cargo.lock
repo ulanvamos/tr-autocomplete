@@ -464,6 +464,7 @@ dependencies = [
  "style-profile",
  "tempfile",
  "thiserror 2.0.21",
+ "tier15-lm",
  "tracing",
  "unicode-normalization",
  "unicode-segmentation",
@@ -650,6 +651,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tier15-lm"
+version = "1.3.0"
+dependencies = [
+ "clap",
+ "core-types",
+ "memmap2",
+ "thiserror 2.0.21",
+ "unicode-normalization",
 ]
 
 [[package]]

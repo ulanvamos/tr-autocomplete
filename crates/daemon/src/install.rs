@@ -118,7 +118,7 @@ fn collect_files(root: &Path, sub: &Path, out: &mut Vec<PathBuf>) -> std::io::Re
 
 /// Deletes files an earlier update replaced.
 pub fn remove_old_files(dir: &Path) {
-    for sub in ["", "artifacts/model"] {
+    for sub in ["", "artifacts/model", "artifacts/tier15"] {
         for entry in fs::read_dir(dir.join(sub)).into_iter().flatten().flatten() {
             if entry.file_name().to_string_lossy().ends_with(OLD_SUFFIX) {
                 let _ = fs::remove_file(entry.path());

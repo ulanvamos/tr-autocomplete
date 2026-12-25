@@ -11,7 +11,7 @@ use core_types::{
     Suggestion, SuggestionEngine,
 };
 
-use semantic_llm::{KumruSemanticProvider, SemanticCandidate};
+use semantic_llm::{SemanticBackend, SemanticCandidate};
 
 use crate::config::DaemonConfig;
 use crate::controller::DaemonController;
@@ -262,7 +262,7 @@ const DEFAULT_LLM_WAIT: Duration = Duration::from_millis(280);
 pub struct ReplayOptions {
     /// Local LLM. The simulated user pauses at every space until its answer is in, so the result
     /// is the best case for someone who reads the suggestions.
-    pub llm: Option<Arc<KumruSemanticProvider>>,
+    pub llm: Option<Arc<SemanticBackend>>,
     /// Longest real time to wait for the LLM; keep it a little above the LLM's hard timeout.
     pub llm_wait: Duration,
     /// Suggest the next word right after an accepted one.
@@ -293,9 +293,13 @@ fn wait_for_llm<E: SuggestionEngine, S: StyleProfileStore>(
     ts_ms: u64,
 ) {
     let Some(llm) = &options.llm else { return };
-    let requested = llm.current_generation_id();
+    let is_done = || match llm.as_ref() {
+        SemanticBackend::Kumru(k) => k.answered_generation_id() >= k.current_generation_id(),
+        SemanticBackend::Builtin(b) => b.answered_generation_id() >= b.current_generation_id(),
+        SemanticBackend::Cloud(_) => true,
+    };
     let deadline = Instant::now() + options.llm_wait;
-    while Instant::now() < deadline && llm.answered_generation_id() < requested {
+    while Instant::now() < deadline && !is_done() {
         std::thread::sleep(Duration::from_millis(1));
     }
     controller.tick(ts_ms);
@@ -362,7 +366,10 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
         controller = controller.with_word_ends(f);
     }
     if let Some(llm) = &options.llm {
-        controller = controller.with_kumru_provider(Arc::clone(llm));
+        controller = match llm.as_ref() {
+            SemanticBackend::Builtin(b) => controller.with_builtin_model(Arc::clone(b)),
+            _ => controller.with_semantic_backend(Arc::clone(llm)),
+        };
     }
 
     let mut acc = MetricsAccumulator::default();
@@ -463,7 +470,7 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                 if top3.iter().take(3).any(matches_next) {
                     acc.next_word_top3_hits += 1;
                 }
-                let answer = options.llm.as_ref().and_then(|l| l.answer_for(controller.input_state()));
+                let answer = options.llm.as_ref().and_then(|l| l.local_answer(controller.input_state()));
                 if let Some((answer, rules)) = answer {
                     let tier1 = next_word_top_k.map_or_else(Vec::new, |f| {
                         f(

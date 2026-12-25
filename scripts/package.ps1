@@ -20,6 +20,9 @@ try {
         if (-not (Test-Path "artifacts\model\$f")) { throw "Missing artifacts\model\$f" }
     }
 
+    $builtin = 'artifacts\tier15\trflow-30m-q8_0.gguf'
+    if (-not (Test-Path $builtin)) { throw "Missing $builtin" }
+
     # Staged under target\ so a dist\TRFlow folder in use (with downloaded models) is never touched.
     $stageRoot = Join-Path $root 'target\package'
     $app = Join-Path $stageRoot 'TRFlow'
@@ -27,6 +30,9 @@ try {
     New-Item -ItemType Directory -Force "$app\artifacts\model" | Out-Null
     Copy-Item 'target\release\TRFlow.exe', 'PRIVACY.md', 'LICENSE', 'packaging\README-KULLANIM.txt' $app
     foreach ($f in $modelFiles) { Copy-Item "artifacts\model\$f" "$app\artifacts\model" }
+
+    New-Item -ItemType Directory -Force "$app\artifacts\tier15" | Out-Null
+    Copy-Item $builtin "$app\artifacts\tier15"
 
     New-Item -ItemType Directory -Force dist | Out-Null
     $zip = Join-Path $root "dist\TRFlow-v$version-win64.zip"

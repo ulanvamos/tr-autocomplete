@@ -29,7 +29,8 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use semantic_llm::{
-    space_style, KumruConfig, KumruSemanticProvider, LlamaServerConfig, SemanticMode, SemanticRules,
+    space_style, BuiltinProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig, SemanticBackend,
+    SemanticMode, SemanticRules, BUILTIN_RULES,
     DEFAULT_LLAMA_SERVER_PATH, GPU_N_PREDICT,
 };
 
@@ -89,6 +90,10 @@ struct CliArgs {
     #[arg(long, num_args = 1..)]
     rules: Vec<String>,
 
+    /// The small model that runs inside the app, instead of a llama-server model.
+    #[arg(long)]
+    builtin_model: Option<PathBuf>,
+
     /// Port of an already running llama-server on this computer. `--llm-model` then only tells
     /// which model it runs.
     #[arg(long)]
@@ -104,8 +109,7 @@ struct CliArgs {
 }
 
 /// Reads `name=value` pairs into [`SemanticRules`], for trying out other limits.
-fn parse_rules(pairs: &[String]) -> Result<SemanticRules, String> {
-    let mut r = SemanticRules::default();
+fn parse_rules(pairs: &[String], mut r: SemanticRules) -> Result<SemanticRules, String> {
     for pair in pairs {
         let (name, value) = pair.split_once('=').ok_or(format!("Expected name=value: {pair}"))?;
         let v: f32 = value.parse().map_err(|e| format!("{pair}: {e}"))?;
@@ -158,14 +162,19 @@ fn parse_nlp(pairs: &[String]) -> Result<NlpConfig, String> {
     Ok(c)
 }
 
-fn start_llm(args: &CliArgs) -> Result<Option<Arc<KumruSemanticProvider>>, String> {
+fn start_llm(args: &CliArgs) -> Result<Option<Arc<SemanticBackend>>, String> {
+    if let Some(path) = &args.builtin_model {
+        let provider = BuiltinProvider::open(path, parse_rules(&args.rules, BUILTIN_RULES)?)
+            .map_err(|e| e.to_string())?;
+        return Ok(Some(Arc::new(SemanticBackend::Builtin(Arc::new(provider)))));
+    }
     let timeout = Duration::from_millis(args.llm_timeout_ms);
     let config = KumruConfig {
         mode: SemanticMode::On,
         hard_timeout: timeout,
         battery_hard_timeout: timeout,
         n_predict: args.n_predict,
-        rules: parse_rules(&args.rules)?,
+        rules: parse_rules(&args.rules, SemanticRules::default())?,
         space_style: args.llm_model.as_deref().map(space_style).unwrap_or_default(),
         ..KumruConfig::default()
     };
@@ -186,7 +195,7 @@ fn start_llm(args: &CliArgs) -> Result<Option<Arc<KumruSemanticProvider>>, Strin
     for _ in 0..600 {
         provider.ping_health();
         if provider.is_healthy() {
-            return Ok(Some(Arc::new(provider)));
+            return Ok(Some(Arc::new(SemanticBackend::Kumru(Arc::new(provider)))));
         }
         std::thread::sleep(Duration::from_millis(100));
     }

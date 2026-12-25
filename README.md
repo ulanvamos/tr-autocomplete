@@ -22,6 +22,7 @@ Klavye & Odak (WH_KEYBOARD_LL + UIA Fail-Closed Parola/Uygulama Kapısı)
   ├──▶ Katman 1 · Tier-1 Motoru (<1 ms P95)
   │      Zero-copy mmap FST sözlük + Modified Kneser-Ney 4-gram
   │      Türkçe ses olayları, kesme eki (Docker'ı, İstanbul'da) & Deasciifier
+  │    + TR-Flow-30M: uygulamanın içinde, 2 işlemci çekirdeğinde çalışan 33 MB'lık dil modeli
   │
   ├──▶ Katman 2 · Yerel Türkçe LLM (llama-server, prizde otomatik / pilde kapalı)
   │      Ulanvamos-Bilge-5B WSP · Kumru-2B WSP · Kumru-Mini-15L WSP
@@ -47,6 +48,7 @@ Direct2D / DirectWrite Arayüzü
 | `crates/model-format` | `memmap2` tabanlı FST sözlük, Deasciifier tabloları ve CSR 4-gram okuyucu |
 | `crates/nlp-engine` | `<1 ms` istatistiksel tahmin, Türkçe morfoloji ve bağlamsal Deasciifier |
 | `crates/semantic-llm` | Yönetilen `llama-server` istemcisi, güç politikası ve Türkçe Auto-RAG motoru |
+| `crates/tier15-lm` | Uygulamayla gelen 30M parametreli modeli çalıştıran saf Rust motor (sunucu ve ekran kartı gerekmez) |
 | `crates/style-profile` | DPAPI şifreli yerel stil profili ve PII / TCKN / IBAN / kart / OTP filtresi |
 | `crates/win-platform` | Klavye kancası, `SendInput` atomik metin ekleme ve UIA parola/kara liste koruması |
 | `crates/overlay-ui` | Direct2D hayalet metin, yüzen öneri hapı ve alt durum kapsülü |
@@ -83,13 +85,14 @@ Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek 
 | Yapılandırma | Ortanca (P50) | P95 | VRAM | Motor RAM |
 | :--- | ---: | ---: | ---: | ---: |
 | Tier-1 (LLM kapalı) | <1 ms | 1.3 ms | – | – |
+| TR-Flow-30M `Q8_0` · 2 işlemci çekirdeği (uygulamayla gelir) | 13 ms | 20 ms | – | ~35 MB |
 | Kumru-Mini-15L `IQ4_XS` · Vulkan (otomatik kurulan) | 50 ms | 54 ms | 1.1 GB | ~1.2 GB |
 | Kumru-2B `Q4_K_M` · Vulkan (otomatik kurulan) | 60 ms | 66 ms | 1.4 GB | ~1.6 GB |
 | Kumru-2B `Q4_K_M` · CUDA (elle kurulan) | 43 ms | 61 ms | 1.5 GB | ~1.8 GB |
 | Kumru-Mini-15L `IQ4_XS` · yalnızca CPU | 190 ms | 215 ms | – | ~1.1 GB |
 
 - **TRFlow.exe boştayken:** ~73 MB RAM, ~%1 tek çekirdek CPU.
-- **Tuş tasarrufu** (eğitimde kullanılmamış 300 web/haber/sohbet cümlesi): Tier-1 %14.5, Tier-1 + Kumru-Mini-15L %17.2, Tier-1 + Kumru-2B %17.9. Kalıp ifadelerin sık geçtiği mesaj ve e-postalarda oran belirgin biçimde yükselir (24 cümlelik senaryo setinde yaklaşık %34-38).
+- **Tuş tasarrufu** (eğitimde kullanılmamış 300 web/haber/sohbet cümlesi): yalnızca sözlük %14.5, hafif motor (sözlük + TR-Flow-30M) %17.8, sözlük + Kumru-Mini-15L %17.2, sözlük + Kumru-2B %17.9. Kalıp ifadelerin sık geçtiği mesaj ve e-postalarda oran belirgin biçimde yükselir (24 cümlelik senaryo setinde yaklaşık %34-38).
 - Vulkan motorunun bir bilgisayardaki **ilk** açılışı bir dakikayı bulabilir; sonrakiler birkaç saniyedir.
 
 Kendi sisteminizde ölçmek için: `cargo run --release -p semantic-llm --bin kumru-bench -- --llm-model <model.gguf>` ve `cargo run --release -p replay_eval -- --llm-model <model.gguf>`.
@@ -135,4 +138,5 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -SkipBuild
 - **TR Flow & Kumru-2B Tabanı:** Apache-2.0 ([LICENSE](./LICENSE)).
 - **Yerel AI motoru:** [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), kurulum sırasında resmî sürümünden indirilir.
 - **Pencere:** Microsoft [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) yükleyicisi ([lisans](./crates/daemon/assets/WebView2Loader-LICENSE.txt)).
+- **TR-Flow-30M:** [FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) Türkçe bölümü ([ODC-BY 1.0](https://opendatacommons.org/licenses/by/1-0/)) ve [OPUS-100](https://huggingface.co/datasets/Helsinki-NLP/opus-100) İngilizce-Türkçe metinleriyle eğitildi.
 - **Bilge Türev Modelleri:** **Bilge ile geliştirilmiştir / Built with Bilge** — [TÜBİTAK Bilge Community License (`bilge-community-1.0`)](https://www.bilge.gov.tr/license/). Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.

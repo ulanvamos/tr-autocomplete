@@ -8,6 +8,7 @@
 mod child_guard;
 pub mod client;
 pub mod answer;
+pub mod builtin;
 pub mod embedding;
 pub mod cloud;
 pub mod gemini;
@@ -26,6 +27,7 @@ pub use client::{
     SemanticCandidate, TokenLogprobItem, TokenProbItem, TokenProbabilityEntry,
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
+pub use builtin::{BuiltinProvider, BUILTIN_RULES};
 pub use gguf::space_style;
 pub use embedding::{
     cosine_similarity, delete_vector_cache, l2_normalize, parse_embedding_response, resolve_default_embedding_model_path,
@@ -62,6 +64,8 @@ pub use server::{
 pub enum SemanticBackend {
     Kumru(Arc<KumruSemanticProvider>),
     Cloud(Arc<CloudSemanticProvider>),
+    /// The small model inside the app.
+    Builtin(Arc<BuiltinProvider>),
 }
 
 impl SemanticBackend {
@@ -71,6 +75,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(_) => "Kumru",
             Self::Cloud(_) => "Bulut",
+            Self::Builtin(_) => "TR Flow 30M",
         }
     }
 
@@ -80,6 +85,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.mode(),
             Self::Cloud(g) => g.mode(),
+            Self::Builtin(b) => b.mode(),
         }
     }
 
@@ -88,6 +94,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.set_mode(mode),
             Self::Cloud(g) => g.set_mode(mode),
+            Self::Builtin(b) => b.set_mode(mode),
         }
     }
 
@@ -96,6 +103,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.toggle_enabled(),
             Self::Cloud(g) => g.toggle_enabled(),
+            Self::Builtin(b) => b.toggle_enabled(),
         }
     }
 
@@ -105,6 +113,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.is_power_permitted(),
             Self::Cloud(g) => g.is_power_permitted(),
+            Self::Builtin(b) => b.is_power_permitted(),
         }
     }
 
@@ -114,6 +123,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.is_healthy(),
             Self::Cloud(g) => g.is_healthy(),
+            Self::Builtin(_) => true,
         }
     }
 
@@ -123,6 +133,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.is_active(),
             Self::Cloud(g) => g.is_active(),
+            Self::Builtin(b) => b.is_power_permitted(),
         }
     }
 
@@ -131,6 +142,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.cancel_pending(),
             Self::Cloud(g) => g.cancel_pending(),
+            Self::Builtin(b) => b.cancel_pending(),
         }
     }
 
@@ -139,6 +151,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.clear_shortlist_cache(),
             Self::Cloud(g) => g.clear_shortlist_cache(),
+            Self::Builtin(b) => b.clear_shortlist_cache(),
         }
     }
 
@@ -147,6 +160,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.suggest_from_cached_shortlist(state),
             Self::Cloud(g) => g.suggest_from_cached_shortlist(state),
+            Self::Builtin(b) => b.suggest_from_cached_shortlist(state),
         }
     }
 
@@ -156,6 +170,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.answer_for(state),
             Self::Cloud(_) => None,
+            Self::Builtin(b) => b.answer_for(state),
         }
     }
 
@@ -164,6 +179,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.request_prediction(state),
             Self::Cloud(g) => g.request_prediction(state),
+            Self::Builtin(b) => b.request_prediction(state),
         }
     }
 
@@ -176,6 +192,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.request_prediction(state),
             Self::Cloud(g) => g.request_prediction_for_app(state, app),
+            Self::Builtin(b) => b.request_prediction(state),
         }
     }
 
@@ -187,6 +204,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.poll_latest_result(current_state),
             Self::Cloud(g) => g.poll_latest_result(current_state),
+            Self::Builtin(b) => b.poll_latest_result(current_state),
         }
     }
 
@@ -195,6 +213,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.predict_sync(state),
             Self::Cloud(g) => g.predict_sync(state),
+            Self::Builtin(b) => b.predict_sync(state),
         }
     }
 
@@ -203,6 +222,7 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.shutdown(),
             Self::Cloud(g) => g.shutdown(),
+            Self::Builtin(b) => b.shutdown(),
         }
     }
 }
@@ -217,6 +237,7 @@ impl SemanticProvider for SemanticBackend {
         match self {
             Self::Kumru(k) => k.suggest_async(state, app, deasciify_enabled),
             Self::Cloud(g) => g.suggest_async(state, app, deasciify_enabled),
+            Self::Builtin(b) => b.suggest_async(state, app, deasciify_enabled),
         }
     }
 }

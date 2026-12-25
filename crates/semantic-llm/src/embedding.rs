@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use core_types::{tr_to_lowercase, CoreError};
+use core_types::{is_common_word, tr_to_lowercase, CoreError};
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
@@ -708,7 +708,7 @@ impl TurkishRagEngine {
         };
 
         let mut q_tokens = tokenize_turkish(query);
-        q_tokens.retain(|t| !COMMON_WORDS.contains(&t.as_str()));
+        q_tokens.retain(|t| !is_common_word(t));
         let mut neural_scores: HashMap<u64, f32> = HashMap::new();
         let mut lexical_scores: HashMap<u64, f32> = HashMap::new();
 
@@ -963,16 +963,6 @@ fn truncate_snippet(text: &str, max_chars: usize) -> String {
     out.push('…');
     out
 }
-
-/// Words found in almost any sentence; sharing them says nothing about the topic.
-const COMMON_WORDS: &[&str] = &[
-    "ama", "ancak", "bana", "bazı", "ben", "beni", "benim", "bile", "bir", "biraz", "biz", "bizim",
-    "böyle", "bugün", "buna", "bunu", "bunun", "çok", "çünkü", "daha", "dahi", "değil", "diye",
-    "eğer", "gibi", "göre", "hem", "hep", "her", "hiç", "için", "ile", "ise", "kadar", "karşı",
-    "kendi", "mı", "nasıl", "neden", "olan", "olarak", "olduğu", "oldu", "olur", "ona", "onu",
-    "onun", "orada", "sadece", "sana", "sen", "seni", "senin", "siz", "sizin", "son", "sonra",
-    "şey", "şimdi", "şöyle", "tüm", "var", "veya", "yani", "yine", "yok",
-];
 
 fn tokenize_turkish(text: &str) -> Vec<String> {
     tr_to_lowercase(text)

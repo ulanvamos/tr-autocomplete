@@ -384,7 +384,7 @@
         <div id="coach" role="status" style="display:none;"><span id="coach-text"></span><button id="btn-coach" class="btn-primary sm">Geç</button></div>
         <div class="try" style="margin-bottom:18px;">
           <span>
-            <button class="link starter-chip" data-sample="Ekteki raporu bilgilerinize ">Ekteki raporu bilgilerinize</button>
+            <button class="link starter-chip" data-sample="Görüşmek üz">Görüşmek üz</button>
             <button class="link starter-chip" data-sample="Merhaba, toplantı iç">Merhaba, toplantı iç</button>
             <button class="link starter-chip" data-sample="cok guzel">cok guzel</button>
           </span>
@@ -556,7 +556,7 @@
         <p>Parola alanlarında, kod editörlerinde ve terminalde kendini kapatır. Kimlik, IBAN, kart ve doğrulama kodu kaydetmez.</p>
         <p>Yalnızca kendi API anahtarını kullanırsan, tamamlanan cümle seçtiğin servise gönderilir.</p>
         <p><button id="btn-open-legal" class="btn-secondary sm">KVKK ve koşulların tamamı</button></p>
-        <p class="small">TR Flow ve Kumru: Apache-2.0. llama.cpp: MIT. Ulanvamos-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong>: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir. <span id="app-version"></span></p>
+        <p class="small">TR Flow ve Kumru: Apache-2.0. llama.cpp: MIT. Hafif motorun modeli FineWeb-2 (ODC-BY 1.0) ve OPUS-100 metinleriyle eğitildi. Ulanvamos-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong>: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir. <span id="app-version"></span></p>
       </div>
       <div>
         <div class="row"><div><b>Ne kaydettiğini gör</b><p>Notların, hatırlanan cümleler, öğrenilen kelimeler ve kısayolların.</p></div><button id="btn-see-memory" class="btn-primary sm">Göster</button></div>
@@ -2135,9 +2135,9 @@
 
     // ==================== THE USER'S OWN API ====================
     const AI_NOTES = {
-      auto: "Prizdeyken yerel yapay zekâ, pildeyken hafif motor çalışır.",
+      auto: "Prizdeyken indirdiğin model, pildeyken hafif motor çalışır.",
       on: "Bu bilgisayardaki model her zaman çalışır.",
-      off: "Sözlükle çalışır. En hızlı ve en az pil harcayan seçenek.",
+      off: "Uygulamanın içindeki küçük Türkçe modelle çalışır. İndirme istemez, en az pili harcar.",
       gemini: "Kendi anahtarınla bir yapay zekâ servisi kullanırsın. Tamamlanan cümle o servise gönderilir."
     };
     let cloudServices = [];
