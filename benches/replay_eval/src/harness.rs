@@ -11,11 +11,12 @@ use core_types::{
     Suggestion, SuggestionEngine,
 };
 
-use semantic_llm::{SemanticBackend, SemanticCandidate};
+use nlp_engine::{SilenceReason, SuggestDiagnostic};
+use semantic_llm::{AnswerSilenceReason, SemanticBackend, SemanticCandidate};
 
 use crate::config::DaemonConfig;
 use crate::controller::DaemonController;
-use crate::metrics::{MetricsAccumulator, ScenarioMetrics};
+use crate::metrics::{DiagnosticStats, MetricsAccumulator, ScenarioMetrics};
 use crate::scenarios::ReplayScenario;
 
 /// Lightweight reference adapter allowing a single loaded `SuggestionEngine` to be shared
@@ -234,6 +235,10 @@ pub fn run_scenario<E: SuggestionEngine, S: StyleProfileStore>(
 pub type NextWordTopKFn<E> =
     fn(&E, &InputState, AppCategory, &dyn StyleProfileStore, usize) -> Vec<Suggestion>;
 
+/// Optional diagnostic hook matching the Tier-1 decision path for `--diagnose`.
+pub type DiagnoseFn<E> =
+    fn(&E, &InputState, AppCategory, bool, &dyn StyleProfileStore, usize) -> (Vec<Suggestion>, SuggestDiagnostic);
+
 /// Executes a single Turkish replay scenario with an optional direct style-aware suggester hook
 /// (e.g., wiring `TurkishNlpEngine::suggest_candidates_with_style`).
 #[allow(dead_code)]
@@ -249,7 +254,12 @@ pub fn run_scenario_with_suggester<'a, E: SuggestionEngine, S: StyleProfileStore
         engine,
         style,
         max_p95_ms,
-        EngineHooks { suggest: style_suggester, next_words: None, word_ends: None },
+        EngineHooks {
+            suggest: style_suggester,
+            next_words: None,
+            word_ends: None,
+            diagnose: None,
+        },
         &ReplayOptions::default(),
     )
 }
@@ -267,6 +277,8 @@ pub struct ReplayOptions {
     pub llm_wait: Duration,
     /// Suggest the next word right after an accepted one.
     pub chain: bool,
+    /// Collect silence-reason & candidate-coverage diagnostics (`--diagnose`).
+    pub diagnose: bool,
 }
 
 impl Default for ReplayOptions {
@@ -275,6 +287,7 @@ impl Default for ReplayOptions {
             llm: None,
             llm_wait: DEFAULT_LLM_WAIT,
             chain: true,
+            diagnose: false,
         }
     }
 }
@@ -329,6 +342,7 @@ pub struct EngineHooks<E> {
     /// Next words and word completions with their probability, without deciding what to show.
     pub next_words: Option<NextWordTopKFn<E>>,
     pub word_ends: Option<crate::controller::StyleAwareSuggestFn<E>>,
+    pub diagnose: Option<DiagnoseFn<E>>,
 }
 
 /// Same as [`run_scenario_with_suggester`] with an optional ungated Top-K next-word evaluator hook.
@@ -340,7 +354,12 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
     hooks: EngineHooks<EngineRef<'a, E>>,
     options: &ReplayOptions,
 ) -> Result<(ScenarioMetrics, Vec<f64>), CoreError> {
-    let EngineHooks { suggest: style_suggester, next_words: next_word_top_k, word_ends } = hooks;
+    let EngineHooks {
+        suggest: style_suggester,
+        next_words: next_word_top_k,
+        word_ends,
+        diagnose: diagnose_fn,
+    } = hooks;
     let platform = MockPlatformAdapter::new(scenario.app_category, scenario.process_name);
     let renderer = HeadlessOverlayRenderer::default();
     let config = DaemonConfig {
@@ -373,6 +392,7 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
     }
 
     let mut acc = MetricsAccumulator::default();
+    acc.diagnostics.enabled = options.diagnose;
     let mut ts_ms: u64 = 1_000;
 
     for case in &scenario.cases {
@@ -408,6 +428,7 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
             if controller.input_state().has_pending_undo() {
                 wait_for_llm(&mut controller, options, ts_ms);
                 if let Some(suggestion) = controller.active_suggestion().cloned() {
+                    acc.keystroke_opportunities += 1;
                     acc.suggestions_shown += 1;
                     let matched = matching_words(&suggestion, &target_words[word_idx..]);
                     if matched > 0 {
@@ -429,6 +450,10 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
             if word_idx > 0 {
                 wait_for_llm(&mut controller, options, ts_ms);
                 acc.next_word_opportunities += 1;
+                acc.keystroke_opportunities += 1;
+                if options.diagnose {
+                    acc.diagnostics.buckets[0].opportunities += 1;
+                }
                 let top3 = match next_word_top_k {
                     Some(f) => f(
                         &EngineRef(engine),
@@ -500,6 +525,9 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
 
                 if let Some(suggestion) = controller.active_suggestion().cloned() {
                     acc.suggestions_shown += 1;
+                    if options.diagnose {
+                        acc.diagnostics.buckets[0].shown += 1;
+                    }
                     let matched = matching_words(&suggestion, &target_words[word_idx..]);
                     if matched > 0 {
                         ts_ms += 160;
@@ -509,12 +537,30 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                         })?;
                         acc.record_latency(t0.elapsed().as_secs_f64() * 1000.0);
                         acc.suggestions_accepted += 1;
+                        if options.diagnose {
+                            acc.diagnostics.buckets[0].accepted += 1;
+                        }
                         acc.actual_keystrokes += 1;
                         word_idx += matched;
                         // The space (or a chained suggestion) is handled at the top of the loop.
                         continue;
                     }
                     acc.suggestions_mismatched += 1;
+                } else if options.diagnose {
+                    record_silence_diagnostic(
+                        &mut acc.diagnostics,
+                        0,
+                        controller.input_state(),
+                        scenario.app_category,
+                        scenario.deasciify_enabled,
+                        &EngineRef(engine),
+                        controller.style().0,
+                        diagnose_fn,
+                        next_word_top_k,
+                        word_ends,
+                        options.llm.as_deref(),
+                        &target_lower,
+                    );
                 }
             }
 
@@ -535,10 +581,19 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                 })?;
                 acc.record_latency(t0.elapsed().as_secs_f64() * 1000.0);
                 acc.actual_keystrokes += 1;
+                acc.keystroke_opportunities += 1;
                 char_idx += 1;
+                let cur_prefix_len = char_idx;
+                let bucket_idx = DiagnosticStats::bucket_index(cur_prefix_len);
+                if options.diagnose {
+                    acc.diagnostics.buckets[bucket_idx].opportunities += 1;
+                }
 
                 if let Some(suggestion) = controller.active_suggestion().cloned() {
                     acc.suggestions_shown += 1;
+                    if options.diagnose {
+                        acc.diagnostics.buckets[bucket_idx].shown += 1;
+                    }
                     let cur_word = controller.input_state().current_word();
                     let at_end = char_idx == typed_chars.len();
                     let matches_two = two_word_target_lower.as_deref().is_some_and(|two_target| {
@@ -555,13 +610,37 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                         })?;
                         acc.record_latency(t_tab.elapsed().as_secs_f64() * 1000.0);
                         acc.suggestions_accepted += 1;
+                        if options.diagnose {
+                            acc.diagnostics.buckets[bucket_idx].accepted += 1;
+                        }
                         acc.mid_word_completed_words += 1;
                         acc.actual_keystrokes += 1;
                         words_advanced = if matches_two { 2 } else { 1 };
                         break;
                     } else {
                         acc.suggestions_mismatched += 1;
+                        if suggestion_is_valid_prefix(cur_word, &suggestion, &target_lower) {
+                            acc.suggestions_prefix_hit += 1;
+                            if options.diagnose {
+                                acc.diagnostics.buckets[bucket_idx].prefix_hits += 1;
+                            }
+                        }
                     }
+                } else if options.diagnose {
+                    record_silence_diagnostic(
+                        &mut acc.diagnostics,
+                        cur_prefix_len,
+                        controller.input_state(),
+                        scenario.app_category,
+                        scenario.deasciify_enabled,
+                        &EngineRef(engine),
+                        controller.style().0,
+                        diagnose_fn,
+                        next_word_top_k,
+                        word_ends,
+                        options.llm.as_deref(),
+                        &target_lower,
+                    );
                 }
             }
 
@@ -594,6 +673,147 @@ fn type_space<E: SuggestionEngine, S: StyleProfileStore>(
     acc.record_latency(started.elapsed().as_secs_f64() * 1000.0);
     acc.actual_keystrokes += 1;
     Ok(())
+}
+
+/// Returns `true` if a non-exact mid-word suggestion is a valid proper prefix of `target_lower`
+/// that genuinely extends `current_word` (e.g. `öğrenc` -> `öğrenci` when target is `öğrencinin`).
+fn suggestion_is_valid_prefix(
+    current_word: &str,
+    suggestion: &Suggestion,
+    target_lower: &str,
+) -> bool {
+    let cur_len = current_word.chars().count();
+    let cand_lower = match suggestion {
+        Suggestion::AppendSuffix { suffix, .. } => {
+            if suffix.chars().count() < 2 && !(current_word.ends_with('\'') && !suffix.is_empty()) {
+                return false;
+            }
+            tr_to_lowercase(format!("{current_word}{suffix}").trim())
+        }
+        Suggestion::ReplaceCurrentWord {
+            backspaces,
+            replacement,
+            ..
+        } => {
+            let mut chars: Vec<char> = current_word.chars().collect();
+            let keep = chars.len().saturating_sub(*backspaces);
+            chars.truncate(keep);
+            let mut candidate: String = chars.into_iter().collect();
+            candidate.push_str(replacement);
+            tr_to_lowercase(candidate.trim())
+        }
+    };
+    cand_lower != target_lower
+        && cand_lower.chars().count() > cur_len
+        && target_lower.starts_with(cand_lower.as_str())
+}
+
+/// Classifies why a decision point stayed silent and whether `target_lower` (or a valid proper
+/// prefix of `target_lower`) was already present in the ungated candidate list.
+#[allow(clippy::too_many_arguments)]
+fn record_silence_diagnostic<'a, E: SuggestionEngine>(
+    stats: &mut DiagnosticStats,
+    prefix_len: usize,
+    state: &InputState,
+    app: AppCategory,
+    deasciify: bool,
+    engine: &EngineRef<'a, E>,
+    style: &dyn StyleProfileStore,
+    diagnose_fn: Option<DiagnoseFn<EngineRef<'a, E>>>,
+    next_word_top_k: Option<NextWordTopKFn<EngineRef<'a, E>>>,
+    word_ends: Option<crate::controller::StyleAwareSuggestFn<EngineRef<'a, E>>>,
+    llm: Option<&SemanticBackend>,
+    target_lower: &str,
+) {
+    let bucket_idx = DiagnosticStats::bucket_index(prefix_len);
+    stats.buckets[bucket_idx].silent += 1;
+
+    let typed = state.current_word();
+    let typed_chars = typed.chars().count();
+
+    // Check if the blended 30M + Tier-1 path actually made the decision here.
+    if let Some(backend) = llm {
+        if let Some((answer, rules)) = backend.local_answer_for_app(state, app) {
+            let tier1_opts = if typed.is_empty() {
+                next_word_top_k.map_or_else(Vec::new, |f| f(engine, state, app, style, 40))
+            } else {
+                word_ends.map_or_else(Vec::new, |f| f(engine, state, app, deasciify, style, 40))
+            };
+            if !matches!(tier1_opts.first(), Some(Suggestion::ReplaceCurrentWord { .. })) {
+                let whole: Vec<(String, f32)> = tier1_opts
+                    .iter()
+                    .filter(|s| matches!(s, Suggestion::AppendSuffix { .. }))
+                    .map(|s| {
+                        let w = match s {
+                            Suggestion::AppendSuffix { suffix, .. } => {
+                                if typed.is_empty() {
+                                    suffix.trim().to_string()
+                                } else {
+                                    format!("{typed}{suffix}").trim().to_string()
+                                }
+                            }
+                            Suggestion::ReplaceCurrentWord { display, .. } => {
+                                display.trim().to_string()
+                            }
+                        };
+                        (w, s.confidence())
+                    })
+                    .filter(|(w, _)| !w.contains(' '))
+                    .collect();
+                let ranked = answer.rank(&whole, typed, &rules);
+                let reason = match answer.diagnose_choose_from_ranked(&ranked, typed, &rules) {
+                    Ok(_) => SilenceReason::Shown,
+                    Err(AnswerSilenceReason::NoCandidates) => SilenceReason::NoCandidates,
+                    Err(AnswerSilenceReason::BelowThreshold { .. }) => {
+                        SilenceReason::BelowThreshold
+                    }
+                    Err(AnswerSilenceReason::LowMargin { .. }) => SilenceReason::LowMargin,
+                    Err(AnswerSilenceReason::HighEntropy { .. }) => SilenceReason::HighEntropy,
+                };
+                stats.record_reason(prefix_len, reason);
+                let target_in = ranked.iter().any(|c| tr_to_lowercase(&c.word) == target_lower);
+                let prefix_in = !typed.is_empty()
+                    && ranked.iter().any(|c| {
+                        let w = tr_to_lowercase(&c.word);
+                        w != target_lower
+                            && w.chars().count() > typed_chars
+                            && target_lower.starts_with(w.as_str())
+                    });
+                if target_in {
+                    stats.buckets[bucket_idx].target_in_pool_when_silent += 1;
+                }
+                if prefix_in {
+                    stats.buckets[bucket_idx].prefix_in_pool_when_silent += 1;
+                }
+                return;
+            }
+        }
+    }
+
+    // Otherwise Tier-1 made the decision.
+    if let Some(f) = diagnose_fn {
+        let (_, diag) = f(engine, state, app, deasciify, style, 4);
+        stats.record_reason(prefix_len, diag.reason);
+        let target_in = diag
+            .candidates
+            .iter()
+            .any(|(w, ..)| tr_to_lowercase(w) == target_lower);
+        let prefix_in = !typed.is_empty()
+            && diag.candidates.iter().any(|(w, ..)| {
+                let lw = tr_to_lowercase(w);
+                lw != target_lower
+                    && lw.chars().count() > typed_chars
+                    && target_lower.starts_with(lw.as_str())
+            });
+        if target_in {
+            stats.buckets[bucket_idx].target_in_pool_when_silent += 1;
+        }
+        if prefix_in {
+            stats.buckets[bucket_idx].prefix_in_pool_when_silent += 1;
+        }
+    } else {
+        stats.record_reason(prefix_len, SilenceReason::NoCandidates);
+    }
 }
 
 fn suggestion_matches_word(

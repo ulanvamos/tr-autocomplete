@@ -91,6 +91,15 @@ pub struct LocalAnswer {
     pub typed: String,
 }
 
+/// Why [`LocalAnswer::choose_from_ranked`] stayed silent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnswerSilenceReason {
+    NoCandidates,
+    BelowThreshold { best: f32, required: f32 },
+    LowMargin { best: f32, second: f32, required: f32 },
+    HighEntropy { entropy: f32, max: f32 },
+}
+
 impl LocalAnswer {
     /// Reads the response to a prompt that ended with the letters `typed`, or between two words.
     #[must_use]
@@ -321,14 +330,37 @@ impl LocalAnswer {
         typed: &str,
         rules: &SemanticRules,
     ) -> Option<SemanticCandidate> {
-        let mut best = ranked.first()?.clone();
+        self.diagnose_choose_from_ranked(ranked, typed, rules).ok()
+    }
+
+    /// Same decision as [`Self::choose_from_ranked`], returning the exact reason on silence.
+    pub fn diagnose_choose_from_ranked(
+        &self,
+        ranked: &[SemanticCandidate],
+        typed: &str,
+        rules: &SemanticRules,
+    ) -> Result<SemanticCandidate, AnswerSilenceReason> {
+        let Some(mut best) = ranked.first().cloned() else {
+            return Err(AnswerSilenceReason::NoCandidates);
+        };
         let second = ranked.get(1).map_or(0.0, |c| c.confidence);
 
         if !typed.is_empty() {
-            let clear =
-                best.confidence >= rules.min_prefix_prob && best.confidence >= second * 1.15;
+            if best.confidence < rules.min_prefix_prob {
+                return Err(AnswerSilenceReason::BelowThreshold {
+                    best: best.confidence,
+                    required: rules.min_prefix_prob,
+                });
+            }
+            if best.confidence < second * 1.15 {
+                return Err(AnswerSilenceReason::LowMargin {
+                    best: best.confidence,
+                    second,
+                    required: 1.15,
+                });
+            }
             best.confidence = best.confidence.min(0.95);
-            return clear.then_some(best);
+            return Ok(best);
         }
 
         // Everything not listed counts as one more option.
@@ -340,16 +372,32 @@ impl LocalAnswer {
             .filter(|p| *p > 0.001)
             .map(|p| -p * p.log2())
             .sum();
-        let clear = best.confidence >= rules.min_prob
-            && best.confidence - second >= rules.min_margin
-            && entropy <= rules.max_entropy;
+        if best.confidence < rules.min_prob {
+            return Err(AnswerSilenceReason::BelowThreshold {
+                best: best.confidence,
+                required: rules.min_prob,
+            });
+        }
+        if best.confidence - second < rules.min_margin {
+            return Err(AnswerSilenceReason::LowMargin {
+                best: best.confidence,
+                second,
+                required: rules.min_margin,
+            });
+        }
+        if entropy > rules.max_entropy {
+            return Err(AnswerSilenceReason::HighEntropy {
+                entropy,
+                max: rules.max_entropy,
+            });
+        }
         if let Some(phrase) = &self.phrase {
             let head = phrase.split(' ').next().unwrap_or_default();
             if tr_to_lowercase(head) == tr_to_lowercase(&best.word) {
                 best.word = phrase.clone();
             }
         }
-        clear.then_some(best)
+        Ok(best)
     }
 }
 

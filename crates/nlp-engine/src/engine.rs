@@ -56,6 +56,70 @@ impl From<NlpError> for CoreError {
     }
 }
 
+/// Why the engine stayed silent (or emitted a suggestion) at a single decision point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum SilenceReason {
+    /// A suggestion was emitted (not silent).
+    #[default]
+    Shown,
+    /// Mid-word prefix shorter than `min_prefix_chars` (2).
+    ShortPrefix,
+    /// No candidates found in lexicon, N-gram, or deasciifier.
+    NoCandidates,
+    /// Matching candidates existed, but all were shorter than `min_completion_gain` (< 2 chars left).
+    MinGainFiltered,
+    /// Top candidate fell below confidence threshold (`tau_prefix` / `tau_next` / `min_prefix_prob`).
+    BelowThreshold,
+    /// Top candidate passed threshold, but margin vs #2 was too small.
+    LowMargin,
+    /// Post-space entropy exceeded `max_next_entropy` or normalized entropy > 0.90.
+    HighEntropy,
+    /// Blocked by deasciifier rules (threshold, `beats_typed` margin, or explicit diacritics).
+    DeasciifyRule,
+    /// Post-space after sentence boundary or unknown preceding word (no n-grams).
+    WordBoundarySkip,
+    /// 30M model skipped because no preceding context (`context_key` empty) or no fitting piece.
+    NoContext30M,
+}
+
+impl SilenceReason {
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Shown => "gosterildi",
+            Self::ShortPrefix => "kisa_on_ek(<2)",
+            Self::NoCandidates => "aday_yok",
+            Self::MinGainFiltered => "az_kazanc(<2_harf)",
+            Self::BelowThreshold => "esik_alti",
+            Self::LowMargin => "fark_az(margin)",
+            Self::HighEntropy => "yuksek_entropi",
+            Self::DeasciifyRule => "harf_duzeltme_kurali",
+            Self::WordBoundarySkip => "baglam_yok(bosluk)",
+            Self::NoContext30M => "30m_baglam_yok",
+        }
+    }
+}
+
+/// Detailed diagnostic snapshot of a single Tier-1 decision point.
+#[derive(Debug, Clone, Default)]
+pub struct SuggestDiagnostic {
+    pub reason: SilenceReason,
+    /// Top ungated candidates `(word, confidence, source, matched_order)` sorted best-first.
+    pub candidates: Vec<(String, f32, SuggestionSource, u8)>,
+    /// Required confidence threshold for the top candidate (when evaluated).
+    pub required_threshold: f32,
+    /// Top-1 / Top-2 ratio (mid-word) or Top-1 - Top-2 margin (post-space).
+    pub top1_vs_top2: f32,
+    /// Required ratio or margin.
+    pub required_margin: f32,
+    /// Shannon entropy in bits (Mode B).
+    pub entropy_bits: f32,
+    /// Mass of exact typed word, truncated FST tail, and OOV estimate (Mode A).
+    pub exact_prefix_mass: f32,
+    pub tail_mass: f32,
+    pub oov_mass: f32,
+}
+
 /// Tuning parameters for [`TurkishNlpEngine`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NlpConfig {
@@ -821,10 +885,45 @@ impl TurkishNlpEngine {
         }
 
         if state.is_at_word_boundary() {
-            self.suggest_next_word(state, app, style, limit)
+            self.suggest_next_word_inner(state, app, style, limit, true, None)
         } else {
-            self.suggest_mid_word(state, app, deasciify_enabled, style, limit, true)
+            self.suggest_mid_word(state, app, deasciify_enabled, style, limit, true, None)
         }
+    }
+
+    /// Runs the exact same decision path as [`Self::suggest_candidates_with_style`], returning
+    /// both the emitted suggestions and a structured [`SuggestDiagnostic`] explaining candidates
+    /// and why the engine stayed silent (if it did).
+    pub fn diagnose_with_style(
+        &self,
+        state: &InputState,
+        app: AppCategory,
+        deasciify_enabled: bool,
+        style: Option<&dyn StyleProfileStore>,
+        limit: usize,
+    ) -> (Vec<Suggestion>, SuggestDiagnostic) {
+        let mut diag = SuggestDiagnostic::default();
+        if limit == 0 || state.is_desynced() {
+            diag.reason = SilenceReason::NoCandidates;
+            return (Vec::new(), diag);
+        }
+        let out = if state.is_at_word_boundary() {
+            self.suggest_next_word_inner(state, app, style, limit, true, Some(&mut diag))
+        } else {
+            self.suggest_mid_word(
+                state,
+                app,
+                deasciify_enabled,
+                style,
+                limit,
+                true,
+                Some(&mut diag),
+            )
+        };
+        if !out.is_empty() {
+            diag.reason = SilenceReason::Shown;
+        }
+        (out, diag)
     }
 
     /// Returns up to `limit` ways to finish the word being typed, with their probability as
@@ -840,12 +939,13 @@ impl TurkishNlpEngine {
         if limit == 0 || state.is_desynced() {
             return Vec::new();
         }
-        self.suggest_mid_word(state, app, deasciify_enabled, style, limit, false)
+        self.suggest_mid_word(state, app, deasciify_enabled, style, limit, false, None)
     }
 
     /// Mode A — Mid-word prefix completion, context-conditioned N-gram prefix ranking,
     /// apostrophe morphology, consonant-softening inflection completion, session recency boost,
     /// contextual deasciification, and calibrated Bayes posterior confidence gating.
+    #[allow(clippy::too_many_arguments)]
     fn suggest_mid_word(
         &self,
         state: &InputState,
@@ -854,9 +954,13 @@ impl TurkishNlpEngine {
         style: Option<&dyn StyleProfileStore>,
         limit: usize,
         apply_gating: bool,
+        mut diag: Option<&mut SuggestDiagnostic>,
     ) -> Vec<Suggestion> {
         let typed_raw = state.current_word();
         if typed_raw.is_empty() {
+            if let Some(d) = diag.as_deref_mut() {
+                d.reason = SilenceReason::ShortPrefix;
+            }
             return Vec::new();
         }
 
@@ -869,11 +973,20 @@ impl TurkishNlpEngine {
         if ends_with_apostrophe {
             let stem = lower_prefix.trim_end_matches('\'');
             if stem.is_empty() || !stem.chars().any(char::is_alphanumeric) {
+                if let Some(d) = diag.as_deref_mut() {
+                    d.reason = SilenceReason::ShortPrefix;
+                }
                 return Vec::new();
             }
         } else if prefix_char_count < self.config.min_prefix_chars {
+            if let Some(d) = diag.as_deref_mut() {
+                d.reason = SilenceReason::ShortPrefix;
+            }
             return Vec::new();
         }
+
+        let mut min_gain_filtered = false;
+        let mut deasciify_blocked = false;
 
         let prev_lower = state.previous_words_in_sentence_lower(3);
         let mut cache_guard = self.session_cache.lock().ok();
@@ -953,12 +1066,14 @@ impl TurkishNlpEngine {
                 let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, word);
                 let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
                 if backspaces == 0 && replacement.chars().count() < required_append_gain {
+                    min_gain_filtered = true;
                     continue;
                 }
                 if ascii_match {
                     let wlen = word.chars().count();
                     if wlen < prefix_char_count + required_append_gain && wlen != prefix_char_count
                     {
+                        min_gain_filtered = true;
                         continue;
                     }
                 }
@@ -1044,6 +1159,7 @@ impl TurkishNlpEngine {
             let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &word);
             let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
             if backspaces == 0 && replacement.chars().count() < required_append_gain {
+                min_gain_filtered = true;
                 continue;
             }
 
@@ -1222,60 +1338,65 @@ impl TurkishNlpEngine {
             );
 
             if let Some(top) = deasciify_ranked.first() {
-                if top.word != lower_prefix
-                    && top.confidence >= self.config.tau_deasciify
-                    && preserves_explicit_turkish_diacritics(&lower_prefix, &top.word)
-                {
-                    let beats_typed = deasciify_ranked
-                        .iter()
-                        .find(|c| c.word == lower_prefix)
-                        .is_none_or(|typed_cand| top.score > typed_cand.score * 1.12);
+                if top.word != lower_prefix {
+                    if top.confidence >= self.config.tau_deasciify
+                        && preserves_explicit_turkish_diacritics(&lower_prefix, &top.word)
+                    {
+                        let beats_typed = deasciify_ranked
+                            .iter()
+                            .find(|c| c.word == lower_prefix)
+                            .is_none_or(|typed_cand| top.score > typed_cand.score * 1.12);
 
-                    if beats_typed {
-                        let cased =
-                            preserve_turkish_case_apostrophe_aware(&typed_norm, &top.word);
-                        let (backspaces, _) = minimal_diff_slices(typed_raw, &cased);
-                        if backspaces > 0 {
-                            let (unified_score, matched_order, is_tech_syn) =
-                                if let Some(meta) = self.reader.lookup_lexicon(&top.word) {
-                                    let (s, _, ord) = self.score_lexicon_candidate_kn(
-                                        &top.word,
-                                        meta,
-                                        &ctx,
-                                        has_context,
-                                        unigram_backoff,
-                                        app,
-                                        &prev_lower,
-                                        cache_ref,
-                                        prev_bi_map,
-                                        style,
-                                    );
-                                    (s, ord.max(top.matched_ngram_order), meta.is_tech_synthetic())
-                                } else {
-                                    (top.score, top.matched_ngram_order, false)
-                                };
+                        if beats_typed {
+                            let cased =
+                                preserve_turkish_case_apostrophe_aware(&typed_norm, &top.word);
+                            let (backspaces, _) = minimal_diff_slices(typed_raw, &cased);
+                            if backspaces > 0 {
+                                let (unified_score, matched_order, is_tech_syn) =
+                                    if let Some(meta) = self.reader.lookup_lexicon(&top.word) {
+                                        let (s, _, ord) = self.score_lexicon_candidate_kn(
+                                            &top.word,
+                                            meta,
+                                            &ctx,
+                                            has_context,
+                                            unigram_backoff,
+                                            app,
+                                            &prev_lower,
+                                            cache_ref,
+                                            prev_bi_map,
+                                            style,
+                                        );
+                                        (s, ord.max(top.matched_ngram_order), meta.is_tech_synthetic())
+                                    } else {
+                                        (top.score, top.matched_ngram_order, false)
+                                    };
 
-                            // If the exact-length deasciification beats `lower_prefix`, discount
-                            // `exact_prefix_mass` so the deasciified form isn't suppressed by an
-                            // unaccented typo entry in the lexicon.
-                            if top.matched_ngram_order >= 2 || exact_prefix_mass < unified_score {
-                                exact_prefix_mass *= 0.15;
+                                // If the exact-length deasciification beats `lower_prefix`, discount
+                                // `exact_prefix_mass` so the deasciified form isn't suppressed by an
+                                // unaccented typo entry in the lexicon.
+                                if top.matched_ngram_order >= 2 || exact_prefix_mass < unified_score {
+                                    exact_prefix_mass *= 0.15;
+                                }
+
+                                upsert_mid_word(
+                                    &mut pool,
+                                    top.word.clone(),
+                                    ScoredMidWordCandidate {
+                                        word_id: Some(top.word_id),
+                                        cased_target: cased,
+                                        score: unified_score,
+                                        confidence: top.confidence,
+                                        matched_order,
+                                        source: SuggestionSource::Deasciifier,
+                                        is_tech_synthetic: is_tech_syn,
+                                    },
+                                );
                             }
-
-                            upsert_mid_word(
-                                &mut pool,
-                                top.word.clone(),
-                                ScoredMidWordCandidate {
-                                    word_id: Some(top.word_id),
-                                    cased_target: cased,
-                                    score: unified_score,
-                                    confidence: top.confidence,
-                                    matched_order,
-                                    source: SuggestionSource::Deasciifier,
-                                    is_tech_synthetic: is_tech_syn,
-                                },
-                            );
+                        } else {
+                            deasciify_blocked = true;
                         }
+                    } else {
+                        deasciify_blocked = true;
                     }
                 }
             }
@@ -1296,6 +1417,7 @@ impl TurkishNlpEngine {
                             continue;
                         }
                         if matched_ascii.len() < prefix_char_count + required_append_gain {
+                            min_gain_filtered = true;
                             continue;
                         }
                         for entry in self.reader.deasciify_raw_from_ref(raw_ref).iter().take(2) {
@@ -1365,6 +1487,15 @@ impl TurkishNlpEngine {
         drop(cache_guard);
 
         if pool.is_empty() && repeated.is_empty() {
+            if let Some(d) = diag.as_deref_mut() {
+                d.reason = if deasciify_blocked {
+                    SilenceReason::DeasciifyRule
+                } else if min_gain_filtered {
+                    SilenceReason::MinGainFiltered
+                } else {
+                    SilenceReason::NoCandidates
+                };
+            }
             return Vec::new();
         }
 
@@ -1510,6 +1641,73 @@ impl TurkishNlpEngine {
             && !is_numeric_apostrophe
             && tech_phonetic_profile(lower_prefix.trim_end_matches('\'')).is_some();
 
+        let min_req_for = |w: &str, c: &ScoredMidWordCandidate| -> (f32, bool) {
+            if ends_with_apostrophe {
+                if is_numeric_apostrophe {
+                    return (0.65, false);
+                }
+                if is_known_tech_stem
+                    && (matches!(app, AppCategory::Tech) || c.is_tech_synthetic)
+                {
+                    return (0.05, false);
+                }
+                return (if c.matched_order >= 2 { 0.55 } else { 0.70 }, false);
+            }
+            let exact_len_deasc =
+                c.source == SuggestionSource::Deasciifier && w.chars().count() == prefix_char_count;
+            let req = if exact_len_deasc {
+                if prefix_char_count <= 2 {
+                    0.82
+                } else if c.matched_order >= 2 {
+                    self.config.tau_deasciify
+                } else {
+                    (self.config.tau_deasciify + 0.10).min(0.85)
+                }
+            } else if c.matched_order >= 3 {
+                match prefix_char_count {
+                    0..=2 => (self.config.tau_prefix + 0.08).min(0.80),
+                    3 => self.config.tau_prefix,
+                    _ => (self.config.tau_prefix - 0.08).max(0.28),
+                }
+            } else if c.matched_order == 2 {
+                match prefix_char_count {
+                    0..=2 => (self.config.tau_prefix + 0.14).min(0.85),
+                    3 => (self.config.tau_prefix + 0.06).min(0.80),
+                    _ => self.config.tau_prefix,
+                }
+            } else {
+                match prefix_char_count {
+                    0..=2 => (self.config.tau_prefix + 0.22).min(0.85),
+                    3 => (self.config.tau_prefix + 0.12).min(0.80),
+                    4 => (self.config.tau_prefix + 0.04).min(0.75),
+                    _ => self.config.tau_prefix,
+                }
+            };
+            (req, exact_len_deasc)
+        };
+
+        if let Some(d) = diag.as_deref_mut() {
+            let mut sorted_all: Vec<&(String, ScoredMidWordCandidate)> = items.iter().collect();
+            sorted_all.sort_by(|a, b| {
+                b.1.score
+                    .total_cmp(&a.1.score)
+                    .then_with(|| b.1.matched_order.cmp(&a.1.matched_order))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            d.candidates = sorted_all
+                .iter()
+                .take(12)
+                .map(|(w, c)| (w.clone(), c.confidence, c.source, c.matched_order))
+                .collect();
+            d.exact_prefix_mass = effective_exact_mass / total_subtree_mass;
+            d.tail_mass = effective_tail_mass / total_subtree_mass;
+            d.oov_mass = oov_mass / total_subtree_mass;
+            if let Some((top_w, top_c)) = sorted_all.first() {
+                let (req, _) = min_req_for(top_w, top_c);
+                d.required_threshold = req;
+            }
+        }
+
         // Required calibrated posterior confidence adapts to prefix length and N-gram context
         // support for a responsive everyday typing balance while suppressing flat/noisy guesses.
         let mut ranked: Vec<(String, ScoredMidWordCandidate)> = items
@@ -1526,44 +1724,26 @@ impl TurkishNlpEngine {
                     }
                     return (c.matched_order >= 2 && c.confidence >= 0.55) || c.confidence >= 0.70;
                 }
-                let exact_len_deasc =
-                    c.source == SuggestionSource::Deasciifier && w.chars().count() == prefix_char_count;
+                let (min_req, exact_len_deasc) = min_req_for(w, c);
                 if !apply_gating && !exact_len_deasc {
                     return true;
                 }
-                let min_req = if exact_len_deasc {
-                    if prefix_char_count <= 2 {
-                        0.82
-                    } else if c.matched_order >= 2 {
-                        self.config.tau_deasciify
-                    } else {
-                        (self.config.tau_deasciify + 0.10).min(0.85)
-                    }
-                } else if c.matched_order >= 3 {
-                    match prefix_char_count {
-                        0..=2 => (self.config.tau_prefix + 0.08).min(0.80),
-                        3 => self.config.tau_prefix,
-                        _ => (self.config.tau_prefix - 0.08).max(0.28),
-                    }
-                } else if c.matched_order == 2 {
-                    match prefix_char_count {
-                        0..=2 => (self.config.tau_prefix + 0.14).min(0.85),
-                        3 => (self.config.tau_prefix + 0.06).min(0.80),
-                        _ => self.config.tau_prefix,
-                    }
-                } else {
-                    match prefix_char_count {
-                        0..=2 => (self.config.tau_prefix + 0.22).min(0.85),
-                        3 => (self.config.tau_prefix + 0.12).min(0.80),
-                        4 => (self.config.tau_prefix + 0.04).min(0.75),
-                        _ => self.config.tau_prefix,
-                    }
-                };
                 c.confidence >= min_req
             })
             .collect();
 
         if ranked.is_empty() {
+            if let Some(d) = diag.as_deref_mut() {
+                let top_is_exact_deasc = d.candidates.first().is_some_and(|(w, _, src, _)| {
+                    *src == SuggestionSource::Deasciifier
+                        && w.chars().count() == prefix_char_count
+                });
+                d.reason = if top_is_exact_deasc {
+                    SilenceReason::DeasciifyRule
+                } else {
+                    SilenceReason::BelowThreshold
+                };
+            }
             return Vec::new();
         }
 
@@ -1588,7 +1768,14 @@ impl TurkishNlpEngine {
             } else {
                 1.12
             };
+            if let Some(d) = diag.as_deref_mut() {
+                d.top1_vs_top2 = top1_s / top2_s.max(1e-9);
+                d.required_margin = min_ratio;
+            }
             if top1_s < top2_s * min_ratio {
+                if let Some(d) = diag.as_deref_mut() {
+                    d.reason = SilenceReason::LowMargin;
+                }
                 return Vec::new();
             }
         }
@@ -1629,22 +1816,10 @@ impl TurkishNlpEngine {
         if limit == 0 || state.is_desynced() || !state.is_at_word_boundary() {
             return Vec::new();
         }
-        self.suggest_next_word_inner(state, app, style, limit, false)
+        self.suggest_next_word_inner(state, app, style, limit, false, None)
     }
 
-    /// Mode B — Post-space next-word prediction with Interpolated Modified Kneser-Ney,
-    /// domain affinity weighting, session recency cache, user style boost, optional 2-word
-    /// high-confidence phrase completion, and calibrated confidence & entropy gating.
-    fn suggest_next_word(
-        &self,
-        state: &InputState,
-        app: AppCategory,
-        style: Option<&dyn StyleProfileStore>,
-        limit: usize,
-    ) -> Vec<Suggestion> {
-        self.suggest_next_word_inner(state, app, style, limit, true)
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn suggest_next_word_inner(
         &self,
         state: &InputState,
@@ -1652,9 +1827,13 @@ impl TurkishNlpEngine {
         style: Option<&dyn StyleProfileStore>,
         limit: usize,
         apply_gating: bool,
+        mut diag: Option<&mut SuggestDiagnostic>,
     ) -> Vec<Suggestion> {
         let buf = state.buffer();
         if buf.is_empty() || !buf.chars().next_back().is_some_and(char::is_whitespace) {
+            if let Some(d) = diag.as_deref_mut() {
+                d.reason = SilenceReason::WordBoundarySkip;
+            }
             return Vec::new();
         }
 
@@ -1666,11 +1845,17 @@ impl TurkishNlpEngine {
                 .next_back()
                 .is_some_and(is_sentence_boundary_char)
         {
+            if let Some(d) = diag.as_deref_mut() {
+                d.reason = SilenceReason::WordBoundarySkip;
+            }
             return Vec::new();
         }
 
         let prev_lower = state.previous_words_in_sentence_lower(3);
         if prev_lower.is_empty() {
+            if let Some(d) = diag.as_deref_mut() {
+                d.reason = SilenceReason::WordBoundarySkip;
+            }
             return Vec::new();
         }
         let mut cache_guard = self.session_cache.lock().ok();
@@ -1688,6 +1873,9 @@ impl TurkishNlpEngine {
             .map(|c| c.patterns_after(&prev_lower))
             .unwrap_or_default();
         if ctx.effective_top_order() < 2 && patterns.is_empty() {
+            if let Some(d) = diag.as_deref_mut() {
+                d.reason = SilenceReason::WordBoundarySkip;
+            }
             return Vec::new();
         }
 
@@ -1872,6 +2060,9 @@ impl TurkishNlpEngine {
         }
 
         if ranked.is_empty() {
+            if let Some(d) = diag.as_deref_mut() {
+                d.reason = SilenceReason::NoCandidates;
+            }
             return Vec::new();
         }
 
@@ -1887,6 +2078,9 @@ impl TurkishNlpEngine {
         let dist_slice = &ranked[..dist_k];
         let sum: f32 = dist_slice.iter().map(|c| c.score).sum();
         if sum <= 0.0 {
+            if let Some(d) = diag.as_deref_mut() {
+                d.reason = SilenceReason::NoCandidates;
+            }
             return Vec::new();
         }
 
@@ -1908,6 +2102,18 @@ impl TurkishNlpEngine {
             (top1_strength * top1_prob).sqrt().clamp(0.0, 1.0)
         };
 
+        if let Some(d) = diag.as_deref_mut() {
+            d.entropy_bits = entropy_bits;
+            d.candidates = dist_slice
+                .iter()
+                .take(12)
+                .map(|c| {
+                    let p = (c.score / norm_denom).clamp(0.0, 1.0);
+                    (c.word.clone(), p, c.source, c.order)
+                })
+                .collect();
+        }
+
         if apply_gating {
             // Order-aware calibrated confidence threshold: 3/4-gram continuations carry higher
             // precision than bigram-only continuations.
@@ -1918,6 +2124,9 @@ impl TurkishNlpEngine {
             } else {
                 (self.config.tau_next + 0.03).min(0.85)
             };
+            if let Some(d) = diag.as_deref_mut() {
+                d.required_threshold = effective_tau_next;
+            }
             if top1_confidence < effective_tau_next {
                 trace!(
                     top1_confidence,
@@ -1925,6 +2134,9 @@ impl TurkishNlpEngine {
                     order = dist_slice[0].order,
                     "Mode B suppressed: low top-1 confidence"
                 );
+                if let Some(d) = diag.as_deref_mut() {
+                    d.reason = SilenceReason::BelowThreshold;
+                }
                 return Vec::new();
             }
 
@@ -1934,6 +2146,9 @@ impl TurkishNlpEngine {
                     max_next_entropy = self.config.max_next_entropy,
                     "Mode B suppressed: high entropy"
                 );
+                if let Some(d) = diag.as_deref_mut() {
+                    d.reason = SilenceReason::HighEntropy;
+                }
                 return Vec::new();
             }
 
@@ -1951,12 +2166,30 @@ impl TurkishNlpEngine {
                 } else {
                     self.config.min_top1_margin
                 };
-                if margin < eff_margin || (dist_k >= 3 && norm_entropy > 0.90) {
+                if let Some(d) = diag.as_deref_mut() {
+                    d.top1_vs_top2 = margin;
+                    d.required_margin = eff_margin;
+                }
+                if margin < eff_margin {
                     trace!(
                         margin,
                         norm_entropy,
                         "Mode B suppressed: flat/ambiguous distribution"
                     );
+                    if let Some(d) = diag.as_deref_mut() {
+                        d.reason = SilenceReason::LowMargin;
+                    }
+                    return Vec::new();
+                }
+                if dist_k >= 3 && norm_entropy > 0.90 {
+                    trace!(
+                        margin,
+                        norm_entropy,
+                        "Mode B suppressed: high normalized entropy"
+                    );
+                    if let Some(d) = diag.as_deref_mut() {
+                        d.reason = SilenceReason::HighEntropy;
+                    }
                     return Vec::new();
                 }
             }

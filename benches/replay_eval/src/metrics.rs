@@ -1,7 +1,80 @@
 //! Latency percentile (P50/P95/P99), Keystroke Savings Rate (KSR), Acceptance Rate,
 //! and False-Accept Risk metrics for offline replay evaluation.
 
+use std::collections::BTreeMap;
+
+use nlp_engine::SilenceReason;
 use serde::Serialize;
+
+/// Per-prefix-length bucket counters for `--diagnose`.
+/// Index mapping: `0` = post-space (next word), `1` = 1 char, `2` = 2 chars,
+/// `3` = 3 chars, `4` = 4 chars, `5` = 5+ chars.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct PrefixBucketStats {
+    pub opportunities: usize,
+    pub shown: usize,
+    pub accepted: usize,
+    pub prefix_hits: usize,
+    pub silent: usize,
+    /// Silent even though the exact target word was in the ungated candidate pool.
+    pub target_in_pool_when_silent: usize,
+    /// Silent even though a valid proper prefix of the target word was in the pool.
+    pub prefix_in_pool_when_silent: usize,
+}
+
+impl PrefixBucketStats {
+    pub fn add(&mut self, other: Self) {
+        self.opportunities += other.opportunities;
+        self.shown += other.shown;
+        self.accepted += other.accepted;
+        self.prefix_hits += other.prefix_hits;
+        self.silent += other.silent;
+        self.target_in_pool_when_silent += other.target_in_pool_when_silent;
+        self.prefix_in_pool_when_silent += other.prefix_in_pool_when_silent;
+    }
+}
+
+/// Silence & coverage diagnostics collected when `--diagnose` is enabled.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DiagnosticStats {
+    pub enabled: bool,
+    /// Buckets: `[post_space, len1, len2, len3, len4, len5+]`.
+    pub buckets: [PrefixBucketStats; 6],
+    /// Count of each silence reason label across all silent decision points.
+    pub silence_reasons: BTreeMap<String, usize>,
+    /// Count of each silence reason label for mid-word prefixes with `len >= 2`.
+    pub mid_word_2plus_reasons: BTreeMap<String, usize>,
+}
+
+impl DiagnosticStats {
+    pub fn bucket_index(prefix_len: usize) -> usize {
+        prefix_len.min(5)
+    }
+
+    pub fn record_reason(&mut self, prefix_len: usize, reason: SilenceReason) {
+        let key = reason.label().to_string();
+        *self.silence_reasons.entry(key.clone()).or_insert(0) += 1;
+        if prefix_len >= 2 {
+            *self.mid_word_2plus_reasons.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        if !other.enabled {
+            return;
+        }
+        self.enabled = true;
+        for (dst, src) in self.buckets.iter_mut().zip(other.buckets.iter()) {
+            dst.add(*src);
+        }
+        for (k, &v) in &other.silence_reasons {
+            *self.silence_reasons.entry(k.clone()).or_insert(0) += v;
+        }
+        for (k, &v) in &other.mid_word_2plus_reasons {
+            *self.mid_word_2plus_reasons.entry(k.clone()).or_insert(0) += v;
+        }
+    }
+}
 
 /// Computed evaluation metrics for a single replay scenario.
 #[derive(Debug, Clone, Serialize)]
@@ -12,9 +85,13 @@ pub struct ScenarioMetrics {
     pub events_timed: usize,
     pub baseline_keystrokes: usize,
     pub actual_keystrokes: usize,
+    pub keystroke_opportunities: usize,
     pub suggestions_shown: usize,
     pub suggestions_accepted: usize,
     pub suggestions_mismatched: usize,
+    /// Subset of `suggestions_mismatched` that were a valid proper prefix of the target word
+    /// (e.g. suggesting "öğrenci" when target is "öğrencinin"), saving real keystrokes.
+    pub suggestions_prefix_hit: usize,
     pub next_word_opportunities: usize,
     pub next_word_top1_hits: usize,
     pub next_word_top3_hits: usize,
@@ -32,8 +109,15 @@ pub struct ScenarioMetrics {
     pub max_ms: f64,
     pub ksr_percent: f64,
     pub acceptance_rate_percent: f64,
+    /// Share of shown suggestions that were valid proper prefixes of the target word.
+    pub prefix_hit_rate_percent: f64,
+    /// Share of keystroke opportunities where a suggestion was displayed.
+    pub show_rate_percent: f64,
+    /// Wrong (strictly mismatched) suggestions per saved keystroke.
+    pub wrong_per_saved_keystroke: f64,
     pub false_accept_risk_percent: f64,
     pub passed_p95: bool,
+    pub diagnostics: DiagnosticStats,
 }
 
 /// How often the right next word was among the first ones, where the LLM had answered.
@@ -75,9 +159,11 @@ pub struct MetricsAccumulator {
     pub sentences_evaluated: usize,
     pub baseline_keystrokes: usize,
     pub actual_keystrokes: usize,
+    pub keystroke_opportunities: usize,
     pub suggestions_shown: usize,
     pub suggestions_accepted: usize,
     pub suggestions_mismatched: usize,
+    pub suggestions_prefix_hit: usize,
     pub next_word_opportunities: usize,
     pub next_word_top1_hits: usize,
     pub next_word_top3_hits: usize,
@@ -86,6 +172,7 @@ pub struct MetricsAccumulator {
     pub blended_next_word: NextWordHits,
     pub mid_word_opportunities: usize,
     pub mid_word_completed_words: usize,
+    pub diagnostics: DiagnosticStats,
 }
 
 impl MetricsAccumulator {
@@ -102,17 +189,35 @@ impl MetricsAccumulator {
         let p99_ms = percentile(&sorted, 99.0);
         let max_ms = sorted.last().copied().unwrap_or(0.0);
 
+        let saved_keystrokes = self.baseline_keystrokes as f64 - self.actual_keystrokes as f64;
         let ksr_percent = if self.baseline_keystrokes == 0 {
             0.0
         } else {
-            let saved = self.baseline_keystrokes as f64 - self.actual_keystrokes as f64;
-            (saved / self.baseline_keystrokes as f64 * 100.0).max(0.0)
+            (saved_keystrokes / self.baseline_keystrokes as f64 * 100.0).max(0.0)
         };
 
         let acceptance_rate_percent = if self.suggestions_shown == 0 {
             0.0
         } else {
             (self.suggestions_accepted as f64 / self.suggestions_shown as f64) * 100.0
+        };
+
+        let prefix_hit_rate_percent = if self.suggestions_shown == 0 {
+            0.0
+        } else {
+            (self.suggestions_prefix_hit as f64 / self.suggestions_shown as f64) * 100.0
+        };
+
+        let show_rate_percent = if self.keystroke_opportunities == 0 {
+            0.0
+        } else {
+            (self.suggestions_shown as f64 / self.keystroke_opportunities as f64) * 100.0
+        };
+
+        let wrong_per_saved_keystroke = if saved_keystrokes <= 0.0 {
+            0.0
+        } else {
+            self.suggestions_mismatched as f64 / saved_keystrokes
         };
 
         let false_accept_risk_percent = if self.suggestions_shown == 0 {
@@ -146,9 +251,11 @@ impl MetricsAccumulator {
             events_timed: sorted.len(),
             baseline_keystrokes: self.baseline_keystrokes,
             actual_keystrokes: self.actual_keystrokes,
+            keystroke_opportunities: self.keystroke_opportunities,
             suggestions_shown: self.suggestions_shown,
             suggestions_accepted: self.suggestions_accepted,
             suggestions_mismatched: self.suggestions_mismatched,
+            suggestions_prefix_hit: self.suggestions_prefix_hit,
             next_word_opportunities: self.next_word_opportunities,
             next_word_top1_hits: self.next_word_top1_hits,
             next_word_top3_hits: self.next_word_top3_hits,
@@ -165,8 +272,12 @@ impl MetricsAccumulator {
             max_ms,
             ksr_percent,
             acceptance_rate_percent,
+            prefix_hit_rate_percent,
+            show_rate_percent,
+            wrong_per_saved_keystroke,
             false_accept_risk_percent,
             passed_p95: p95_ms < max_p95_ms,
+            diagnostics: self.diagnostics.clone(),
         }
     }
 }
@@ -195,9 +306,11 @@ pub fn build_report(
         overall_acc.sentences_evaluated += metrics.sentences_evaluated;
         overall_acc.baseline_keystrokes += metrics.baseline_keystrokes;
         overall_acc.actual_keystrokes += metrics.actual_keystrokes;
+        overall_acc.keystroke_opportunities += metrics.keystroke_opportunities;
         overall_acc.suggestions_shown += metrics.suggestions_shown;
         overall_acc.suggestions_accepted += metrics.suggestions_accepted;
         overall_acc.suggestions_mismatched += metrics.suggestions_mismatched;
+        overall_acc.suggestions_prefix_hit += metrics.suggestions_prefix_hit;
         overall_acc.next_word_opportunities += metrics.next_word_opportunities;
         overall_acc.next_word_top1_hits += metrics.next_word_top1_hits;
         overall_acc.next_word_top3_hits += metrics.next_word_top3_hits;
@@ -205,6 +318,7 @@ pub fn build_report(
         overall_acc.blended_next_word.add(metrics.blended_next_word);
         overall_acc.mid_word_opportunities += metrics.mid_word_opportunities;
         overall_acc.mid_word_completed_words += metrics.mid_word_completed_words;
+        overall_acc.diagnostics.merge(&metrics.diagnostics);
         scenarios.push(metrics);
     }
 
@@ -228,15 +342,15 @@ pub fn format_report_table(report: &EvalReport) -> String {
         report.max_p95_ms
     ));
     out.push_str(&format!(
-        "{:<26} {:>6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>5}\n",
-        "Scenario", "Sents", "P50ms", "P95ms", "P99ms", "KSR%", "Top1NW", "Top3NW", "MidW%", "Acc%", "FAR%", "Pass"
+        "{:<26} {:>6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>6} {:>7} {:>5}\n",
+        "Scenario", "Sents", "P50ms", "P95ms", "P99ms", "KSR%", "Top1NW", "Top3NW", "MidW%", "Acc%", "Pref%", "Show%", "W/KS", "FAR%", "Pass"
     ));
-    out.push_str(&"-".repeat(112));
+    out.push_str(&"-".repeat(134));
     out.push('\n');
 
     for s in &report.scenarios {
         out.push_str(&format!(
-            "{:<26} {:>6} {:>7.3} {:>7.3} {:>7.3} {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>5}\n",
+            "{:<26} {:>6} {:>7.3} {:>7.3} {:>7.3} {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.2} {:>6.1}% {:>5}\n",
             s.name,
             s.sentences_evaluated,
             s.p50_ms,
@@ -247,16 +361,19 @@ pub fn format_report_table(report: &EvalReport) -> String {
             s.top3_next_word_acc_percent,
             s.mid_word_acc_percent,
             s.acceptance_rate_percent,
+            s.prefix_hit_rate_percent,
+            s.show_rate_percent,
+            s.wrong_per_saved_keystroke,
             s.false_accept_risk_percent,
             if s.passed_p95 { "PASS" } else { "FAIL" }
         ));
     }
 
-    out.push_str(&"-".repeat(112));
+    out.push_str(&"-".repeat(134));
     out.push('\n');
     let o = &report.overall;
     out.push_str(&format!(
-        "{:<26} {:>6} {:>7.3} {:>7.3} {:>7.3} {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>5}\n",
+        "{:<26} {:>6} {:>7.3} {:>7.3} {:>7.3} {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.1}% {:>6.2} {:>6.1}% {:>5}\n",
         o.name,
         o.sentences_evaluated,
         o.p50_ms,
@@ -267,12 +384,41 @@ pub fn format_report_table(report: &EvalReport) -> String {
         o.top3_next_word_acc_percent,
         o.mid_word_acc_percent,
         o.acceptance_rate_percent,
+        o.prefix_hit_rate_percent,
+        o.show_rate_percent,
+        o.wrong_per_saved_keystroke,
         o.false_accept_risk_percent,
         if report.all_scenarios_passed {
             "PASS"
         } else {
             "FAIL"
         }
+    ));
+    let saved = o.baseline_keystrokes.saturating_sub(o.actual_keystrokes);
+    let eff_acc = if o.suggestions_shown == 0 {
+        0.0
+    } else {
+        (o.suggestions_accepted + o.suggestions_prefix_hit) as f64 / o.suggestions_shown as f64
+            * 100.0
+    };
+    let wrong_excl_pref_per_ks = if saved == 0 {
+        0.0
+    } else {
+        o.suggestions_mismatched.saturating_sub(o.suggestions_prefix_hit) as f64 / saved as f64
+    };
+    out.push_str(&format!(
+        "Summary: shown={}/{} ({:.1}%), acc={} ({:.1}%), prefix_hit={} ({:.1}%, acc+pref={:.1}%), saved_ks={}, wrong/saved={:.2} (excl_pref={:.2})\n",
+        o.suggestions_shown,
+        o.keystroke_opportunities,
+        o.show_rate_percent,
+        o.suggestions_accepted,
+        o.acceptance_rate_percent,
+        o.suggestions_prefix_hit,
+        o.prefix_hit_rate_percent,
+        eff_acc,
+        saved,
+        o.wrong_per_saved_keystroke,
+        wrong_excl_pref_per_ks,
     ));
     let o = &report.overall;
     for (name, hits) in [("LLM", o.llm_next_word), ("Tier-1 + LLM", o.blended_next_word)] {
@@ -284,6 +430,93 @@ pub fn format_report_table(report: &EvalReport) -> String {
                 share(hits.top3),
                 hits.answers,
                 o.next_word_opportunities
+            ));
+        }
+    }
+    if o.diagnostics.enabled {
+        out.push_str(&format_diagnostics(&o.diagnostics));
+    }
+    out
+}
+
+/// Formats silence & coverage diagnostics collected under `--diagnose`.
+pub fn format_diagnostics(diag: &DiagnosticStats) -> String {
+    let mut out = String::new();
+    out.push_str("\n=== Susma ve Kapsama Tani Raporu (--diagnose) ===\n");
+    out.push_str(&format!(
+        "{:<16} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>10} {:>10}\n",
+        "Konum / Harf", "Firsat", "Goster", "Oran%", "Dogru", "OnEk", "Suskun", "Listede%", "OnEkList%"
+    ));
+    out.push_str(&"-".repeat(88));
+    out.push('\n');
+    let labels = [
+        "Bosluk (0)",
+        "1 harf",
+        "2 harf",
+        "3 harf",
+        "4 harf",
+        "5+ harf",
+    ];
+    let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { n as f64 / d as f64 * 100.0 };
+    let mut mid2_total = PrefixBucketStats::default();
+    for (idx, label) in labels.iter().enumerate() {
+        let b = diag.buckets[idx];
+        if idx >= 2 {
+            mid2_total.add(b);
+        }
+        out.push_str(&format!(
+            "{:<16} {:>7} {:>7} {:>6.1}% {:>7} {:>7} {:>7} {:>9.1}% {:>9.1}%\n",
+            label,
+            b.opportunities,
+            b.shown,
+            pct(b.shown, b.opportunities),
+            b.accepted,
+            b.prefix_hits,
+            b.silent,
+            pct(b.target_in_pool_when_silent, b.silent),
+            pct(b.prefix_in_pool_when_silent, b.silent),
+        ));
+    }
+    out.push_str(&"-".repeat(88));
+    out.push('\n');
+    out.push_str(&format!(
+        "{:<16} {:>7} {:>7} {:>6.1}% {:>7} {:>7} {:>7} {:>9.1}% {:>9.1}%\n",
+        "Kelime ici 2+",
+        mid2_total.opportunities,
+        mid2_total.shown,
+        pct(mid2_total.shown, mid2_total.opportunities),
+        mid2_total.accepted,
+        mid2_total.prefix_hits,
+        mid2_total.silent,
+        pct(mid2_total.target_in_pool_when_silent, mid2_total.silent),
+        pct(mid2_total.prefix_in_pool_when_silent, mid2_total.silent),
+    ));
+
+    let total_silent: usize = diag.silence_reasons.values().sum();
+    if total_silent > 0 {
+        out.push_str("\nSusma nedenleri (tum tuslar):\n");
+        let mut rows: Vec<(&String, &usize)> = diag.silence_reasons.iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        for (reason, &cnt) in rows {
+            out.push_str(&format!(
+                "  {:<24} {:>6} ({:>5.1}%)\n",
+                reason,
+                cnt,
+                pct(cnt, total_silent)
+            ));
+        }
+    }
+    let mid2_silent: usize = diag.mid_word_2plus_reasons.values().sum();
+    if mid2_silent > 0 {
+        out.push_str("\nSusma nedenleri (kelime ici 2+ harf):\n");
+        let mut rows: Vec<(&String, &usize)> = diag.mid_word_2plus_reasons.iter().collect();
+        rows.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        for (reason, &cnt) in rows {
+            out.push_str(&format!(
+                "  {:<24} {:>6} ({:>5.1}%)\n",
+                reason,
+                cnt,
+                pct(cnt, mid2_silent)
             ));
         }
     }
@@ -301,9 +534,11 @@ mod tests {
             sentences_evaluated: 10,
             baseline_keystrokes: 100,
             actual_keystrokes: 72,
+            keystroke_opportunities: 80,
             suggestions_shown: 20,
             suggestions_accepted: 14,
             suggestions_mismatched: 2,
+            suggestions_prefix_hit: 1,
             next_word_opportunities: 10,
             next_word_top1_hits: 4,
             next_word_top3_hits: 7,
@@ -311,6 +546,7 @@ mod tests {
             blended_next_word: NextWordHits::default(),
             mid_word_opportunities: 10,
             mid_word_completed_words: 6,
+            diagnostics: DiagnosticStats::default(),
         };
         acc.record_latency(0.5);
 

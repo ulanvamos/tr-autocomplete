@@ -15,6 +15,7 @@ mod controller;
 
 mod harness;
 mod metrics;
+mod probe;
 mod scenarios;
 
 use std::path::PathBuf;
@@ -36,7 +37,9 @@ use semantic_llm::{
 
 use crate::harness::{run_scenario_with_hooks, EngineHooks, EngineRef, ReplayOptions};
 use crate::metrics::{build_report, format_report_table};
-use crate::scenarios::{build_scenarios, load_heldout_scenarios, ReplayCase, ReplayScenario};
+use crate::scenarios::{
+    build_scenarios, load_heldout_scenarios_split, DevSplit, ReplayCase, ReplayScenario,
+};
 
 /// Offline Turkish autocomplete keystroke replay benchmark & accuracy evaluator.
 #[derive(Debug, Parser)]
@@ -138,6 +141,18 @@ struct CliArgs {
     /// Skip the default 4 built-in scenarios (useful when running only `--personal` or `--heldout`).
     #[arg(long, default_value_t = false)]
     skip_default_scenarios: bool,
+
+    /// Report per-prefix-length show rates, silence reasons, and "target in pool when silent" diagnostics.
+    #[arg(long, default_value_t = false)]
+    diagnose: bool,
+
+    /// Evaluate only one half of each `--heldout` file (`all`, `first`, or `second`) for tune/val splits.
+    #[arg(long, default_value = "all")]
+    dev_split: String,
+
+    /// Run the 66-word diagnostic probe (standalone + in-sentence, Tier-1 / Tier-1+30M / 30M) and exit.
+    #[arg(long, default_value_t = false)]
+    probe: bool,
 }
 
 /// Reads `name=value` pairs into [`SemanticRules`], for trying out other limits.
@@ -174,6 +189,9 @@ fn engine_hooks<'a>(blend_mid: bool) -> EngineHooks<EngineRef<'a, TurkishNlpEngi
         } else {
             None
         },
+        diagnose: Some(|eng, state, app, deasciify, st, limit| {
+            eng.0.diagnose_with_style(state, app, deasciify, Some(st), limit)
+        }),
     }
 }
 
@@ -270,7 +288,13 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
         llm: start_llm(args)?,
         llm_wait: Duration::from_millis(args.llm_timeout_ms + 30),
         chain: !args.no_chain,
+        diagnose: args.diagnose,
     };
+
+    if args.probe {
+        probe::run_probe(&engine, options.llm.as_ref());
+        return Ok(true);
+    }
 
     let mut all_passed = true;
     let mut report_opt = None;
@@ -340,7 +364,18 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
                 b.reset_memory();
             }
         }
-        let heldout_scenarios = load_heldout_scenarios(heldout_dir, args.heldout_limit)?;
+        let split = match args.dev_split.as_str() {
+            "all" => DevSplit::All,
+            "first" => DevSplit::First,
+            "second" => DevSplit::Second,
+            other => {
+                return Err(format!(
+                    "Unknown --dev-split '{other}' (expected all|first|second)"
+                ))
+            }
+        };
+        let heldout_scenarios =
+            load_heldout_scenarios_split(heldout_dir, args.heldout_limit, split)?;
         let mut heldout_results = Vec::with_capacity(heldout_scenarios.len());
         let mut heldout_style = LocalStyleProfile::in_memory()
             .map_err(|e| format!("Failed to initialize heldout LocalStyleProfile: {e}"))?;

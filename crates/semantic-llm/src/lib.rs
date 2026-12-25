@@ -21,7 +21,9 @@ use std::sync::Arc;
 
 use core_types::{AppCategory, InputState, SemanticFuture, SemanticProvider, Suggestion};
 
-pub use answer::{LocalAnswer, SemanticRules, SpaceStyle, WordGuess, NEXT_WORD_GRAMMAR};
+pub use answer::{
+    AnswerSilenceReason, LocalAnswer, SemanticRules, SpaceStyle, WordGuess, NEXT_WORD_GRAMMAR,
+};
 pub use client::{
     build_prompt_context, CompletionRequest, CompletionResponse, LlamaHttpClient, PromptContext,
     SemanticCandidate, TokenLogprobItem, TokenProbItem, TokenProbabilityEntry,
