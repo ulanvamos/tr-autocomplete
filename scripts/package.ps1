@@ -28,7 +28,7 @@ try {
     $app = Join-Path $stageRoot 'TRFlow'
     if (Test-Path $stageRoot) { Remove-Item $stageRoot -Recurse -Force }
     New-Item -ItemType Directory -Force "$app\artifacts\model" | Out-Null
-    Copy-Item 'target\release\TRFlow.exe', 'PRIVACY.md', 'LICENSE', 'packaging\README-KULLANIM.txt' $app
+    Copy-Item 'target\release\TRFlow.exe', 'PRIVACY.md', 'LICENSE', 'NOTICE', 'packaging\README-KULLANIM.txt' $app
     foreach ($f in $modelFiles) { Copy-Item "artifacts\model\$f" "$app\artifacts\model" }
 
     New-Item -ItemType Directory -Force "$app\artifacts\tier15" | Out-Null

@@ -19,7 +19,7 @@ Tamamlama varsayılan olarak çevrimdışı çalışır. Ağ erişimi yalnızca 
 
 ## 3. Kullanım Koşulları ve Sorumluluk Reddi
 
-- TR Flow açık kaynaklıdır ve **Apache-2.0** lisansı kapsamında **"olduğu gibi" (AS IS)**, herhangi bir garanti verilmeksizin sunulur.
+- TR Flow'un kaynak kodu herkese açıktır ve **PolyForm Noncommercial 1.0.0** (ticari olmayan kullanım) lisansı kapsamında **"olduğu gibi" (AS IS)**, herhangi bir garanti verilmeksizin sunulur.
 - Otomatik tamamlama önerileri istatistiksel ve yapay zeka tabanlıdır; oluşturulan metinlerin doğruluğundan ve kullanımından kullanıcı sorumludur.
 - Uygulama yasa dışı, zararlı veya üçüncü taraf haklarını ihlal eden amaçlarla kullanılamaz.
 

@@ -135,7 +135,8 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -SkipBuild
 ## Lisans, Gizlilik ve Atıf
 
 - **KVKK, Gizlilik ve Kullanım Koşulları:** TR Flow hiçbir kullanıcı verisi veya telemetri toplamaz — detaylar için [PRIVACY.md](./PRIVACY.md).
-- **TR Flow & Kumru-2B Tabanı:** Apache-2.0 ([LICENSE](./LICENSE)).
+- **TR Flow:** Copyright 2026 Abdullah Kasım Özkan. [PolyForm Noncommercial 1.0.0](./LICENSE): ticari olmayan her amaçla kullanılabilir, değiştirilebilir ve paylaşılabilir. Paylaşanlar lisansı ve [NOTICE](./NOTICE) içindeki telif satırını da vermelidir. Ticari kullanım için telif sahibinden ayrıca izin alın. 1.3.0 ve öncesi Apache-2.0 ile yayımlandı.
+- **Kumru-2B Tabanı:** Apache-2.0 (`vngrs/Kumru-2B-Base`).
 - **Yerel AI motoru:** [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), kurulum sırasında resmî sürümünden indirilir.
 - **Pencere:** Microsoft [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) yükleyicisi ([lisans](./crates/daemon/assets/WebView2Loader-LICENSE.txt)).
 - **TR-Flow-30M:** [FineWeb-2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) Türkçe bölümü ([ODC-BY 1.0](https://opendatacommons.org/licenses/by/1-0/)) ve [OPUS-100](https://huggingface.co/datasets/Helsinki-NLP/opus-100) İngilizce-Türkçe metinleriyle eğitildi.

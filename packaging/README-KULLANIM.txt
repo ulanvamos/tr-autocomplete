@@ -21,7 +21,9 @@ TR Flow — Yerel Türkçe AI Otomatik Tamamlama
      tümünü silebilirsiniz.
 
 Kaynak Kod : https://github.com/ulanvamos/tr-autocomplete
-Lisans     : TR Flow & Kumru (Apache-2.0) · Bilge türevleri: Bilge ile
+Lisans     : TR Flow: PolyForm Noncommercial 1.0.0 (ticari olmayan kullanım)
+             Copyright 2026 Abdullah Kasım Özkan
+             Kumru: Apache-2.0 · Bilge türevleri: Bilge ile
              geliştirilmiştir (https://bilge.gov.tr/license)
              Yerel AI motoru: llama.cpp (MIT)
              Küçük model FineWeb-2 (ODC-BY 1.0) ve OPUS-100 ile eğitildi
