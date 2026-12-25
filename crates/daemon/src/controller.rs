@@ -2707,6 +2707,18 @@ mod tests {
     }
 
     #[test]
+    fn after_a_click_backspace_neither_undoes_nor_counts_against_the_word() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "merh", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        ctrl.handle_action(EditAction::NavigationOrMouseDesync { timestamp_ms: 340 }).unwrap();
+        let outcome = ctrl.handle_action(EditAction::Backspace { timestamp_ms: 350 }).unwrap();
+        assert!(!matches!(outcome, ActionOutcome::Undone(_)));
+        assert_eq!(ctrl.platform().injections, [InjectionCall::Append("aba".into())]);
+        assert!(ctrl.style().rejected.is_empty());
+    }
+
+    #[test]
     fn the_selected_row_is_inserted_learned_and_undone() {
         let mut ctrl = make_controller();
         type_text(&mut ctrl, "gid", 100);

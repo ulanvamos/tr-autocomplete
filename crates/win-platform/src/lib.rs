@@ -9,6 +9,8 @@ pub mod mock;
 pub mod policy;
 pub mod uia;
 
+mod clicks;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -141,6 +143,11 @@ impl WinPlatformAdapter {
                 self.pending_actions
                     .push_back(EditAction::MoveSelection { up, timestamp_ms });
             }
+            RawHookEvent::MousePressed { timestamp_ms } => {
+                self.decoder.reset();
+                self.pending_actions
+                    .push_back(EditAction::NavigationOrMouseDesync { timestamp_ms });
+            }
             RawHookEvent::FocusChanged { hwnd, timestamp_ms } => {
                 self.decoder.reset();
                 self.pending_actions
@@ -151,9 +158,10 @@ impl WinPlatformAdapter {
                 scan_code,
                 modifiers,
                 is_injected: _,
+                presses_seen,
                 timestamp_ms,
             } => {
-                self.translate_key_down(vk_code, scan_code, &modifiers, timestamp_ms);
+                self.translate_key_down(vk_code, scan_code, &modifiers, presses_seen, timestamp_ms);
             }
         }
     }
@@ -163,6 +171,7 @@ impl WinPlatformAdapter {
         vk_code: u32,
         scan_code: u32,
         mod_state: &ModifierState,
+        presses_seen: bool,
         timestamp_ms: u64,
     ) {
         let vk = vk_code as u16;
@@ -184,13 +193,8 @@ impl WinPlatformAdapter {
         // Backspace / Ctrl+Backspace.
         if vk == VK_BACK.0 && !mods.alt && !mods.win {
             self.decoder.reset();
-            if mods.ctrl {
-                self.pending_actions
-                    .push_back(EditAction::CtrlBackspace { timestamp_ms });
-            } else {
-                self.pending_actions
-                    .push_back(EditAction::Backspace { timestamp_ms });
-            }
+            self.pending_actions
+                .push_back(backspace_action(mods.ctrl, presses_seen, timestamp_ms));
             return;
         }
 
@@ -310,6 +314,17 @@ pub(crate) fn is_modifier_vk(vk: u16) -> bool {
     )
 }
 
+/// What `⌫` means. If a press may have been missed, the caret may be elsewhere and nothing is undone.
+fn backspace_action(ctrl: bool, presses_seen: bool, timestamp_ms: u64) -> EditAction {
+    if !presses_seen {
+        EditAction::NavigationOrMouseDesync { timestamp_ms }
+    } else if ctrl {
+        EditAction::CtrlBackspace { timestamp_ms }
+    } else {
+        EditAction::Backspace { timestamp_ms }
+    }
+}
+
 #[inline]
 fn is_navigation_vk(vk: u16) -> bool {
     matches!(
@@ -363,7 +378,15 @@ impl PlatformAdapter for WinPlatformAdapter {
     }
 
     fn query_focus(&self) -> Result<FocusState, CoreError> {
-        self.uia_worker.query_focus()
+        let focus = self.uia_worker.query_focus()?;
+        self.hook_thread.set_clicks_needed(
+            focus.focus_verified
+                && focus.is_editable
+                && !focus.is_password
+                && !focus.is_denylisted
+                && !focus.is_fullscreen_game,
+        );
+        Ok(focus)
     }
 
     fn query_caret(&self) -> Result<CaretContext, CoreError> {
@@ -433,6 +456,16 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn backspace_undoes_nothing_after_a_press_may_have_been_missed() {
+        let t = 5;
+        assert_eq!(backspace_action(false, true, t), EditAction::Backspace { timestamp_ms: t });
+        assert_eq!(backspace_action(true, true, t), EditAction::CtrlBackspace { timestamp_ms: t });
+        let unknown = EditAction::NavigationOrMouseDesync { timestamp_ms: t };
+        assert_eq!(backspace_action(false, false, t), unknown);
+        assert_eq!(backspace_action(true, false, t), unknown);
     }
 
     #[test]

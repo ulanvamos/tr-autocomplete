@@ -4,7 +4,8 @@
 //! **Hook safety (`LowLevelHooksTimeout`)**:
 //! Inside `low_level_keyboard_proc` we perform ZERO UIA calls, ZERO disk I/O, ZERO blocking
 //! mutexes, ZERO NLP, and ZERO heap allocations: only O(1) atomic checks + non-blocking
-//! `crossbeam_channel::Sender::try_send` (<0.01ms).
+//! `crossbeam_channel::Sender::try_send` (<0.01ms), and taking waiting mouse input out of this
+//! thread's own queue, so that a click is handled before the key that follows it.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -23,20 +24,22 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
+use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CAPITAL, VK_DOWN, VK_END, VK_ESCAPE, VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_NEXT, VK_PRIOR,
     VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, UnregisterClassW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART, HHOOK,
-    KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, OBJID_CARET, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
-    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, UnregisterClassW, EVENT_OBJECT_FOCUS,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND,
+    EVENT_SYSTEM_MENUPOPUPSTART, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, MWMO_INPUTAVAILABLE,
+    OBJID_CARET, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PM_REMOVE, QS_ALLINPUT, QS_RAWINPUT,
+    QUEUE_STATUS_FLAGS, WH_KEYBOARD_LL, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP,
+    WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_POWERBROADCAST, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     WTS_SESSION_UNLOCK,
 };
 
@@ -45,9 +48,12 @@ use core_types::{Modifiers, LIST_KEYS_OFF, LIST_KEYS_OPEN, LIST_KEYS_READY};
 use crate::dead_key::ModifierState;
 use crate::inject::OUR_MAGIC_TAG;
 use crate::uia::FocusNotifier;
+use crate::clicks::{self, ClickWatch};
 
 /// Custom window message sent on `Drop` to terminate the hook thread's Win32 message loop.
 const WM_APP_SHUTDOWN: u32 = WM_APP + 1;
+/// Sent when it became known whether what is typed in the window in front is remembered.
+const WM_APP_CLICKS_NEEDED: u32 = WM_APP + 2;
 
 // Modifier bit positions stored in a single lock-free AtomicU16.
 const MOD_LSHIFT: u16 = 1 << 0;
@@ -60,6 +66,9 @@ const MOD_LWIN: u16 = 1 << 6;
 const MOD_RWIN: u16 = 1 << 7;
 const MOD_CAPSLOCK_ON: u16 = 1 << 8;
 const MOD_CAPSLOCK_DOWN: u16 = 1 << 9;
+
+/// Pause between two looks at a moving mouse. A press hides the suggestion at most this much later.
+const MOUSE_REST_MS: u32 = 50;
 
 /// Capacity of the bounded lock-free event channel between the hook thread and daemon.
 const HOOK_CHANNEL_CAPACITY: usize = 512;
@@ -480,6 +489,11 @@ pub enum RawHookEvent {
         scan_code: u32,
         modifiers: ModifierState,
         is_injected: bool,
+        /// `false` if a mouse press before this key may have been missed.
+        presses_seen: bool,
+        timestamp_ms: u64,
+    },
+    MousePressed {
         timestamp_ms: u64,
     },
     AcceptTab {
@@ -512,9 +526,41 @@ struct HookSharedState {
     caret_location_seq: Arc<AtomicU64>,
     modifier_bits: AtomicU16,
     focus_notifier: FocusNotifier,
+    clicks: ClickWatch,
+    /// The window of the hook thread, where Windows reports the mouse.
+    window: AtomicPtr<c_void>,
 }
 
 impl HookSharedState {
+    /// Handles a mouse press that came just before this key, and listens from a key that types on.
+    /// Returns `false` if a press may have been missed.
+    fn watch_clicks(&self, key_types: bool) -> bool {
+        if self.clicks.is_on() {
+            self.take_mouse_input();
+        }
+        !key_types || self.clicks.key(|| clicks::listen(HWND(self.window.load(Ordering::Acquire))))
+    }
+
+    /// Returns whether the mouse did anything.
+    fn take_mouse_input(&self) -> bool {
+        let waiting = clicks::take_waiting();
+        if waiting == Some(true) {
+            self.mouse_pressed();
+        }
+        waiting.is_some()
+    }
+
+    /// The caret may be anywhere now, unless the press was meant for TR Flow itself.
+    fn mouse_pressed(&self) {
+        if clicks::pointer_is_on_own_window() {
+            return;
+        }
+        self.clicks.stop(clicks::unlisten);
+        self.tab_swallow_ready.store(false, Ordering::Release);
+        self.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
+        let _ = self.tx.try_send(RawHookEvent::MousePressed { timestamp_ms: monotonic_now_ms() });
+    }
+
     fn update_modifier_bits(&self, vk_code: u32, is_key_down: bool) -> ModifierState {
         let vk = vk_code as u16;
         if vk == VK_CAPITAL.0 {
@@ -709,6 +755,8 @@ impl HookThread {
             caret_location_seq,
             modifier_bits: AtomicU16::new(initial_bits),
             focus_notifier,
+            clicks: ClickWatch::default(),
+            window: AtomicPtr::new(ptr::null_mut()),
         });
 
         let for_thread = Arc::clone(&shared);
@@ -734,6 +782,15 @@ impl HookThread {
     /// The modifier keys held right now, and Caps Lock.
     pub fn modifiers(&self) -> ModifierState {
         decode_modifier_bits(self.shared.modifier_bits.load(Ordering::Acquire))
+    }
+
+    /// Tells whether what is typed in the window in front is remembered. Only then do mouse presses
+    /// matter.
+    pub fn set_clicks_needed(&self, needed: bool) {
+        if self.shared.clicks.set_needed(needed) {
+            let window = HWND(self.hwnd.load(Ordering::Acquire));
+            let _ = unsafe { PostMessageW(window, WM_APP_CLICKS_NEEDED, WPARAM(0), LPARAM(0)) };
+        }
     }
 
     /// Returns a reference to the bounded receiver of raw hook events.
@@ -797,6 +854,8 @@ fn hook_thread_main(shared: Arc<HookSharedState>, ready_tx: Sender<Result<isize,
         }
     };
 
+    shared.window.store(hwnd.0, Ordering::Release);
+
     let wts_registered = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
     if !wts_registered {
         warn!("WTSRegisterSessionNotification failed; RDP unlock re-hook unavailable");
@@ -816,13 +875,10 @@ fn hook_thread_main(shared: Arc<HookSharedState>, ready_tx: Sender<Result<isize,
 
     let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
-    let mut msg = MSG::default();
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-        let _ = unsafe { TranslateMessage(&msg) };
-        unsafe { DispatchMessageW(&msg) };
-    }
+    run_message_loop(&shared);
 
     // Clean teardown in reverse order.
+    shared.clicks.stop(clicks::unlisten);
     THREAD_HOOKS.with(|hooks| hooks.borrow_mut().uninstall_all());
     if wts_registered {
         let _ = unsafe { WTSUnRegisterSessionNotification(hwnd) };
@@ -833,6 +889,29 @@ fn hook_thread_main(shared: Arc<HookSharedState>, ready_tx: Sender<Result<isize,
     // Clear global pointer BEFORE `shared` Arc drops.
     ACTIVE_HOOK_STATE.store(ptr::null_mut(), Ordering::Release);
     drop(shared);
+}
+
+/// Dispatches messages until the thread is told to end. A moving mouse wakes it only every
+/// [`MOUSE_REST_MS`]; keys do not wait for that, and they look for a press before them themselves.
+fn run_message_loop(state: &HookSharedState) {
+    let mut msg = MSG::default();
+    let mut mouse_moves = false;
+    loop {
+        let (timeout, wake) = if mouse_moves {
+            (MOUSE_REST_MS, QUEUE_STATUS_FLAGS(QS_ALLINPUT.0 & !QS_RAWINPUT.0))
+        } else {
+            (INFINITE, QS_ALLINPUT)
+        };
+        unsafe { MsgWaitForMultipleObjectsEx(None, timeout, wake, MWMO_INPUTAVAILABLE) };
+        mouse_moves = state.take_mouse_input();
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return;
+            }
+            let _ = unsafe { TranslateMessage(&msg) };
+            unsafe { DispatchMessageW(&msg) };
+        }
+    }
 }
 
 unsafe extern "system" fn hook_wnd_proc(
@@ -858,6 +937,24 @@ unsafe extern "system" fn hook_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_INPUT => {
+            if clicks::message_is_press(lparam) {
+                if let Some(state) = active_state() {
+                    state.mouse_pressed();
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_APP_CLICKS_NEEDED => {
+            if let Some(state) = active_state() {
+                if state.clicks.is_needed() {
+                    state.watch_clicks(true);
+                } else {
+                    state.clicks.stop(clicks::unlisten);
+                }
+            }
+            LRESULT(0)
+        }
         WM_APP_SHUTDOWN => {
             PostQuitMessage(0);
             LRESULT(0)
@@ -868,6 +965,12 @@ unsafe extern "system" fn hook_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+/// The state of the running hook thread. Only for that thread, which clears it before it goes.
+fn active_state<'a>() -> Option<&'a HookSharedState> {
+    // SAFETY: The pointer is null or valid for as long as the thread runs.
+    unsafe { ACTIVE_HOOK_STATE.load(Ordering::Acquire).as_ref() }
 }
 
 fn reinstall_hooks_on_thread() {
@@ -905,6 +1008,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
             if is_key_down || is_key_up {
                 let modifiers = state.update_modifier_bits(kb.vkCode, is_key_down);
+                let presses_seen = !is_key_down
+                    || state.watch_clicks(clicks::key_types(kb.vkCode as u16, modifiers.to_modifiers()));
                 let timestamp_ms = monotonic_now_ms();
 
                 if consume_swallowed_accept_keyup(&state.swallowed_accept_vk, kb.vkCode, is_key_up)
@@ -932,6 +1037,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                             scan_code: kb.scanCode,
                             modifiers,
                             is_injected: (kb.flags.0 & LLKHF_INJECTED.0) != 0,
+                            presses_seen,
                             timestamp_ms,
                         });
                     } else {
@@ -975,6 +1081,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                         scan_code: kb.scanCode,
                         modifiers,
                         is_injected: (kb.flags.0 & LLKHF_INJECTED.0) != 0,
+                        presses_seen,
                         timestamp_ms,
                     });
                 }
@@ -1006,6 +1113,7 @@ unsafe extern "system" fn win_event_proc(
             // Fail-closed immediately: disarm accept swallow and invalidate focus verification.
             state.tab_swallow_ready.store(false, Ordering::Release);
             state.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
+            state.clicks.focus_changed(clicks::unlisten);
             let hwnd_isize = hwnd.0 as isize;
             state.focus_notifier.notify_focus_changed(hwnd_isize);
             let _ = state.tx.try_send(RawHookEvent::FocusChanged {
