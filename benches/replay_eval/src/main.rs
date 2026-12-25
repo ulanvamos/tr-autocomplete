@@ -19,6 +19,8 @@ mod scenarios;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use nlp_engine::TurkishNlpEngine;
@@ -26,7 +28,12 @@ use style_profile::LocalStyleProfile;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-use crate::harness::{run_scenario_with_hooks, EngineRef};
+use semantic_llm::{
+    KumruConfig, KumruSemanticProvider, LlamaServerConfig, SemanticMode, DEFAULT_LLAMA_SERVER_PATH,
+    GPU_N_PREDICT,
+};
+
+use crate::harness::{run_scenario_with_hooks, EngineRef, ReplayOptions};
 use crate::metrics::{build_report, format_report_table};
 use crate::scenarios::{build_scenarios, load_heldout_scenarios};
 
@@ -55,6 +62,55 @@ struct CliArgs {
     /// Also emit the full evaluation report as JSON to stdout.
     #[arg(long, default_value_t = false)]
     json: bool,
+
+    /// GGUF model to include in the replay (measures keystroke savings of Tier-1 + LLM).
+    #[arg(long)]
+    llm_model: Option<PathBuf>,
+
+    /// Path to `llama-server.exe`.
+    #[arg(long, default_value = DEFAULT_LLAMA_SERVER_PATH)]
+    llm_server: PathBuf,
+
+    /// Hard time limit (ms) for one LLM answer.
+    #[arg(long, default_value_t = 150)]
+    llm_timeout_ms: u64,
+
+    /// Tokens generated per LLM request.
+    #[arg(long, default_value_t = GPU_N_PREDICT)]
+    n_predict: usize,
+
+    /// Do not suggest the next word right after accepting one.
+    #[arg(long, default_value_t = false)]
+    no_chain: bool,
+}
+
+fn start_llm(args: &CliArgs) -> Result<Option<Arc<KumruSemanticProvider>>, String> {
+    let Some(model) = &args.llm_model else {
+        return Ok(None);
+    };
+    let timeout = Duration::from_millis(args.llm_timeout_ms);
+    let provider = KumruSemanticProvider::with_managed_server(
+        LlamaServerConfig {
+            server_path: args.llm_server.clone(),
+            model_path: model.clone(),
+            ..LlamaServerConfig::default()
+        },
+        KumruConfig {
+            mode: SemanticMode::On,
+            hard_timeout: timeout,
+            battery_hard_timeout: timeout,
+            n_predict: args.n_predict,
+            ..KumruConfig::default()
+        },
+    );
+    for _ in 0..600 {
+        provider.ping_health();
+        if provider.is_healthy() {
+            return Ok(Some(Arc::new(provider)));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("llama-server did not become ready within 60 s".to_string())
 }
 
 fn execute_eval(args: &CliArgs) -> Result<bool, String> {
@@ -74,6 +130,11 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
     let mut style = LocalStyleProfile::in_memory()
         .map_err(|e| format!("Failed to initialize in-memory LocalStyleProfile: {e}"))?;
 
+    let options = ReplayOptions {
+        llm: start_llm(args)?,
+        chain: !args.no_chain,
+    };
+
     let scenario_list = build_scenarios();
     let mut results = Vec::with_capacity(scenario_list.len());
 
@@ -90,6 +151,7 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
             Some(|eng: &EngineRef<'_, TurkishNlpEngine>, state, app, st, limit| {
                 eng.0.predict_next_word_top_k(state, app, Some(st), limit)
             }),
+            &options,
         )
         .map_err(|e| format!("Scenario '{}' failed: {e}", scenario.id))?;
         results.push(result);
@@ -119,6 +181,7 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
                 Some(|eng: &EngineRef<'_, TurkishNlpEngine>, state, app, st, limit| {
                     eng.0.predict_next_word_top_k(state, app, Some(st), limit)
                 }),
+                &options,
             )
             .map_err(|e| format!("Held-out scenario '{}' failed: {e}", scenario.id))?;
             heldout_results.push(result);
@@ -307,6 +370,7 @@ mod integration_tests {
                     Some(|eng: &EngineRef<'_, TurkishNlpEngine>, state, app, st, limit| {
                         eng.0.predict_next_word_top_k(state, app, Some(st), limit)
                     }),
+                    &ReplayOptions::default(),
                 )
                 .expect("run_scenario"),
             );

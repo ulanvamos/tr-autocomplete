@@ -341,6 +341,10 @@ where
     active_target_word: Option<String>,
     suggestion_shown_at_ms: Option<u64>,
     last_accepted_meta: Option<AcceptedMeta>,
+    /// Buffer plus a space, while the suggestion for the word after an accepted one is pending
+    /// or shown. The space is inserted together with that suggestion.
+    chain_state: Option<InputState>,
+    async_suggestion_shown: bool,
     tab_swallow_ready: Arc<AtomicBool>,
 }
 
@@ -376,6 +380,8 @@ where
             active_target_word: None,
             suggestion_shown_at_ms: None,
             last_accepted_meta: None,
+            chain_state: None,
+            async_suggestion_shown: false,
             tab_swallow_ready: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -593,6 +599,16 @@ where
         info!(inline_ghost_enabled = enabled, "Inline ghost toggle updated");
     }
 
+    /// Enables or disables suggesting the next word right after accepting one.
+    pub fn set_chain_suggestions(&mut self, enabled: bool) {
+        self.config.chain_suggestions = enabled;
+    }
+
+    /// Returns `true` once if [`Self::tick`] displayed a new suggestion since the last call.
+    pub fn take_async_suggestion_shown(&mut self) -> bool {
+        std::mem::take(&mut self.async_suggestion_shown)
+    }
+
     /// Updates the minimum settle delay (ms) before accepting a newly shown suggestion.
     pub fn set_settle_delay_ms(&mut self, ms: u64) {
         self.config.settle_delay_ms = ms.clamp(50, 500);
@@ -691,6 +707,19 @@ where
         self.style.reset()?;
         info!("User style profile reset");
         Ok(())
+    }
+
+    /// Forgets everything about recent typing held in memory and hides any suggestion.
+    pub fn forget_typing_context(&mut self) -> Result<(), CoreError> {
+        self.input_state.clear();
+        self.last_accepted_meta = None;
+        self.cancel_and_clear_semantic();
+        self.clear_and_hide()
+    }
+
+    /// Returns a read-only reference to the suggestion engine.
+    pub fn engine(&self) -> &E {
+        &self.engine
     }
 
     /// Computes a live, zero-side-effect suggestion preview for the Dashboard interactive sandbox.
@@ -819,6 +848,8 @@ where
     /// Processes a single normalized [`EditAction`] through all fail-closed safety gates,
     /// settle-delay checks, prefix consumption, atomic undo, NLP ranking, and overlay rendering.
     pub fn handle_action(&mut self, action: EditAction) -> Result<ActionOutcome, CoreError> {
+        // Any key ends a pending chain; accepting starts a new one below.
+        let chain = self.chain_state.take();
         match action {
             EditAction::FocusChanged { hwnd, .. } => {
                 // Fail-closed: immediately wipe shadow state, cancel semantic requests, clear cache,
@@ -850,7 +881,7 @@ where
                 self.pending_semantic_pause = false;
                 if let Some(target) = self.active_target_word.take() {
                     if self.refresh_focus_and_check_hard_gate()? && self.focus.can_suggest() {
-                        let prev = self.input_state.previous_words(3);
+                        let prev = chain.as_ref().unwrap_or(&self.input_state).previous_words(3);
                         self.style
                             .record_rejected(self.focus.app_category, &prev, &target);
                     }
@@ -1103,6 +1134,7 @@ where
         self.pending_semantic_pause = false;
         self.last_typing_ms = None;
         self.cached_semantic_slot = None;
+        self.chain_state = None;
         self.cancel_pending_semantic_requests();
         if let Some(ref backend) = self.semantic_backend {
             backend.clear_shortlist_cache();
@@ -1115,9 +1147,9 @@ where
         }
 
         let res_opt = if let Some(ref backend) = self.semantic_backend {
-            backend.poll_latest_result(&self.input_state)
+            backend.poll_latest_result(self.chain_state.as_ref().unwrap_or(&self.input_state))
         } else if let Some(ref worker) = self.generic_semantic_worker {
-            worker.poll_latest(&self.input_state)
+            worker.poll_latest(self.chain_state.as_ref().unwrap_or(&self.input_state))
         } else {
             None
         };
@@ -1140,7 +1172,12 @@ where
             return Ok(false);
         }
 
-        let cur_word = self.input_state.current_word();
+        let chained = self.chain_state.is_some();
+        let cur_word = if chained {
+            ""
+        } else {
+            self.input_state.current_word()
+        };
         let sem_target = self.resolve_candidate_target_word(cur_word, &sem_sug);
         if sem_target.is_empty() {
             return Ok(false);
@@ -1165,6 +1202,17 @@ where
             }
         }
 
+        // Checked before touching the settle timer: a result that cannot be shown must leave the
+        // visible suggestion exactly as it is.
+        let sem_sug = if chained {
+            match with_leading_space(sem_sug) {
+                Some(s) => s,
+                None => return Ok(false),
+            }
+        } else {
+            sem_sug
+        };
+
         let same_target = self
             .active_target_word
             .as_deref()
@@ -1177,7 +1225,9 @@ where
 
         self.active_suggestion = Some(sem_sug);
         self.active_target_word = Some(sem_target);
-        self.render_active_suggestion(now_ms)
+        let rendered = self.render_active_suggestion(now_ms)?;
+        self.async_suggestion_shown |= rendered && !same_target;
+        Ok(rendered)
     }
 
     /// Queries focus from the platform and enforces fail-closed security gates, menu suppression,
@@ -1473,7 +1523,6 @@ where
         self.cancel_pending_semantic_requests();
         self.pending_semantic_pause = false;
 
-        let prev_words = self.input_state.previous_words(3);
         let caret = self
             .platform
             .query_caret()
@@ -1512,7 +1561,9 @@ where
             }
         }
 
+        // Read back from the buffer so phrases and chained words get the right context.
         let accepted_word = self.input_state.current_word().trim().to_string();
+        let prev_words = self.input_state.previous_words(3);
         if !accepted_word.is_empty() {
             self.style
                 .record_accepted(self.focus.app_category, &prev_words, &accepted_word);
@@ -1527,7 +1578,38 @@ where
         }
 
         self.clear_and_hide()?;
+        if caret.is_end_of_line {
+            self.start_chain(timestamp_ms)?;
+        }
         Ok(ActionOutcome::Accepted(suggestion))
+    }
+
+    /// Suggests the word after the one just accepted, as if a space had been typed. The buffer
+    /// itself is untouched, so 1-Backspace Undo of the accepted word keeps working.
+    fn start_chain(&mut self, timestamp_ms: u64) -> Result<(), CoreError> {
+        if !self.config.chain_suggestions || self.input_state.current_word().is_empty() {
+            return Ok(());
+        }
+        let mut spaced = self.input_state.clone();
+        spaced.push_char(' ');
+
+        let real = std::mem::replace(&mut self.input_state, spaced);
+        let best = self.select_best_suggestion();
+        if !self.is_gemini_backend() {
+            self.dispatch_semantic_request();
+        }
+        let spaced = std::mem::replace(&mut self.input_state, real);
+        self.chain_state = Some(spaced);
+
+        if let Some((suggestion, target)) = best {
+            if let Some(suggestion) = with_leading_space(suggestion) {
+                self.active_suggestion = Some(suggestion);
+                self.active_target_word = Some(target);
+                self.suggestion_shown_at_ms = Some(timestamp_ms);
+                self.render_active_suggestion(timestamp_ms)?;
+            }
+        }
+        Ok(())
     }
 
     /// Extracts the exact last `count` extended grapheme clusters from `self.input_state.buffer()`
@@ -1613,6 +1695,22 @@ where
     fn clear_and_hide(&mut self) -> Result<(), CoreError> {
         self.clear_active_suggestion_state();
         self.renderer.hide()
+    }
+}
+
+/// Prefixes an appended word with the space that separates it from the accepted one.
+fn with_leading_space(suggestion: Suggestion) -> Option<Suggestion> {
+    match suggestion {
+        Suggestion::AppendSuffix {
+            suffix,
+            confidence,
+            source,
+        } => Some(Suggestion::AppendSuffix {
+            suffix: format!(" {}", suffix.trim_start()),
+            confidence,
+            source,
+        }),
+        Suggestion::ReplaceCurrentWord { .. } => None,
     }
 }
 
@@ -1784,6 +1882,13 @@ mod tests {
                     source: SuggestionSource::Lexicon,
                 }];
             }
+            if cur == "teş" {
+                return vec![Suggestion::AppendSuffix {
+                    suffix: "ekkür".into(),
+                    confidence: 0.9,
+                    source: SuggestionSource::Lexicon,
+                }];
+            }
             if cur == "cok" && deasciify_enabled {
                 return vec![Suggestion::ReplaceCurrentWord {
                     backspaces: 3,
@@ -1939,8 +2044,10 @@ mod tests {
         }
     }
 
-    fn make_controller() -> DaemonController<MockPlatform, StubEngine, MockStyleStore, MockRenderer>
-    {
+    type TestController =
+        DaemonController<MockPlatform, StubEngine, MockStyleStore, MockRenderer>;
+
+    fn make_controller() -> TestController {
         let power = Arc::new(SystemPowerProbe::with_override(
             PowerOverride::ForceAcOnline,
         ));
@@ -2075,6 +2182,124 @@ mod tests {
             );
             assert_eq!(ctrl.input_state().buffer(), "merhaba");
             assert!(!ctrl.is_tab_swallow_armed());
+        }
+    }
+
+    fn type_text(ctrl: &mut TestController, text: &str, ts: u64) {
+        for ch in text.chars() {
+            ctrl.handle_action(EditAction::InsertText {
+                text: ch.to_string(),
+                timestamp_ms: ts,
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn accepting_a_word_chains_the_next_one_and_undo_still_works() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+            .unwrap();
+        // Buffer has no trailing space yet; the chained suggestion brings its own.
+        assert_eq!(ctrl.input_state().buffer(), "teşekkür");
+        assert_eq!(ctrl.active_suggestion().unwrap().display_text(), " ler");
+
+        // The settle delay applies again, so a double press cannot accept by accident.
+        let early = ctrl
+            .handle_action(EditAction::AcceptTab { timestamp_ms: 350 })
+            .unwrap();
+        assert_eq!(early, ActionOutcome::TabDeferredBeforeSettle);
+
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+            .unwrap();
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 500 })
+            .unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "teşekkür ler");
+        assert_eq!(ctrl.style().accepted[1].1, vec!["teşekkür".to_string()]);
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 600 })
+            .unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "teşekkür");
+    }
+
+    #[test]
+    fn forgetting_the_typing_context_drops_the_pending_chain() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+            .unwrap();
+        assert!(ctrl.chain_state.is_some());
+        ctrl.forget_typing_context().unwrap();
+        assert!(ctrl.chain_state.is_none());
+        assert!(ctrl.active_suggestion().is_none());
+    }
+
+    /// Ticks at `now_ms` long enough for a background provider to deliver its result.
+    fn tick_until_delivered(ctrl: &mut TestController, now_ms: u64) {
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(5));
+            ctrl.tick(now_ms);
+        }
+    }
+
+    #[test]
+    fn llm_result_for_the_chained_word_brings_its_own_space() {
+        let (provider, _) = MockSemanticProvider::new(Duration::ZERO);
+        let mut ctrl = make_controller().with_semantic_provider(provider);
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+            .unwrap();
+        tick_until_delivered(&mut ctrl, 900);
+        assert_eq!(ctrl.active_suggestion().unwrap().display_text(), " ederim");
+        assert_eq!(ctrl.suggestion_shown_at_ms(), Some(900));
+    }
+
+    #[test]
+    fn chained_result_that_cannot_be_shown_keeps_the_settle_timer() {
+        struct ReplaceProvider(AtomicUsize);
+        impl SemanticProvider for ReplaceProvider {
+            fn suggest_async<'a>(
+                &'a self,
+                _state: &'a InputState,
+                _app: AppCategory,
+                _deasciify_enabled: bool,
+            ) -> SemanticFuture<'a> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async {
+                    Some(Suggestion::ReplaceCurrentWord {
+                        backspaces: 1,
+                        replacement: "x".into(),
+                        display: "başka".into(),
+                        confidence: 0.9,
+                        source: SuggestionSource::Semantic,
+                    })
+                })
+            }
+        }
+        let provider = Arc::new(ReplaceProvider(AtomicUsize::new(0)));
+        let mut ctrl = make_controller().with_semantic_provider(Arc::clone(&provider) as _);
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+            .unwrap();
+        tick_until_delivered(&mut ctrl, 900);
+        assert!(provider.0.load(Ordering::Acquire) > 0);
+        assert_eq!(ctrl.active_suggestion().unwrap().display_text(), " ler");
+        assert_eq!(ctrl.suggestion_shown_at_ms(), Some(300));
+    }
+
+    #[test]
+    fn chaining_is_skipped_mid_line_and_when_disabled() {
+        for (end_of_line, enabled) in [(false, true), (true, false)] {
+            let mut ctrl = make_controller();
+            ctrl.platform_mut().caret.is_end_of_line = end_of_line;
+            ctrl.set_chain_suggestions(enabled);
+            type_text(&mut ctrl, "teş", 100);
+            ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+                .unwrap();
+            assert_eq!(ctrl.input_state().buffer(), "teşekkür");
+            assert!(ctrl.active_suggestion().is_none());
         }
     }
 

@@ -22,6 +22,8 @@ use crate::hardware::scan_system_and_recommend;
 use crate::metrics::MetricsSnapshot;
 use crate::models::{pick_local_gguf_dialog, ModelManager, ModelRole};
 use crate::notes::PersonalNotesStore;
+use crate::update::UpdateStatus;
+use crate::usage::UsageSummary;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const FAVICON_PNG_256: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trflow_brand_256.png"));
@@ -91,6 +93,12 @@ pub struct DashboardStateSnapshot {
     pub onboarding_dismissed: bool,
     pub active_model_name: String,
     pub metrics: MetricsSnapshot,
+    pub chain_suggestions: bool,
+    pub usage: UsageSummary,
+    pub update: UpdateStatus,
+    pub gemini_key_set: bool,
+    /// A key is saved but cannot be decrypted.
+    pub gemini_key_unreadable: bool,
 }
 
 impl Default for DashboardStateSnapshot {
@@ -126,6 +134,11 @@ impl Default for DashboardStateSnapshot {
                 p95_latency_ms: 0.0,
                 recent_completions: Vec::new(),
             },
+            chain_suggestions: true,
+            usage: UsageSummary::default(),
+            update: UpdateStatus::default(),
+            gemini_key_set: false,
+            gemini_key_unreadable: false,
         }
     }
 }
@@ -142,6 +155,15 @@ pub struct PreviewResponse {
     pub confidence: f32,
 }
 
+/// API key whose debug output never reveals the value.
+pub struct SecretString(pub String);
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretString(***)")
+    }
+}
+
 /// Control commands emitted by the dashboard HTTP API back to the daemon event loop.
 #[derive(Debug)]
 pub enum DashboardCommand {
@@ -149,6 +171,7 @@ pub enum DashboardCommand {
     SetDeasciify(bool),
     SetDockVisible(bool),
     SetInlineGhost(bool),
+    SetChainSuggestions(bool),
     SetSettleDelayMs(u64),
     SetAcceptKey(String),
     SetSemanticMode(String),
@@ -164,8 +187,18 @@ pub enum DashboardCommand {
         text: String,
         reply: Sender<PreviewResponse>,
     },
-    ExportProfile {
+    /// Exports the style profile, notes, statistics and settings as JSON.
+    ExportAllData {
         reply: Sender<Result<String, String>>,
+    },
+    /// Deletes everything learned or saved about the user.
+    ResetAllData {
+        reply: Sender<Result<(), String>>,
+    },
+    /// Saves the Gemini API key; an empty key deletes it.
+    SetGeminiKey {
+        key: SecretString,
+        reply: Sender<Result<(), String>>,
     },
 }
 
@@ -175,6 +208,7 @@ struct SettingsPatch {
     deasciify_enabled: Option<bool>,
     dock_visible: Option<bool>,
     inline_ghost_enabled: Option<bool>,
+    chain_suggestions: Option<bool>,
     settle_delay_ms: Option<u64>,
     accept_key: Option<String>,
     semantic_mode: Option<String>,
@@ -187,6 +221,11 @@ struct SettingsPatch {
 #[derive(Debug, Deserialize)]
 struct PreviewBody {
     text: String,
+}
+
+#[derive(Deserialize)]
+struct GeminiKeyBody {
+    key: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -622,6 +661,7 @@ fn handle_connection(
 
     let mut content_length: usize = 0;
     let mut provided_token: Option<String> = None;
+    let mut host: Option<String> = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
@@ -634,8 +674,20 @@ fn handle_connection(
                 content_length = v.trim().parse::<usize>().unwrap_or(0);
             } else if key.eq_ignore_ascii_case("x-trflow-token") {
                 provided_token = Some(v.trim().to_string());
+            } else if key.eq_ignore_ascii_case("host") {
+                host = Some(v.trim().to_string());
             }
         }
+    }
+
+    // A website could point its own domain at 127.0.0.1 (DNS rebinding) to read this page.
+    if !host.as_deref().is_some_and(is_loopback_host) {
+        return write_response(
+            &mut stream,
+            "403 Forbidden",
+            "application/json; charset=utf-8",
+            r#"{"error":"Geçersiz adres"}"#,
+        );
     }
 
     if content_length > MAX_BODY_BYTES {
@@ -653,7 +705,7 @@ fn handle_connection(
     }
     let body_str = String::from_utf8_lossy(&body_bytes);
 
-    if matches!(method, "POST" | "DELETE") {
+    if matches!(method, "POST" | "DELETE") || target.starts_with("/api/data/") {
         let token_ok = provided_token
             .as_deref()
             .is_some_and(|tok| constant_time_eq(tok.as_bytes(), session_token.as_bytes()));
@@ -719,6 +771,9 @@ fn handle_connection(
             }
             if let Some(v) = patch.inline_ghost_enabled {
                 let _ = cmd_tx.send(DashboardCommand::SetInlineGhost(v));
+            }
+            if let Some(v) = patch.chain_suggestions {
+                let _ = cmd_tx.send(DashboardCommand::SetChainSuggestions(v));
             }
             if let Some(v) = patch.settle_delay_ms {
                 let _ = cmd_tx.send(DashboardCommand::SetSettleDelayMs(v.clamp(50, 500)));
@@ -794,7 +849,10 @@ fn handle_connection(
                     r#"{"error":"Geçersiz model isteği"}"#,
                 );
             };
-            match models.map(|m| m.start_download(&body.id)) {
+            match models.map(|m| {
+                m.runtime().ensure_installed()?;
+                m.start_download(&body.id)
+            }) {
                 Some(Ok(())) => write_response(
                     &mut stream,
                     "200 OK",
@@ -815,6 +873,10 @@ fn handle_connection(
                 ),
             }
         }
+        ("POST", "/api/runtime/install") => match models.map(|m| m.runtime().ensure_installed()) {
+            Some(res) => write_result(&mut stream, res),
+            None => write_result(&mut stream, Err("Model yöneticisi aktif değil".to_string())),
+        },
         ("POST", "/api/models/cancel") => {
             if let (Some(mgr), Ok(body)) = (models, serde_json::from_str::<ModelIdBody>(&body_str))
             {
@@ -993,6 +1055,12 @@ fn handle_connection(
                 },
                 None => None,
             };
+
+            if errors.is_empty() && (validated_llm.is_some() || validated_rag.is_some()) {
+                if let Some(Err(err)) = models.map(|m| m.runtime().ensure_installed()) {
+                    errors.push(err);
+                }
+            }
 
             if errors.is_empty() {
                 let mut llm_ok = true;
@@ -1211,9 +1279,9 @@ fn handle_connection(
                 ),
             }
         }
-        ("GET", "/api/profile/export") => {
+        ("GET", "/api/data/export") => {
             let (tx, rx) = bounded(1);
-            let _ = cmd_tx.send(DashboardCommand::ExportProfile { reply: tx });
+            let _ = cmd_tx.send(DashboardCommand::ExportAllData { reply: tx });
             match rx.recv_timeout(Duration::from_secs(2)) {
                 Ok(Ok(json)) => write_response(
                     &mut stream,
@@ -1231,10 +1299,26 @@ fn handle_connection(
                     &mut stream,
                     "504 Gateway Timeout",
                     "application/json; charset=utf-8",
-                    r#"{"error":"Profil dışa aktarma zaman aşımına uğradı"}"#,
+                    r#"{"error":"Dışa aktarma zaman aşımına uğradı"}"#,
                 ),
             }
         }
+        ("POST", "/api/data/reset") => {
+            let (tx, rx) = bounded(1);
+            let _ = cmd_tx.send(DashboardCommand::ResetAllData { reply: tx });
+            write_result(&mut stream, wait_reply(&rx))
+        }
+        ("POST", "/api/gemini-key") => match serde_json::from_str::<GeminiKeyBody>(&body_str) {
+            Ok(body) => {
+                let (tx, rx) = bounded(1);
+                let _ = cmd_tx.send(DashboardCommand::SetGeminiKey {
+                    key: SecretString(body.key),
+                    reply: tx,
+                });
+                write_result(&mut stream, wait_reply(&rx))
+            }
+            Err(_) => write_result(&mut stream, Err("Geçersiz istek".to_string())),
+        },
         ("POST", "/api/profile/reset") => {
             let _ = cmd_tx.send(DashboardCommand::ResetProfile);
             write_response(
@@ -1249,6 +1333,34 @@ fn handle_connection(
             "404 Not Found",
             "application/json; charset=utf-8",
             r#"{"error":"Bulunamadı"}"#,
+        ),
+    }
+}
+
+/// Accepts `127.0.0.1` and `localhost` with an optional port.
+fn is_loopback_host(host: &str) -> bool {
+    let name = host.rsplit_once(':').map_or(host, |(n, _)| n);
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
+fn wait_reply(rx: &Receiver<Result<(), String>>) -> Result<(), String> {
+    rx.recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| Err("Uygulama zamanında yanıt vermedi".to_string()))
+}
+
+fn write_result(stream: &mut TcpStream, res: Result<(), String>) -> std::io::Result<()> {
+    match res {
+        Ok(()) => write_response(
+            stream,
+            "200 OK",
+            "application/json; charset=utf-8",
+            r#"{"ok":true}"#,
+        ),
+        Err(err) => write_response(
+            stream,
+            "400 Bad Request",
+            "application/json; charset=utf-8",
+            &serde_json::json!({ "error": err }).to_string(),
         ),
     }
 }
@@ -1278,7 +1390,14 @@ fn write_binary_response(
     );
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
-    stream.flush()
+    stream.flush()?;
+    // Close gracefully: dropping the socket straight away can make Windows reset the connection
+    // before the browser has read the whole response.
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut sink = [0u8; 512];
+    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+    Ok(())
 }
 
 fn extract_query_param(query: &str, key: &str) -> Option<String> {
@@ -1407,6 +1526,56 @@ mod tests {
         );
         let deleted = http_request(port, &del_note);
         assert!(deleted.starts_with("HTTP/1.1 200 OK"));
+    }
+
+    #[test]
+    fn rejects_foreign_hosts_and_unauthenticated_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = Arc::new(Mutex::new(PersonalNotesStore::open(
+            dir.path().join("notes.dat"),
+        )));
+        let (server, cmd_rx) =
+            DashboardServer::start(DashboardStateSnapshot::default(), notes).unwrap();
+        let port = server.port();
+        let token = server.session_token().to_string();
+
+        let evil = http_request(port, "GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+        assert!(evil.starts_with("HTTP/1.1 403"));
+        assert!(!evil.contains(&token));
+        let export = http_request(
+            port,
+            "GET /api/data/export HTTP/1.1\r\nHost: 127.0.0.1:1\r\n\r\n",
+        );
+        assert!(export.starts_with("HTTP/1.1 403"));
+
+        let worker = thread::spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_secs(3)) {
+                match cmd {
+                    DashboardCommand::SetGeminiKey { key, reply } => {
+                        assert_eq!(key.0, "abc");
+                        reply.send(Ok(())).unwrap();
+                    }
+                    DashboardCommand::ResetAllData { reply } => {
+                        reply.send(Err("dosya kilitli".into())).unwrap();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let post = |path: &str, body: &str| {
+            http_request(
+                port,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: localhost\r\nX-TRFlow-Token: {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        assert!(post("/api/gemini-key", r#"{"key":"abc"}"#).starts_with("HTTP/1.1 200"));
+        let reset = post("/api/data/reset", "{}");
+        assert!(reset.starts_with("HTTP/1.1 400") && reset.contains("dosya kilitli"));
+        worker.join().unwrap();
     }
 
     #[test]

@@ -1550,6 +1550,7 @@
       </div>
       <div class="license-foot">
         Bilge ile geliştirilmiştir · <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>
+        <div id="app-version"></div>
       </div>
     </div>
   </aside>
@@ -1560,7 +1561,7 @@
       <div class="greeting">
         <h1 id="page-title">Yazmaya hazırsın</h1>
         <div class="quiet-stats">
-          <span class="quiet-stat"><strong id="stat-saved">0</strong> tuş tasarrufu</span>
+          <span class="quiet-stat" id="stat-saved-wrap"><strong id="stat-saved">0</strong> tuş bu hafta</span>
           <span class="sep"></span>
           <span class="quiet-stat"><strong id="stat-latency">0.0 ms</strong> hız</span>
           <span class="sep"></span>
@@ -1570,6 +1571,7 @@
         </div>
       </div>
       <div class="top-actions">
+        <a id="update-link" class="btn-secondary" style="display:none;text-decoration:none;align-items:center;" target="_blank" rel="noopener"></a>
         <button id="btn-pause" class="btn-primary">Duraklat</button>
       </div>
     </header>
@@ -1723,7 +1725,8 @@
         <div class="models-head-bar">
           <div style="display:flex;align-items:center;gap:8px;min-width:0;">
             <span class="section-eyebrow">Tamamlama Modelleri (LLM)</span>
-            <span id="models-runtime-badge" class="tag-quiet">llama-server kontrol ediliyor…</span>
+            <span id="models-runtime-badge" class="tag-quiet">Motor kontrol ediliyor…</span>
+            <button id="btn-install-runtime" class="btn-primary sm" style="display:none;">Motoru Kur</button>
             <span id="custom-llm-chip" class="badge-active" style="display:none;max-width:240px;overflow:hidden;text-overflow:ellipsis;"></span>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
@@ -1755,6 +1758,16 @@
                 <button class="seg-btn" data-ai="on">Yerel AI</button>
                 <button class="seg-btn" data-ai="off">Tier-1</button>
                 <button class="seg-btn" data-ai="gemini">Gemini</button>
+              </div>
+            </div>
+            <div class="list-row">
+              <div>
+                <div class="row-title">Gemini API Anahtarı</div>
+                <div class="row-desc" id="gemini-key-desc">Gemini modu için kendi API anahtarın. Bilgisayarında şifreli saklanır.</div>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+                <input id="gemini-key" class="field" type="password" autocomplete="off" spellcheck="false" aria-label="Gemini API anahtarı" placeholder="Anahtar" style="width:130px;" />
+                <button id="btn-gemini-key" class="btn-secondary sm">Kaydet</button>
               </div>
             </div>
             <div class="list-row">
@@ -1823,6 +1836,16 @@
                 <span class="switch-track"></span>
               </label>
             </div>
+            <div class="list-row">
+              <div>
+                <div class="row-title">Zincirleme Öneri</div>
+                <div class="row-desc">Bir öneriyi kabul edince sıradaki kelimeyi hemen önerir.</div>
+              </div>
+              <label class="switch">
+                <input id="sw-chain" type="checkbox" checked />
+                <span class="switch-track"></span>
+              </label>
+            </div>
             <div class="style-preview">
               <strong>Uygulama bazlı uyum:</strong> WhatsApp/Discord’da samimi (<span class="ghost-sample">“akşam görüşürüz”</span>), e-postada resmi (<span class="ghost-sample">“bilgilerinize sunarım”</span>), teknik araçlarda TR+EN ek uyumlu (<span class="ghost-sample">“Docker’ı yeniden başlatalım”</span>) çalışır.
             </div>
@@ -1840,7 +1863,7 @@
             <div class="list-row">
               <div>
                 <div class="row-title">Windows DPAPI Şifreleme</div>
-                <div class="row-desc">Kişisel yazma stilin yalnızca kendi Windows oturumunla çözülebilir.</div>
+                <div class="row-desc">Yazma stilin, notların, yakalanan cümlelerin ve Gemini anahtarın yalnızca kendi Windows oturumunla çözülebilir.</div>
               </div>
               <span class="badge-active">Açık</span>
             </div>
@@ -1867,8 +1890,8 @@
               </div>
               <div class="list-row">
                 <div>
-                  <div class="row-title">Stil Profilini Dışa Aktar</div>
-                  <div class="row-desc">Öğrenilmiş kişisel verilerini okunabilir JSON olarak indir.</div>
+                  <div class="row-title">Tüm Verilerimi Dışa Aktar</div>
+                  <div class="row-desc">Stil profilin, notların, yakalanan cümlelerin, istatistiklerin ve ayarların (JSON).</div>
                 </div>
                 <button id="btn-export" class="btn-secondary sm">JSON İndir</button>
               </div>
@@ -1878,6 +1901,13 @@
                   <div class="row-desc">Öğrenilmiş tüm yerel yazma alışkanlıklarını temizler.</div>
                 </div>
                 <button id="btn-reset" class="btn-danger-quiet">Sıfırla</button>
+              </div>
+              <div class="list-row">
+                <div>
+                  <div class="row-title">Tüm Verilerimi Sil</div>
+                  <div class="row-desc">Stil, notlar, yakalanan cümleler, vektörler, istatistikler ve Gemini anahtarı. Modeller ve ayarlar kalır.</div>
+                </div>
+                <button id="btn-reset-all" class="btn-danger-quiet">Hepsini Sil</button>
               </div>
             </div>
 
@@ -1924,6 +1954,7 @@
         <div id="first-run-consent" class="consent-box">
           <div>
             <strong>Sıfır Veri Toplama (KVKK):</strong> Yerel modlarda (Tier-1, Yerel AI ve Yerel RAG) TR Flow %100 cihaz içi çalışır; tuş vuruşların, metinlerin veya telemetri sunucularımıza asla gönderilmez. İsteğe bağlı <strong>Gemini</strong> modunu kendi API anahtarınla açarsan tamamlama bağlamı doğrudan Google Gemini API'ye iletilir.
+            Yazdığın cümleler, öneriler sana uysun diye hassas veri filtresinden geçirilip bilgisayarında şifreli saklanır; Hafıza &amp; RAG sekmesinden kapatabilirsin.
             <button type="button" id="btn-intro-read-legal" class="link-inline">KVKK, Gizlilik ve Kullanım Koşulları'nı oku</button>
           </div>
           <label class="consent-check">
@@ -1981,12 +2012,12 @@
         <div>
           <div class="row-title" style="margin-bottom:3px;">1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</div>
           Yerel modlarda (Tier-1, Yerel AI ve Yerel RAG) TR Flow %100 cihaz içi çalışır; geliştiriciye veya üçüncü taraf sunuculara hiçbir metin, tuş vuruşu, not, analitik veya telemetri gönderilmez.
-          Kişisel yazma stiliniz yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır;
+          Yazma stiliniz, notlarınız ve otomatik yakalanan cümleleriniz (en fazla 500) yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır; kullanım istatistikleri yalnızca sayı içerir;
           parola alanları, IDE/terminaller, TCKN, TR IBAN, kart ve OTP otomatik olarak engellenir. Yalnızca kendi API anahtarınızla isteğe bağlı <strong>Gemini</strong> modunu özellikle etkinleştirirseniz tamamlama bağlamı doğrudan Google Gemini API'ye iletilir ve Google'ın gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
         </div>
         <div>
           <div class="row-title" style="margin-bottom:3px;">2. İsteğe Bağlı Ağ Bağlantıları</div>
-          Uygulama çevrimdışı çalışır. Ağ erişimi yalnızca (a) model indirirken Hugging Face'e, (b) model listesi yenilenirken salt-okunur GitHub <code>catalog/models.json</code> dosyasına ve (c) kendi API anahtarınızla isteğe bağlı Gemini modunu açarsanız Google Gemini API'ye yapılır.
+          Uygulama çevrimdışı çalışır. Ağ erişimi yalnızca (a) model indirirken Hugging Face'e, (b) yerel AI motoru (llama.cpp) kurulurken GitHub'a, (c) açılışta model listesi ve yeni sürüm kontrolü için GitHub'a ve (d) kendi API anahtarınızla isteğe bağlı Gemini modunu açarsanız Google Gemini API'ye yapılır.
         </div>
         <div>
           <div class="row-title" style="margin-bottom:3px;">3. Kullanım Koşulları ve Sorumluluk Reddi</div>
@@ -2116,6 +2147,16 @@
       });
       if (!r.ok) throw new Error(await r.text());
       return r.json();
+    }
+
+    /** Turns a JSON error body thrown by postJson into plain text. */
+    function errorText(err) {
+      const raw = err && err.message ? err.message : "Hata";
+      try {
+        return JSON.parse(raw).error || raw;
+      } catch (_) {
+        return raw;
+      }
     }
 
     async function patchSettings(patch, message) {
@@ -2474,7 +2515,9 @@
         const specsHtml = (card.specs || []).map((s) => "<li>" + escapeHtml(s) + "</li>").join("");
         const dlText = card.total_mb === 0
           ? "0 MB indirme"
-          : (allReady ? "Diskte hazır" : "Toplam ~" + fmtSize(card.total_mb));
+          : (allReady ? "Diskte hazır" : "Toplam ~" + fmtSize(card.total_mb))
+            + (card.llm_id && modelsSnap && !modelsSnap.llama_server_present && modelsSnap.runtime
+              ? " + " + fmtSize(modelsSnap.runtime.package_mb) + " motor" : "");
 
         el.innerHTML =
           '<div class="choice-top">' +
@@ -2567,11 +2610,20 @@
         toast("Katalog güncellenemedi (çevrimdışı)");
       }
     });
+    document.getElementById("btn-install-runtime").addEventListener("click", async () => {
+      try {
+        await postJson("/api/runtime/install", {});
+        toast("Yerel AI motoru kuruluyor…");
+        refreshModels();
+      } catch (err) {
+        toast("Motor kurulamadı: " + errorText(err));
+      }
+    });
     document.getElementById("btn-browse-llm").addEventListener("click", async () => {
       try {
         const res = await postJson("/api/models/browse", { role: "llm" });
         if (!res.cancelled && res.filename) {
-          toast("Yerel LLM seçildi: " + res.filename + " (yeniden başlatmada aktif)");
+          toast("Yerel LLM seçildi: " + res.filename + " (etkinleştiriliyor…)");
           refreshModels();
           setTimeout(refreshState, 80);
         }
@@ -2583,7 +2635,7 @@
       try {
         const res = await postJson("/api/models/browse", { role: "rag" });
         if (!res.cancelled && res.filename) {
-          toast("Yerel RAG seçildi: " + res.filename + " (yeniden başlatmada aktif)");
+          toast("Yerel RAG seçildi: " + res.filename + " (etkinleştiriliyor…)");
           refreshModels();
           setTimeout(refreshState, 80);
         }
@@ -2626,7 +2678,19 @@
 
       if (rtBadge) {
         const src = snap.catalog_source ? " · katalog: " + snap.catalog_source : "";
-        setTextIfChanged(rtBadge, (snap.llama_server_present ? "llama-server hazır" : "llama-server yok") + src);
+        const rt = snap.runtime || {};
+        const rtText = snap.llama_server_present
+          ? "Yerel AI motoru hazır" + src
+          : rt.installing
+            ? "Motor: " + rt.stage + " %" + Math.round(rt.progress_pct || 0)
+            : rt.error
+              ? "Motor kurulamadı: " + rt.error
+              : "Yerel AI motoru kurulu değil";
+        setTextIfChanged(rtBadge, rtText);
+        rtBadge.title = rtText;
+        const rtBtn = document.getElementById("btn-install-runtime");
+        setDisplayIfChanged(rtBtn, snap.llama_server_present || rt.installing ? "none" : "inline-flex");
+        setTextIfChanged(rtBtn, (rt.error ? "Tekrar Dene" : "Motoru Kur") + " (" + fmtSize(rt.package_mb) + ")");
       }
       if (customChip) {
         if (snap.custom_llm_path) {
@@ -2635,7 +2699,7 @@
           setDisplayIfChanged(customChip, "inline-flex");
           setClassIfChanged(customChip, isPending ? "tag-quiet" : "badge-active");
           if (customChip.title !== snap.custom_llm_path) customChip.title = snap.custom_llm_path;
-          setTextIfChanged(customChip, (isPending ? "Özel (Yeniden başlatmada): " : "Özel: ") + displayFile);
+          setTextIfChanged(customChip, (isPending ? "Özel (hazırlanıyor): " : "Özel: ") + displayFile);
         } else {
           setDisplayIfChanged(customChip, "none");
         }
@@ -2723,7 +2787,7 @@
               const cur = findModelById(modelId);
               try {
                 await postJson("/api/models/select", { id: modelId });
-                toast((cur ? cur.name : modelId) + " seçildi (yeniden başlatmada aktif)");
+                toast((cur ? cur.name : modelId) + " seçildi (etkinleştiriliyor…)");
                 refreshModels();
                 setTimeout(refreshState, 80);
               } catch (err) {
@@ -2870,7 +2934,7 @@
           setDisplayIfChanged(ref.statusBadge, "inline-flex");
         } else if (m.pending_restart) {
           setClassIfChanged(ref.statusBadge, "tag-quiet");
-          setTextIfChanged(ref.statusBadge, "Yeniden başlatmada");
+          setTextIfChanged(ref.statusBadge, "Hazırlanıyor");
           setDisplayIfChanged(ref.statusBadge, "inline-flex");
         } else if (m.installed) {
           setClassIfChanged(ref.statusBadge, "tag-quiet");
@@ -2933,7 +2997,7 @@
           const customBadge = customBar.querySelector(".custom-rag-badge");
           if (customBadge) {
             setClassIfChanged(customBadge, "custom-rag-badge " + (isPending ? "tag-quiet" : "badge-active"));
-            setTextIfChanged(customBadge, isPending ? "Yeniden başlatmada" : "Aktif");
+            setTextIfChanged(customBadge, isPending ? "Hazırlanıyor" : "Aktif");
           }
         } else {
           setDisplayIfChanged(customBar, "none");
@@ -3034,7 +3098,7 @@
 
           const pendingBadge = document.createElement("span");
           pendingBadge.className = "tag-quiet";
-          pendingBadge.textContent = "Yeniden başlatmada";
+          pendingBadge.textContent = "Hazırlanıyor";
           pendingBadge.style.display = "none";
 
           const selectBtn = document.createElement("button");
@@ -3244,7 +3308,26 @@
       state = s;
       const m = s.metrics;
 
-      document.getElementById("stat-saved").textContent = String(m.keystrokes_saved);
+      const usage = s.usage || {};
+      document.getElementById("stat-saved").textContent = (usage.week_saved || 0).toLocaleString("tr-TR");
+      document.getElementById("stat-saved-wrap").title =
+        "Bugün " + (usage.today_saved || 0).toLocaleString("tr-TR") +
+        " · Toplam " + (usage.total_saved || 0).toLocaleString("tr-TR") + " tuş tasarrufu, " +
+        (usage.total_accepted || 0).toLocaleString("tr-TR") + " kabul edilen öneri";
+      const upd = s.update || {};
+      const updLink = document.getElementById("update-link");
+      setDisplayIfChanged(updLink, upd.latest_version ? "inline-flex" : "none");
+      if (upd.latest_version) {
+        updLink.href = upd.url;
+        setTextIfChanged(updLink, "Yeni sürüm: " + upd.latest_version);
+      }
+      setTextIfChanged(document.getElementById("app-version"), upd.current_version ? "TR Flow " + upd.current_version : "");
+      setTextIfChanged(document.getElementById("gemini-key-desc"), s.gemini_key_set
+        ? "Anahtar kayıtlı. Değiştirmek için yenisini yaz, silmek için boş kaydet."
+        : s.gemini_key_unreadable
+          ? "Kayıtlı anahtar çözülemedi. Yeniden yaz veya silmek için boş kaydet."
+          : "Gemini modu için kendi API anahtarın. Bilgisayarında şifreli saklanır.");
+      document.getElementById("sw-chain").checked = !!s.chain_suggestions;
       document.getElementById("stat-latency").textContent = m.p50_latency_ms.toFixed(1) + " ms";
       document.getElementById("stat-rate").textContent = Math.round(m.acceptance_rate_pct) + "%";
       document.getElementById("stat-app").textContent = s.active_process
@@ -3421,6 +3504,24 @@
     document.getElementById("sw-dock").addEventListener("change", (e) => patchSettings({ dock_visible: e.target.checked }));
     document.getElementById("sw-deasciify").addEventListener("change", (e) => patchSettings({ deasciify_enabled: e.target.checked }));
     document.getElementById("sw-ghost").addEventListener("change", (e) => patchSettings({ inline_ghost_enabled: e.target.checked }));
+    document.getElementById("sw-chain").addEventListener("change", (e) => patchSettings({ chain_suggestions: e.target.checked }));
+    document.getElementById("btn-gemini-key").addEventListener("click", async () => {
+      const input = document.getElementById("gemini-key");
+      const key = input.value.trim();
+      if (!key && !(state && (state.gemini_key_set || state.gemini_key_unreadable))) {
+        toast("Önce anahtarını yaz");
+        return;
+      }
+      if (!key && !confirm("Kayıtlı Gemini anahtarı silinsin mi?")) return;
+      try {
+        await postJson("/api/gemini-key", { key });
+        input.value = "";
+        toast(key ? "Gemini anahtarı kaydedildi" : "Gemini anahtarı silindi");
+        setTimeout(refreshState, 80);
+      } catch (err) {
+        toast("Anahtar kaydedilemedi: " + errorText(err));
+      }
+    });
     document.getElementById("sw-auto-rag").addEventListener("change", (e) => {
       patchSettings({ auto_rag_enabled: e.target.checked }, e.target.checked ? "Otomatik RAG açıldı" : "Otomatik RAG kapatıldı");
     });
@@ -3467,22 +3568,38 @@
     document.getElementById("note-search").addEventListener("input", refreshNotes);
 
     document.getElementById("btn-export").addEventListener("click", async () => {
-      const r = await fetch("/api/profile/export");
+      const r = await fetch("/api/data/export", { headers: { "X-TRFlow-Token": SESSION_TOKEN } });
+      if (!r.ok) {
+        toast("Veriler dışa aktarılamadı: " + errorText(new Error(await r.text())));
+        return;
+      }
       const text = await r.text();
       const blob = new Blob([text], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = "tr-flow-stil-profili.json";
+      a.download = "tr-flow-verilerim.json";
       a.click();
       URL.revokeObjectURL(url);
-      toast("Profil indirildi");
+      toast("Verilerin indirildi (dosya şifresizdir)");
     });
 
     document.getElementById("btn-reset").addEventListener("click", async () => {
       if (!confirm("Öğrenilmiş tüm stil verileri silinecek. Devam edilsin mi?")) return;
       await postJson("/api/profile/reset", {});
       toast("Stil profili sıfırlandı");
+      setTimeout(refreshState, 80);
+    });
+
+    document.getElementById("btn-reset-all").addEventListener("click", async () => {
+      if (!confirm("Stil profilin, tüm notların, yakalanan cümleler, istatistikler ve Gemini anahtarın kalıcı olarak silinecek. Bu işlem geri alınamaz. Devam edilsin mi?")) return;
+      try {
+        await postJson("/api/data/reset", {});
+        toast("Tüm kişisel verilerin silindi");
+      } catch (err) {
+        toast("Bazı veriler silinemedi: " + errorText(err));
+      }
+      refreshNotes();
       setTimeout(refreshState, 80);
     });
 
@@ -3493,7 +3610,8 @@
     setInterval(() => {
       const modelsActive = document.getElementById("tab-models").classList.contains("active");
       const notesActive = document.getElementById("tab-notes").classList.contains("active");
-      const anyDownloading = modelsSnap && (modelsSnap.models || []).some((m) => m.downloading);
+      const anyDownloading = modelsSnap && ((modelsSnap.models || []).some((m) => m.downloading || m.pending_restart)
+        || (modelsSnap.runtime && modelsSnap.runtime.installing));
       if (modelsActive || notesActive || anyDownloading) {
         refreshModels();
       }

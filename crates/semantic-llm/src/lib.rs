@@ -22,7 +22,7 @@ pub use client::{
     TokenLogprobItem, TokenProbItem, TokenProbabilityEntry, DEFAULT_PROMPT_WINDOW_WORDS,
 };
 pub use embedding::{
-    cosine_similarity, l2_normalize, parse_embedding_response, resolve_default_embedding_model_path,
+    cosine_similarity, delete_vector_cache, l2_normalize, parse_embedding_response, resolve_default_embedding_model_path,
     EmbeddingServerConfig, LlamaEmbeddingClient, RagDocument, RagMatch, RagStatusSnapshot,
     TurkishRagEngine, DEFAULT_BILGE_MINI_IQ4_MODEL_PATH, DEFAULT_BILGE_MINI_Q4_MODEL_PATH,
     DEFAULT_EMBEDDING_MODEL_PATH, DEFAULT_RAG_MIN_SIMILARITY, DEFAULT_RAG_QUERY_TIMEOUT_MS,
@@ -39,7 +39,7 @@ pub use power::{
 };
 pub use provider::{
     KumruConfig, KumruSemanticProvider, SemanticPredictionResult, DEFAULT_BATTERY_HARD_TIMEOUT_MS,
-    DEFAULT_HARD_TIMEOUT_MS, DEFAULT_N_PREDICT, DEFAULT_N_PROBS,
+    DEFAULT_HARD_TIMEOUT_MS, DEFAULT_N_PREDICT, DEFAULT_N_PROBS, GPU_N_PREDICT,
 };
 pub use server::{
     allocate_free_local_port, resolve_default_kumru_model_path, LlamaServerConfig,
@@ -406,6 +406,34 @@ mod tests {
                 ..
             } if suffix == "çluyuz"
         ));
+    }
+
+    #[test]
+    fn answered_generation_advances_even_without_suggestions() {
+        let server = FakeLlamaServer::spawn(|path, _body| {
+            let body = if path == "/health" {
+                r#"{"status":"ok"}"#
+            } else {
+                r#"{"content":"","completion_probabilities":[]}"#
+            };
+            (200, body.to_string(), Duration::ZERO)
+        });
+        let provider = KumruSemanticProvider::with_endpoint_and_power(
+            "127.0.0.1",
+            server.port,
+            KumruConfig::default(),
+            Arc::new(SystemPowerProbe::with_override(
+                PowerOverride::ForceAcOnline,
+            )),
+        );
+        let state = InputState::from_text("Çok teşekkür ");
+        let generation = provider.request_prediction(&state).expect("request sent");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while provider.answered_generation_id() < generation {
+            assert!(std::time::Instant::now() < deadline, "never answered");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(provider.poll_latest_result(&state).unwrap().shortlist.is_empty());
     }
 
     #[test]

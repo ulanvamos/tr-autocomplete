@@ -32,6 +32,10 @@ pub const DEFAULT_BATTERY_HARD_TIMEOUT_MS: u64 = 350;
 /// Default number of tokens predicted per `/completion` request (1 word, optionally 2 words).
 pub const DEFAULT_N_PREDICT: usize = 3;
 
+/// Tokens predicted per request on a GPU: room for long words and an occasional short phrase.
+/// In the keystroke replay 6 tokens nearly doubled latency without saving more keystrokes.
+pub const GPU_N_PREDICT: usize = 4;
+
 /// Default number of alternative token probabilities requested via `n_probs`.
 pub const DEFAULT_N_PROBS: usize = 10;
 
@@ -131,6 +135,7 @@ pub struct KumruSemanticProvider {
     mode: Arc<AtomicU8>,
     power_probe: Arc<dyn PowerProbe>,
     generation_id: Arc<AtomicU64>,
+    answered_generation: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
     restart_count: Arc<AtomicU32>,
     shortlist_cache: Arc<Mutex<CachedShortlist>>,
@@ -196,6 +201,7 @@ impl KumruSemanticProvider {
 
         let mode = Arc::new(AtomicU8::new(config.mode as u8));
         let generation_id = Arc::new(AtomicU64::new(0));
+        let answered_generation = Arc::new(AtomicU64::new(0));
         let healthy = Arc::new(AtomicBool::new(false));
         let restart_count = Arc::new(AtomicU32::new(0));
         let shortlist_cache = Arc::new(Mutex::new(CachedShortlist::default()));
@@ -205,6 +211,7 @@ impl KumruSemanticProvider {
         let worker_mode = Arc::clone(&mode);
         let worker_power = Arc::clone(&power_probe);
         let worker_gen = Arc::clone(&generation_id);
+        let worker_answered = Arc::clone(&answered_generation);
         let worker_healthy = Arc::clone(&healthy);
         let worker_restarts = Arc::clone(&restart_count);
         let worker_cache = Arc::clone(&shortlist_cache);
@@ -219,6 +226,7 @@ impl KumruSemanticProvider {
                     worker_mode,
                     worker_power,
                     worker_gen,
+                    worker_answered,
                     worker_healthy,
                     worker_restarts,
                     worker_cache,
@@ -237,6 +245,7 @@ impl KumruSemanticProvider {
             mode,
             power_probe,
             generation_id,
+            answered_generation,
             healthy,
             restart_count,
             shortlist_cache,
@@ -313,6 +322,13 @@ impl KumruSemanticProvider {
     #[inline]
     pub fn current_generation_id(&self) -> u64 {
         self.generation_id.load(Ordering::Acquire)
+    }
+
+    /// Returns the newest `generation_id` the worker is done with, whether it produced suggestions,
+    /// none at all, or timed out.
+    #[inline]
+    pub fn answered_generation_id(&self) -> u64 {
+        self.answered_generation.load(Ordering::Acquire)
     }
 
     /// Returns a clone of the non-blocking result receiver channel.
@@ -463,7 +479,12 @@ impl KumruSemanticProvider {
         let effective_timeout = self
             .config
             .effective_timeout(self.power_probe.is_on_ac_power());
-        let wait_budget = effective_timeout + Duration::from_millis(25);
+        let rag_budget = if self.rag_engine.lock().is_ok_and(|g| g.is_some()) {
+            Duration::from_millis(crate::embedding::DEFAULT_RAG_QUERY_TIMEOUT_MS)
+        } else {
+            Duration::ZERO
+        };
+        let wait_budget = effective_timeout + rag_budget + Duration::from_millis(25);
         match reply_rx.recv_timeout(wait_budget) {
             Ok(Some(res)) if res.generation_id == self.current_generation_id() => Some(res),
             _ => None,
@@ -508,6 +529,7 @@ fn run_worker_loop(
     mode: Arc<AtomicU8>,
     power_probe: Arc<dyn PowerProbe>,
     generation_id: Arc<AtomicU64>,
+    answered_generation: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
     restart_count: Arc<AtomicU32>,
     shortlist_cache: Arc<Mutex<CachedShortlist>>,
@@ -516,8 +538,11 @@ fn run_worker_loop(
     res_tx: Sender<SemanticPredictionResult>,
 ) {
     let idle_tick = Duration::from_millis(250);
+    let mut taken_generation = 0u64;
 
     loop {
+        // Every way of finishing a request leads back here.
+        answered_generation.store(taken_generation, Ordering::Release);
         let first_cmd = match cmd_rx.recv_timeout(idle_tick) {
             Ok(cmd) => Some(cmd),
             Err(RecvTimeoutError::Timeout) => None,
@@ -551,6 +576,10 @@ fn run_worker_loop(
                     break;
                 }
             }
+        }
+
+        if let Some(req) = &latest_predict {
+            taken_generation = req.generation_id;
         }
 
         if should_shutdown {
@@ -615,7 +644,6 @@ fn run_worker_loop(
             continue;
         }
 
-        let start = Instant::now();
         let rag_prefix = rag_engine
             .lock()
             .ok()
@@ -631,6 +659,17 @@ fn run_worker_loop(
             config.n_probs,
         );
 
+        // Note lookup may take a while; skip the LLM call if the user typed on meanwhile.
+        if req.generation_id != generation_id.load(Ordering::Acquire) {
+            if let Some(tx) = req.reply_tx {
+                let _ = tx.send(None);
+            }
+            continue;
+        }
+
+        // The LLM gets its full time budget: note lookup has its own limit
+        // (`DEFAULT_RAG_QUERY_TIMEOUT_MS`) and must not cause good answers to be dropped.
+        let start = Instant::now();
         let effective_timeout = config.effective_timeout(on_ac);
         let resp_res = client.complete(&http_req, effective_timeout);
         let elapsed = start.elapsed();

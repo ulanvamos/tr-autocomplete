@@ -154,10 +154,10 @@ impl Default for EmbeddingServerConfig {
         let vector_cache_path = if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let mut p = PathBuf::from(local);
             p.push("TrAutocomplete");
-            p.push("bilge_note_vectors.json");
+            p.push("bilge_note_vectors.dat");
             p
         } else {
-            PathBuf::from("./artifacts/bilge_note_vectors.json")
+            PathBuf::from("./artifacts/bilge_note_vectors.dat")
         };
 
         Self {
@@ -469,6 +469,29 @@ struct RagStoreInner {
     docs: Vec<RagDocument>,
     vectors: HashMap<u64, CachedVectorEntry>,
     query_cache: HashMap<String, Option<String>>,
+    /// Vectors were removed since the last save.
+    vectors_removed: bool,
+}
+
+impl RagStoreInner {
+    /// Stores the vector unless the note was deleted or edited while it was being embedded.
+    fn store_vector(&mut self, doc: &RagDocument, vector: Vec<f32>) -> bool {
+        let fingerprint = doc.fingerprint();
+        let current = self
+            .docs
+            .iter()
+            .any(|d| d.id == doc.id && d.fingerprint() == fingerprint);
+        if current {
+            self.vectors.insert(
+                doc.id,
+                CachedVectorEntry {
+                    fingerprint,
+                    vector,
+                },
+            );
+        }
+        current
+    }
 }
 
 enum RagCmd {
@@ -508,6 +531,7 @@ impl TurkishRagEngine {
             docs: initial_docs.clone(),
             vectors: cached_vectors,
             query_cache: HashMap::new(),
+            vectors_removed: false,
         }));
 
         let (cmd_tx, cmd_rx) = unbounded::<RagCmd>();
@@ -567,6 +591,7 @@ impl TurkishRagEngine {
                 docs,
                 vectors: map,
                 query_cache: HashMap::new(),
+                vectors_removed: false,
             })),
             cmd_tx,
             worker: Mutex::new(None),
@@ -577,7 +602,9 @@ impl TurkishRagEngine {
     pub fn sync_documents(&self, docs: Vec<RagDocument>) {
         if let Ok(mut g) = self.inner.lock() {
             let valid_ids: HashSet<u64> = docs.iter().map(|d| d.id).collect();
+            let before = g.vectors.len();
             g.vectors.retain(|id, _| valid_ids.contains(id));
+            g.vectors_removed |= g.vectors.len() != before;
             g.docs = docs;
             g.query_cache.clear();
         }
@@ -814,6 +841,13 @@ fn run_rag_worker(
             Err(RecvTimeoutError::Timeout) => {}
         }
 
+        // Deleted notes must also disappear from the on-disk vector cache.
+        if let Ok(mut g) = inner.lock() {
+            if std::mem::take(&mut g.vectors_removed) {
+                save_vector_cache(&cache_path, &g.vectors);
+            }
+        }
+
         let pending_docs: Vec<RagDocument> = inner
             .lock()
             .map(|g| {
@@ -854,14 +888,7 @@ fn run_rag_worker(
             {
                 Ok(vec) => {
                     if let Ok(mut g) = inner.lock() {
-                        g.vectors.insert(
-                            doc.id,
-                            CachedVectorEntry {
-                                fingerprint: doc.fingerprint(),
-                                vector: vec,
-                            },
-                        );
-                        updated = true;
+                        updated |= g.store_vector(&doc, vec);
                     }
                     debug!(note_id = doc.id, title = %doc.title, "Indexed personal note with Bilge-embedding-1B");
                 }
@@ -881,10 +908,31 @@ fn run_rag_worker(
 }
 
 fn load_vector_cache(path: &Path) -> HashMap<u64, CachedVectorEntry> {
-    fs::read_to_string(path)
+    // v1.0 stored this cache as plain JSON; re-save it encrypted and drop the old file.
+    let legacy = path.with_extension("json");
+    if let Ok(raw) = fs::read_to_string(&legacy) {
+        let map = serde_json::from_str(&raw).unwrap_or_default();
+        save_vector_cache(path, &map);
+        let _ = fs::remove_file(&legacy);
+        return map;
+    }
+    fs::read(path)
         .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .and_then(|cipher| style_profile::unprotect(&cipher).ok())
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default()
+}
+
+/// Deletes the default on-disk note vector cache.
+pub fn delete_vector_cache() -> std::io::Result<()> {
+    let path = EmbeddingServerConfig::default().vector_cache_path;
+    for p in [path.with_extension("json"), path] {
+        match fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn save_vector_cache(path: &Path, map: &HashMap<u64, CachedVectorEntry>) {
@@ -893,9 +941,12 @@ fn save_vector_cache(path: &Path, map: &HashMap<u64, CachedVectorEntry>) {
             let _ = fs::create_dir_all(parent);
         }
     }
-    if let Ok(json) = serde_json::to_string(map) {
-        let tmp = path.with_extension("json.tmp");
-        if fs::write(&tmp, json).is_ok() {
+    let cipher = serde_json::to_vec(map)
+        .ok()
+        .and_then(|json| style_profile::protect(&json).ok());
+    if let Some(cipher) = cipher {
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, cipher).is_ok() {
             let _ = fs::rename(&tmp, path);
         }
     }
@@ -934,6 +985,37 @@ mod tests {
         l2_normalize(&mut v2);
         assert!((v2[0] - 0.6).abs() < 1e-5);
         assert!((v2[1] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn vector_cache_is_encrypted_and_old_json_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.dat");
+        let old = dir.path().join("v.json");
+        fs::write(&old, r#"{"3":{"fingerprint":9,"vector":[0.5,0.25]}}"#).unwrap();
+        assert_eq!(load_vector_cache(&path)[&3].vector, vec![0.5, 0.25]);
+        assert!(!old.exists());
+        assert!(!fs::read(&path).unwrap().windows(6).any(|w| w == b"vector"));
+        assert_eq!(load_vector_cache(&path)[&3].fingerprint, 9);
+    }
+
+    #[test]
+    fn vector_of_a_note_deleted_meanwhile_is_not_stored() {
+        let doc = RagDocument {
+            id: 1,
+            title: "Not".into(),
+            category: "Genel".into(),
+            content: "silinecek".into(),
+        };
+        let mut store = RagStoreInner {
+            docs: vec![doc.clone()],
+            ..RagStoreInner::default()
+        };
+        assert!(store.store_vector(&doc, vec![1.0]));
+        store.docs.clear();
+        store.vectors.clear();
+        assert!(!store.store_vector(&doc, vec![1.0]));
+        assert!(store.vectors.is_empty());
     }
 
     #[test]

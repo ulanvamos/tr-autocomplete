@@ -1,5 +1,11 @@
 # TR Flow
 
+<p align="center">
+  <img src="./docs/demo.gif" width="720" alt="Chrome'da yazarken TR Flow kelimeleri hayalet metin olarak tamamlıyor; Sağ Ok ile kabul ediliyor" />
+  <br />
+  <em>Chrome'da gerçek ekran kaydı, yalnızca Tier-1: 53 karakterlik cümle 24 tuşla yazılıyor.</em>
+</p>
+
 Windows 10/11 için **%100 saf Rust**, tamamen cihaz içi çalışan sistem geneli Türkçe otomatik tamamlama uygulaması.
 
 WhatsApp, Discord, tarayıcılar, e-posta istemcileri ve masaüstü uygulamalarda yazarken; **<1 ms yerel Türkçe morfoloji motoru**, **cihaz içi Türkçe dil modelleri** ve **kişisel anlamsal hafıza (Auto-RAG)** ile bağlama uygun sonraki kelime ve düzeltme önerileri sunar. Yazdıklarınız cihazınızdan dışarı çıkmaz.
@@ -29,7 +35,8 @@ Klavye & Odak (WH_KEYBOARD_LL + UIA Fail-Closed Parola/Uygulama Kapısı)
 Direct2D / DirectWrite Arayüzü
   • Satır sonunda InlineGhost · Cümle ortasında / düzeltmede FloatingPill
   • Alt ortada odak çalmayan Yüzen Kapsül + TRFlow.exe masaüstü yönetim paneli
-  • Windows DPAPI şifreli kişisel stil profili (redb, 3-oturum kuralı)
+  • Zincirleme öneri: kabul edilen kelimenin ardından sıradaki kelime hemen önerilir
+  • Windows DPAPI şifreli stil profili, notlar ve vektörler (3-oturum kuralı)
 ```
 
 ### Workspace Yapısı
@@ -69,16 +76,35 @@ Tüm quantization sürümleri uygulama içindeki **Modeller** (LLM) ve **Hafıza
 | `BILGEM-AI/Bilge-9B-base` *(Baz Model)* | ~5.5 GB | 28.75% | 42.00% | 26.50% |
 | **`Ulanvamos-Bilge-5B WSP`** | **2.76 GB** (`IQ4_XS`) | **23.75%** | **37.25%** | **21.75% (1.81×)** |
 
+### Gerçek Donanım Ölçümleri
+
+**Test sistemi:** RTX 4050 Laptop (6 GB) · Intel Core i5-13420H · 16 GB RAM · Windows 11 · prizde. Süreler, uygulamanın varsayılan ayarlarıyla 200 Türkçe bağlamda bir sonraki kelime isteğinin uçtan uca yanıt süresidir.
+
+| Yapılandırma | Ortanca (P50) | P95 | VRAM | Motor RAM |
+| :--- | ---: | ---: | ---: | ---: |
+| Tier-1 (LLM kapalı) | <1 ms | 1.3 ms | – | – |
+| Kumru-Mini-15L `IQ4_XS` · Vulkan (otomatik kurulan) | 50 ms | 54 ms | 1.1 GB | ~1.2 GB |
+| Kumru-2B `Q4_K_M` · Vulkan (otomatik kurulan) | 60 ms | 66 ms | 1.4 GB | ~1.6 GB |
+| Kumru-2B `Q4_K_M` · CUDA (elle kurulan) | 43 ms | 61 ms | 1.5 GB | ~1.8 GB |
+| Kumru-Mini-15L `IQ4_XS` · yalnızca CPU | 190 ms | 215 ms | – | ~1.1 GB |
+
+- **TRFlow.exe boştayken:** ~73 MB RAM, ~%1 tek çekirdek CPU.
+- **Tuş tasarrufu** (eğitimde kullanılmamış 160 web/haber/sohbet cümlesi): Tier-1 %14.0, Tier-1 + Kumru-2B %15.4. Kalıp ifadelerin sık geçtiği mesaj ve e-postalarda oran belirgin biçimde yükselir (24 cümlelik senaryo setinde %38).
+- Vulkan motorunun bir bilgisayardaki **ilk** açılışı bir dakikayı bulabilir; sonrakiler birkaç saniyedir.
+
+Kendi sisteminizde ölçmek için: `cargo run --release -p semantic-llm --bin kumru-bench -- --llm-model <model.gguf>` ve `cargo run --release -p replay_eval -- --llm-model <model.gguf>`.
+
 ---
 
 ## Kurulum ve Çalıştırma
 
 ### Hazır Sürüm (Önerilen)
-[Releases](https://github.com/ulanvamos/tr-autocomplete/releases/latest) sayfasından `TRFlow-v1.0.0-win64.zip` paketini indirip açın ve `TRFlow.exe` dosyasına çift tıklayın (konsol penceresi açılmaz).
+[Releases](https://github.com/ulanvamos/tr-autocomplete/releases/latest) sayfasından `TRFlow-v<sürüm>-win64.zip` paketini indirip açın ve `TRFlow.exe` dosyasına çift tıklayın (konsol penceresi açılmaz).
 
 - Model listesi [catalog/models.json](./catalog/models.json) üzerinden otomatik güncellenir; yeni model/quantization eklendiğinde `.exe` yeniden derlenmez.
 - Kendi bilgisayarınızdaki herhangi bir `.gguf` modelini (LLM veya RAG) uygulama içindeki **Yerel .gguf Seç…** düğmesiyle doğrudan seçebilirsiniz.
-- Yerel GPU/CPU LLM ve RAG için `llama-server.exe`'yi `./artifacts/llm/llama/` klasörüne koymanız yeterlidir.
+- Yerel AI motoru (`llama-server`) ilk model seçildiğinde **otomatik kurulur**: ekran kartı varsa Vulkan (~37 MB), yoksa CPU sürümü (~24 MB). llama.cpp'nin resmî GitHub sürümünden indirilir, SHA-256 ile doğrulanır ve uygulama yeniden başlatılmadan devreye girer.
+- NVIDIA kartlarda biraz daha düşük gecikme için CUDA derlemesini `./artifacts/llm/llama/` klasörüne kendiniz de koyabilirsiniz; klasörde `llama-server.exe` varsa otomatik kurulum yapılmaz.
 
 ### Kaynaktan Derleme
 ```powershell
@@ -87,6 +113,9 @@ cargo run --release -p corpus-builder -- --bootstrap-seed --out-dir ./artifacts/
 
 # 2. Native uygulamayı derle (TRFlow.exe + daemon.exe)
 cargo build --release -p daemon
+
+# 3. (İsteğe bağlı) Dağıtım zip'ini oluştur
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -SkipBuild
 ```
 
 - **Geliştirici / CLI:** `.\target\release\daemon.exe --open-dashboard` (`--semantic off|auto|on|gemini`, `--llm-preset bilge-mini|mini-15l`).
@@ -97,5 +126,6 @@ cargo build --release -p daemon
 ## Lisans, Gizlilik ve Atıf
 
 - **KVKK, Gizlilik ve Kullanım Koşulları:** TR Flow hiçbir kullanıcı verisi veya telemetri toplamaz — detaylar için [PRIVACY.md](./PRIVACY.md).
-- **TR Flow & Kumru-2B Tabanı:** Apache-2.0.
+- **TR Flow & Kumru-2B Tabanı:** Apache-2.0 ([LICENSE](./LICENSE)).
+- **Yerel AI motoru:** [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), kurulum sırasında resmî sürümünden indirilir.
 - **Bilge Türev Modelleri:** **Bilge ile geliştirilmiştir / Built with Bilge** — [TÜBİTAK Bilge Community License (`bilge-community-1.0`)](https://www.bilge.gov.tr/license/). Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.

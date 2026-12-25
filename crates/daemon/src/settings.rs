@@ -32,6 +32,8 @@ pub struct UserSettings {
     pub inline_ghost_enabled: bool,
     /// Whether automatic PII-filtered RAG sentence capture is enabled.
     pub auto_rag_enabled: bool,
+    /// Suggest the next word right after accepting one.
+    pub chain_suggestions: bool,
     /// Dashboard visual theme (`"light"` or `"dark"`).
     pub theme: String,
     /// Whether TR Flow launches minimized automatically on Windows sign-in.
@@ -52,6 +54,7 @@ impl Default for UserSettings {
             deasciify_enabled: true,
             inline_ghost_enabled: true,
             auto_rag_enabled: true,
+            chain_suggestions: true,
             theme: "light".to_string(),
             launch_at_startup: false,
             onboarding_dismissed: false,
@@ -429,6 +432,7 @@ mod tests {
                 .to_string(),
             selected_rag_file: "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf".to_string(),
             settle_delay_ms: 210,
+            chain_suggestions: false,
             dock_visible: false,
             deasciify_enabled: true,
             inline_ghost_enabled: false,

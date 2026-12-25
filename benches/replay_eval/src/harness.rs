@@ -2,13 +2,16 @@
 //! mock platform adapter and headless overlay renderer.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use core_types::{
     tr_to_lowercase, AppCategory, CaretContext, CoreError, EditAction, FocusState, InputState,
     OverlayRenderer, PlatformAdapter, Rect, RenderCommand, RenderMode, StyleProfileStore,
     Suggestion, SuggestionEngine,
 };
+
+use semantic_llm::KumruSemanticProvider;
 
 use crate::config::DaemonConfig;
 use crate::controller::DaemonController;
@@ -241,7 +244,77 @@ pub fn run_scenario_with_suggester<'a, E: SuggestionEngine, S: StyleProfileStore
     max_p95_ms: f64,
     style_suggester: Option<crate::controller::StyleAwareSuggestFn<EngineRef<'a, E>>>,
 ) -> Result<(ScenarioMetrics, Vec<f64>), CoreError> {
-    run_scenario_with_hooks(scenario, engine, style, max_p95_ms, style_suggester, None)
+    run_scenario_with_hooks(
+        scenario,
+        engine,
+        style,
+        max_p95_ms,
+        style_suggester,
+        None,
+        &ReplayOptions::default(),
+    )
+}
+
+/// Longest real time the replay waits for the LLM after each space or accepted word.
+const LLM_WAIT: Duration = Duration::from_millis(180);
+
+/// Optional parts of the pipeline exercised by the replay.
+#[derive(Clone)]
+pub struct ReplayOptions {
+    /// Local LLM. The simulated user pauses at every space until its answer is in, so the result
+    /// is the best case for someone who reads the suggestions.
+    pub llm: Option<Arc<KumruSemanticProvider>>,
+    /// Suggest the next word right after an accepted one.
+    pub chain: bool,
+}
+
+impl Default for ReplayOptions {
+    fn default() -> Self {
+        Self {
+            llm: None,
+            chain: true,
+        }
+    }
+}
+
+type ReplayController<'e, 's, E, S> = DaemonController<
+    MockPlatformAdapter,
+    EngineRef<'e, E>,
+    StyleRef<'s, S>,
+    HeadlessOverlayRenderer,
+>;
+
+/// Lets the controller pick up the LLM answer for the next word slot.
+fn wait_for_llm<E: SuggestionEngine, S: StyleProfileStore>(
+    controller: &mut ReplayController<'_, '_, E, S>,
+    llm: Option<&Arc<KumruSemanticProvider>>,
+    ts_ms: u64,
+) {
+    let Some(llm) = llm else { return };
+    let requested = llm.current_generation_id();
+    let deadline = Instant::now() + LLM_WAIT;
+    while Instant::now() < deadline && llm.answered_generation_id() < requested {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    controller.tick(ts_ms);
+}
+
+/// Number of upcoming target words a next-word suggestion gets right (0 if any word is wrong).
+fn matching_words(suggestion: &Suggestion, targets: &[&str]) -> usize {
+    let Suggestion::AppendSuffix { suffix, .. } = suggestion else {
+        return 0;
+    };
+    let words: Vec<String> = suffix.split_whitespace().map(tr_to_lowercase).collect();
+    let all_match = words.len() <= targets.len()
+        && words
+            .iter()
+            .zip(targets)
+            .all(|(w, t)| *w == tr_to_lowercase(t));
+    if all_match && suffix.trim().chars().count() >= 2 {
+        words.len()
+    } else {
+        0
+    }
 }
 
 /// Same as [`run_scenario_with_suggester`] with an optional ungated Top-K next-word evaluator hook.
@@ -252,11 +325,13 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
     max_p95_ms: f64,
     style_suggester: Option<crate::controller::StyleAwareSuggestFn<EngineRef<'a, E>>>,
     next_word_top_k: Option<NextWordTopKFn<EngineRef<'a, E>>>,
+    options: &ReplayOptions,
 ) -> Result<(ScenarioMetrics, Vec<f64>), CoreError> {
     let platform = MockPlatformAdapter::new(scenario.app_category, scenario.process_name);
     let renderer = HeadlessOverlayRenderer::default();
     let config = DaemonConfig {
         deasciify_enabled: scenario.deasciify_enabled,
+        chain_suggestions: options.chain,
         ..DaemonConfig::default()
     };
 
@@ -269,6 +344,9 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
     );
     if let Some(suggester) = style_suggester {
         controller = controller.with_style_aware_suggester(suggester);
+    }
+    if let Some(llm) = &options.llm {
+        controller = controller.with_kumru_provider(Arc::clone(llm));
     }
 
     let mut acc = MetricsAccumulator::default();
@@ -303,8 +381,30 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                 None
             };
 
+            // Right after an accepted word: accept chained suggestions while they are right.
+            if controller.input_state().has_pending_undo() {
+                wait_for_llm(&mut controller, options.llm.as_ref(), ts_ms);
+                if let Some(suggestion) = controller.active_suggestion().cloned() {
+                    acc.suggestions_shown += 1;
+                    let matched = matching_words(&suggestion, &target_words[word_idx..]);
+                    if matched > 0 {
+                        ts_ms += 160;
+                        controller.handle_action(EditAction::AcceptTab {
+                            timestamp_ms: ts_ms,
+                        })?;
+                        acc.suggestions_accepted += 1;
+                        acc.actual_keystrokes += 1;
+                        word_idx += matched;
+                        continue;
+                    }
+                    acc.suggestions_mismatched += 1;
+                }
+                type_space(&mut controller, &mut acc, &mut ts_ms)?;
+            }
+
             // Check post-space next-word prediction accuracy and whether active suggestion matches!
             if word_idx > 0 {
+                wait_for_llm(&mut controller, options.llm.as_ref(), ts_ms);
                 acc.next_word_opportunities += 1;
                 let top3 = match next_word_top_k {
                     Some(f) => f(
@@ -350,44 +450,19 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
 
                 if let Some(suggestion) = controller.active_suggestion().cloned() {
                     acc.suggestions_shown += 1;
-                    if let Suggestion::AppendSuffix { suffix, .. } = &suggestion {
-                        let cand_lower = tr_to_lowercase(suffix.trim());
-                        let matched_words = if two_word_target_lower.as_deref()
-                            == Some(cand_lower.as_str())
-                            && suffix.chars().count() >= 3
-                        {
-                            2usize
-                        } else if cand_lower == target_lower && suffix.chars().count() >= 2 {
-                            1usize
-                        } else {
-                            0usize
-                        };
-
-                        if matched_words > 0 {
-                            ts_ms += 160;
-                            let t0 = Instant::now();
-                            controller.handle_action(EditAction::AcceptTab {
-                                timestamp_ms: ts_ms,
-                            })?;
-                            acc.record_latency(t0.elapsed().as_secs_f64() * 1000.0);
-                            acc.suggestions_accepted += 1;
-                            acc.actual_keystrokes += 1;
-                            word_idx += matched_words;
-
-                            // Emit trailing space if another word follows.
-                            if word_idx < typed_words.len() {
-                                ts_ms += 60;
-                                controller.platform_mut().push_user_char(' ');
-                                let t_sp = Instant::now();
-                                controller.handle_action(EditAction::WordBoundary {
-                                    ch: ' ',
-                                    timestamp_ms: ts_ms,
-                                })?;
-                                acc.record_latency(t_sp.elapsed().as_secs_f64() * 1000.0);
-                                acc.actual_keystrokes += 1;
-                            }
-                            continue;
-                        }
+                    let matched = matching_words(&suggestion, &target_words[word_idx..]);
+                    if matched > 0 {
+                        ts_ms += 160;
+                        let t0 = Instant::now();
+                        controller.handle_action(EditAction::AcceptTab {
+                            timestamp_ms: ts_ms,
+                        })?;
+                        acc.record_latency(t0.elapsed().as_secs_f64() * 1000.0);
+                        acc.suggestions_accepted += 1;
+                        acc.actual_keystrokes += 1;
+                        word_idx += matched;
+                        // The space (or a chained suggestion) is handled at the top of the loop.
+                        continue;
                     }
                     acc.suggestions_mismatched += 1;
                 }
@@ -443,22 +518,32 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
             word_idx += words_advanced;
 
             // Emit space between words (triggers Mode B post-space next-word prediction).
-            if word_idx < typed_words.len() {
-                ts_ms += 60;
-                controller.platform_mut().push_user_char(' ');
-                let t_sp = Instant::now();
-                controller.handle_action(EditAction::WordBoundary {
-                    ch: ' ',
-                    timestamp_ms: ts_ms,
-                })?;
-                acc.record_latency(t_sp.elapsed().as_secs_f64() * 1000.0);
-                acc.actual_keystrokes += 1;
+            // After an accepted word the top of the loop looks for a chained suggestion first.
+            if word_idx < typed_words.len() && !controller.input_state().has_pending_undo() {
+                type_space(&mut controller, &mut acc, &mut ts_ms)?;
             }
         }
     }
 
     let metrics = acc.finalize(scenario.id, scenario.name, max_p95_ms);
     Ok((metrics, acc.latencies_ms))
+}
+
+fn type_space<E: SuggestionEngine, S: StyleProfileStore>(
+    controller: &mut ReplayController<'_, '_, E, S>,
+    acc: &mut MetricsAccumulator,
+    ts_ms: &mut u64,
+) -> Result<(), CoreError> {
+    *ts_ms += 60;
+    controller.platform_mut().push_user_char(' ');
+    let started = Instant::now();
+    controller.handle_action(EditAction::WordBoundary {
+        ch: ' ',
+        timestamp_ms: *ts_ms,
+    })?;
+    acc.record_latency(started.elapsed().as_secs_f64() * 1000.0);
+    acc.actual_keystrokes += 1;
+    Ok(())
 }
 
 fn suggestion_matches_word(

@@ -11,6 +11,7 @@ path = "src/bin/kumru_bench.rs"
 [dependencies]
 core-types.workspace = true
 nlp-engine.workspace = true
+style-profile.workspace = true
 clap.workspace = true
 crossbeam-channel.workspace = true
 serde.workspace = true

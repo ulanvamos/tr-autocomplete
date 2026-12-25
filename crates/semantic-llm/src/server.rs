@@ -86,7 +86,8 @@ pub struct LlamaServerConfig {
     /// Per-probe `/health` HTTP timeout (default `100 ms`).
     pub health_timeout: Duration,
     /// Maximum time allowed for the newly spawned process to load the GGUF model into VRAM
-    /// before being considered wedged (default `45 s`).
+    /// before being considered wedged (default `180 s`: the first Vulkan launch on a machine can
+    /// spend over a minute compiling shaders, later launches take a few seconds).
     pub startup_grace_period: Duration,
     /// Initial backoff delay before restarting after a crash (default `250 ms`).
     pub initial_backoff: Duration,
@@ -111,7 +112,7 @@ impl Default for LlamaServerConfig {
             n_gpu_layers: 99,
             ctx_size: 1024,
             health_timeout: Duration::from_millis(120),
-            startup_grace_period: Duration::from_secs(45),
+            startup_grace_period: Duration::from_secs(180),
             initial_backoff: Duration::from_millis(250),
             max_backoff: Duration::from_secs(5),
             max_restarts: 5,
