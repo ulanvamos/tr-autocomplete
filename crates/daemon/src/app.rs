@@ -412,6 +412,15 @@ fn build_local_provider(
     ))
 }
 
+/// Mode for the local provider when `selected` is chosen in the settings. With Gemini selected it
+/// must stay off, even if Gemini itself cannot run because no key is saved.
+fn local_provider_mode(selected: SemanticMode) -> SemanticMode {
+    match selected {
+        SemanticMode::Auto | SemanticMode::On => selected,
+        SemanticMode::Off | SemanticMode::Gemini => SemanticMode::Off,
+    }
+}
+
 fn build_gemini_provider(args: &CliArgs, api_key: String) -> Arc<GeminiSemanticProvider> {
     let timeout_ms = args.semantic_timeout_ms.unwrap_or(DEFAULT_GEMINI_TIMEOUT_MS);
     Arc::new(GeminiSemanticProvider::new(GeminiConfig {
@@ -1165,8 +1174,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if let Err(e) = delete_vector_cache() {
                             errors.push(format!("Vektör önbelleği: {e}"));
                         }
-                        metrics = SessionMetrics::default();
-                        if let Err(e) = usage.clear() {
+                        if let Err(e) = usage.clear(&mut metrics) {
                             errors.push(e);
                         }
                         if let Err(e) = save_gemini_key("") {
@@ -1296,8 +1304,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                 }
                 let mode = parse_semantic_mode_key(&user_settings.semantic_mode)
                     .unwrap_or(SemanticMode::Auto);
-                let local_ready = matches!(mode, SemanticMode::Auto | SemanticMode::On)
-                    && resolved_llm_model.is_file();
+                let provider_mode = local_provider_mode(mode);
+                let local_ready =
+                    provider_mode != SemanticMode::Off && resolved_llm_model.is_file();
                 // An idle provider (engine switched off) is replaced too: it would otherwise come
                 // back later with the old model and a note search that has been shut down.
                 if local_ready || controller.kumru_provider().is_some() {
@@ -1305,17 +1314,21 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     if let Some(old) = controller.kumru_provider() {
                         old.shutdown();
                     }
-                    let provider =
-                        build_local_provider(&args, &llm_server_path, &resolved_llm_model, mode);
+                    let provider = build_local_provider(
+                        &args,
+                        &llm_server_path,
+                        &resolved_llm_model,
+                        provider_mode,
+                    );
                     if let Some(ref rag) = rag_engine {
                         provider.set_rag_engine(Arc::clone(rag));
                     }
                     controller = controller.with_kumru_provider(provider);
-                    active_model_display = if local_ready {
-                        friendly_model_label(&resolved_llm_model)
-                    } else {
-                        "Tier-1".to_string()
-                    };
+                    if local_ready {
+                        active_model_display = friendly_model_label(&resolved_llm_model);
+                    } else if provider_mode != SemanticMode::Off {
+                        active_model_display = "Tier-1".to_string();
+                    }
                     tray.set_semantic_backend_label(&active_model_display);
                     tray.set_semantic_enabled(controller.is_semantic_enabled());
                     info!(model = %resolved_llm_model.display(), "Local model activated without restart");
@@ -1419,6 +1432,14 @@ mod tests {
         .unwrap();
         assert_eq!(mini_args.llm_preset, LlmPresetArg::Mini15l);
         assert_eq!(mini_args.semantic, Some(SemanticModeArg::On));
+    }
+
+    #[test]
+    fn local_provider_stays_off_while_gemini_is_selected() {
+        assert_eq!(local_provider_mode(SemanticMode::Gemini), SemanticMode::Off);
+        assert_eq!(local_provider_mode(SemanticMode::Off), SemanticMode::Off);
+        assert_eq!(local_provider_mode(SemanticMode::Auto), SemanticMode::Auto);
+        assert_eq!(local_provider_mode(SemanticMode::On), SemanticMode::On);
     }
 
     #[test]

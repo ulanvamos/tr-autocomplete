@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,9 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Folder inside the staging folder that holds the previous runtime during an installation.
+const BACKUP_DIR: &str = "previous";
 
 /// Dedicated VRAM (MB) from which the Vulkan build is preferred over the CPU build.
 /// Integrated GPUs report little dedicated memory and are served better by the CPU build.
@@ -224,13 +227,15 @@ fn install(
     }
 
     set_stage(status, "Kuruluyor", 95.0);
-    let staging_name = format!("llama-runtime-staging-{}", std::process::id());
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let staging_name = format!("llama-runtime-staging-{}-{stamp}", std::process::id());
     let staging = work_root.join(&staging_name);
-    let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| format!("Geçici klasör oluşturulamadı: {e}"))?;
     let published = extract_zip(work_root, &zip_name, &staging_name)
         .and_then(|()| publish(&staging, target_dir));
-    let _ = fs::remove_dir_all(&staging);
+    clean_up_staging(&staging, published.is_ok());
     published?;
     let _ = fs::remove_file(&zip_path);
 
@@ -239,6 +244,18 @@ fn install(
     } else {
         Err("Paket açıldı ama llama-server.exe bulunamadı".into())
     }
+}
+
+/// Deletes the staging folder, except when a failed installation could not put every previous file
+/// back: those files then only exist here.
+fn clean_up_staging(staging: &Path, installed: bool) {
+    let backup = staging.join(BACKUP_DIR);
+    let has_unrestored = fs::read_dir(&backup).is_ok_and(|mut d| d.next().is_some());
+    if !installed && has_unrestored {
+        warn!(folder = %backup.display(), "Previous runtime files could not be restored; kept here");
+        return;
+    }
+    let _ = fs::remove_dir_all(staging);
 }
 
 fn download(
@@ -341,7 +358,7 @@ fn publish(staging: &Path, target_dir: &Path) -> Result<(), String> {
         })
         .collect();
 
-    let backup = staging.join("previous");
+    let backup = staging.join(BACKUP_DIR);
     fs::create_dir_all(&backup).map_err(|e| format!("Geçici klasör oluşturulamadı: {e}"))?;
     let mut backed_up: Vec<&String> = Vec::new();
     let mut placed: Vec<&String> = Vec::new();
@@ -473,6 +490,25 @@ mod tests {
         assert!(!runtime_uses_gpu(&target.join("llama-server.exe")));
         assert_eq!(fs::read_to_string(target.join("ggml.dll")).unwrap(), "new");
         assert!(target.join("notlar.txt").is_file());
+    }
+
+    #[test]
+    fn staging_is_kept_only_while_it_holds_unrestored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, file_left, installed, kept) in [
+            ("a", true, false, true),
+            ("b", false, false, false),
+            ("c", true, true, false),
+        ] {
+            let staging = dir.path().join(name);
+            let backup = staging.join(BACKUP_DIR);
+            fs::create_dir_all(&backup).unwrap();
+            if file_left {
+                fs::write(backup.join("ggml.dll"), "old").unwrap();
+            }
+            clean_up_staging(&staging, installed);
+            assert_eq!(staging.exists(), kept);
+        }
     }
 
     #[test]

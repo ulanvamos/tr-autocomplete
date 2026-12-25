@@ -107,10 +107,11 @@ impl PersonalNotesStore {
     /// Permanently deletes every note, including the file on disk.
     pub fn clear_all(&mut self) -> Result<(), String> {
         self.notes.clear();
-        secure_file::remove(&self.path)?;
-        secure_file::remove(&self.path.with_extension("json"))?;
-        // Unreadable files that were set aside may still hold personal text.
-        secure_file::remove_set_aside(&self.path)
+        // Try all of them even if one fails. Unreadable files that were set aside may still hold
+        // personal text.
+        secure_file::remove(&self.path)
+            .and(secure_file::remove(&self.path.with_extension("json")))
+            .and(secure_file::remove_set_aside(&self.path))
     }
 
     /// Returns all notes ordered newest-first.

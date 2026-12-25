@@ -182,13 +182,15 @@ impl UsageStore {
         }
     }
 
-    /// Deletes all saved statistics. Call together with resetting the [`SessionMetrics`].
-    pub fn clear(&mut self) -> Result<(), String> {
-        // The session counters restart either way; the totals only go once the files are gone, so
-        // a failed deletion stays visible instead of coming back after a restart.
+    /// Deletes all saved statistics and restarts the session counters.
+    pub fn clear(&mut self, session: &mut SessionMetrics) -> Result<(), String> {
+        // Reset together, so the next `absorb` neither counts old activity again nor takes the
+        // missing part for an undo.
+        *session = SessionMetrics::default();
         self.absorbed = Counters::default();
-        secure_file::remove(&self.path)?;
-        secure_file::remove_set_aside(&self.path)?;
+        // The totals only go once the files are gone, so a failed deletion stays visible instead
+        // of coming back after a restart.
+        secure_file::remove(&self.path).and(secure_file::remove_set_aside(&self.path))?;
         self.data = UsageFile::default();
         self.dirty = false;
         self.read_only = false;
@@ -257,7 +259,7 @@ mod tests {
             .find(|e| e.file_name().to_string_lossy().contains("bozuk-"))
             .expect("damaged file kept");
         assert_eq!(fs::read_to_string(kept.path()).unwrap(), "{\"total\": 12");
-        store.clear().unwrap();
+        store.clear(&mut m).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -284,11 +286,14 @@ mod tests {
         m.record_accepted("x", "Tier-1", "Genel", 10);
         store.absorb(&m, 1);
         fs::create_dir(&path).unwrap();
-        assert!(store.clear().is_err());
+        assert!(store.clear(&mut m).is_err());
         assert_eq!(store.summary(1).total_saved, 10);
-        // The caller resets the session metrics; that must not count as an undo.
-        store.absorb(&SessionMetrics::default(), 1);
+        // Neither counted twice nor taken for an undo.
+        store.absorb(&m, 1);
         assert_eq!(store.summary(1).total_saved, 10);
+        m.record_accepted("x", "Tier-1", "Genel", 3);
+        store.absorb(&m, 1);
+        assert_eq!(store.summary(1).total_saved, 13);
     }
 
     #[test]
@@ -313,7 +318,7 @@ mod tests {
         let s = store.summary(107);
         assert_eq!((s.today_saved, s.week_saved, s.total_saved), (5, 5, 11));
         assert_eq!(s.total_accepted, 2);
-        store.clear().unwrap();
+        store.clear(&mut m).unwrap();
         assert!(!path.exists());
         assert_eq!(store.summary(107), UsageSummary::default());
     }
