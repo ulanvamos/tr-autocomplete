@@ -42,6 +42,9 @@ const ANSWER_LIMIT_SECS: f32 = 0.1;
 /// How long an answer counts that nothing would correct: an unclear one, since browsers need a moment
 /// until they describe their pages, and any answer from a program that does not report its changes.
 const UNWATCHED_FOR: Duration = Duration::from_millis(250);
+/// How long the first key after a focus change waits for a program that does not say yet what has the
+/// focus. Without it that letter would be lost, and what follows would look like a word of its own.
+const FIRST_ANSWER_WAIT: Duration = Duration::from_millis(150);
 /// How long a clear answer counts in a program that reports its changes. Some forget one.
 const WATCHED_FOR: Duration = Duration::from_secs(1);
 
@@ -332,6 +335,21 @@ impl Element {
         }
     }
 
+    /// What has the focus in this program. Safari describes a page only once it has been asked, so a
+    /// missing answer is asked for again until `patience` runs out.
+    fn focused(&self, patience: Duration) -> Option<Self> {
+        let start = Instant::now();
+        loop {
+            if let Some(element) = self.get("AXFocusedUIElement") {
+                return Some(Self(element));
+            }
+            if start.elapsed() >= patience {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn get(&self, name: &str) -> Option<Cf> {
         let name = Cf::string(name);
         let mut out = ptr::null();
@@ -560,7 +578,10 @@ impl FocusReader {
                     .map(|w| Element(w).text("AXTitle"))
                     .unwrap_or_default();
                 if !is_sensitive_window_title(&probe.window_title) {
-                    element = app.get("AXFocusedUIElement").map(Element);
+                    let first = known.as_ref().is_none_or(|k| {
+                        (k.moment.pid, k.moment.generation) != (pid, now.generation)
+                    });
+                    element = app.focused(if first { FIRST_ANSWER_WAIT } else { Duration::ZERO });
                     probe.uia_verified = element.as_ref().map(Element::inspect);
                 }
             }

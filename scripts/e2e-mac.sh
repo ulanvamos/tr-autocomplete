@@ -15,7 +15,10 @@ limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
 events() { limit 20 osascript -e "tell application \"System Events\" to $1"; }
 shot() { limit 20 screencapture -x "$out/$1.png" || true; }
 text() { events 'get value of text area 1 of scroll area 1 of window 1 of process "TextEdit"'; }
-type_text() { events "keystroke \"$1\""; }
+# At the pace of a person.
+type_text() {
+    limit 30 osascript -e "repeat with c in characters of \"$1\"" -e 'tell application "System Events" to keystroke (c as text)' -e 'delay 0.09' -e 'end repeat'
+}
 press() { events "key code $1"; }
 start() {
     open --stdout "$out/$1.log" --stderr "$out/$1.log" --env RUST_LOG=info,mac_platform=debug,daemon::controller=debug /Applications/TRFlow.app --args "${@:2}"
@@ -54,10 +57,28 @@ type_text "Merhaba nas"
 sleep 2
 shot 2-suggestion
 before=$(text)
+press 126
+sleep 1
+shot 3-list
+press 126
+sleep 1
+press 124
+sleep 2
+listed=$(text)
+echo "from the list: [$listed]"
+case "$listed" in
+    "$before"?*) ;;
+    *) echo "FAILED: nothing was taken from the list"; status=1 ;;
+esac
+
+events 'keystroke "n" using command down'
+sleep 2
+type_text "Merhaba nas"
+sleep 2
 press 124
 sleep 2
 after=$(text)
-shot 3-accepted
+shot 4-accepted
 echo "before: [$before]  after: [$after]"
 case "$after" in
     "$before"?*) ;;
@@ -71,39 +92,41 @@ undone=$(text)
 echo "undone: [$undone]"
 test "$undone" = "$before" || { echo "FAILED: the word was not taken back"; status=1; }
 
-# Another word: the one just taken back is not offered again.
-type_text " topla"
-sleep 2
-press 126
-sleep 1
-shot 4-list
-press 126
-sleep 1
-press 124
-sleep 1
-listed=$(text)
-echo "from the list: [$listed]"
-case "$listed" in
-    "Merhaba nas topla"?*) ;;
-    *) echo "FAILED: nothing was taken from the list"; status=1 ;;
-esac
+# A new start, which does not know that the word was taken back.
+quit
+rm -f "$data/style_profile.redb"
+start web --minimized
+sleep 5
 
 # A password field: nothing may be suggested or remembered there.
-cat > /tmp/parola.html <<'HTML'
-<!doctype html><title>Deneme</title><input id=a style="font-size:30px" autofocus><input id=b type=password style="font-size:30px">
+cat > /tmp/deneme.html <<'HTML'
+<!doctype html><title>Deneme</title><input id=a style="font-size:30px" autofocus><input id=b type=password style="font-size:30px"><p id=c contenteditable style="font:24px Georgia;border:1px solid">.</p>
 HTML
-open -a Safari /tmp/parola.html
+open -a Safari /tmp/deneme.html
 sleep 15
-type_text "Bugun topla"
+type_text "Merhaba nas"
 sleep 2
 shot 5-safari
-press 48
-type_text "Bugun topla"
+grep -q "caret=Some" "$out/web.log" || { echo "FAILED: no caret in Safari"; status=1; }
+press 124
 sleep 2
-shot 6-password
+shot 6-safari-accepted
+press 48
+sleep 1
+seen=$(grep -c "caret=" "$out/web.log")
+type_text "Merhaba nas"
+sleep 2
+shot 7-password
+test "$seen" = "$(grep -c "caret=" "$out/web.log")" || { echo "FAILED: the caret was looked for in a password field"; status=1; }
+press 48
+sleep 1
+press 119
+type_text " Merhaba nas"
+sleep 2
+shot 8-editor
 open /Applications/TRFlow.app
 sleep 5
-shot 7-window
+shot 9-window
 ls -la "$data"
-tail -40 "$out/app.log"
+tail -60 "$out/web.log"
 exit $status

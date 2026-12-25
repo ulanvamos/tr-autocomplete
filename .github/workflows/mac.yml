@@ -74,7 +74,7 @@ jobs:
           TEXT
           cargo run --locked --release -p tier15-lm --bin tier15_bench -- --model artifacts/tier15/trflow-30m-q8_0.gguf --eval-dir target/eval
       - name: Type into TextEdit
-        timeout-minutes: 6
+        timeout-minutes: 8
         run: scripts/e2e-mac.sh e2e
       - uses: actions/upload-artifact@v4
         if: always()
