@@ -1,12 +1,16 @@
 //! Lifetime usage statistics. Stores daily counters only, never any typed text.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use tracing::warn;
+
 use crate::metrics::SessionMetrics;
+use crate::secure_file;
 
 const MAX_DAYS: usize = 400;
 const SAVE_INTERVAL: Duration = Duration::from_secs(60);
@@ -51,6 +55,8 @@ pub struct UsageStore {
     /// Session counters already added to `data`.
     absorbed: Counters,
     dirty: bool,
+    /// The existing file could neither be loaded nor moved aside, so it must not be replaced.
+    read_only: bool,
     last_save: Instant,
 }
 
@@ -61,19 +67,27 @@ impl UsageStore {
         crate::settings::app_data_dir().join("usage_stats.json")
     }
 
-    /// Opens the store, starting empty if the file is missing or unreadable.
+    /// Opens the store, starting empty if the file is missing. A damaged file is kept aside.
     #[must_use]
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let data = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let loaded = match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(UsageFile::default()),
+            Err(e) => Err(e.to_string()),
+        };
+        let mut read_only = false;
+        let data = loaded.unwrap_or_else(|err| {
+            warn!(error = %err, "Usage statistics could not be loaded");
+            read_only = secure_file::set_aside(&path).is_err();
+            UsageFile::default()
+        });
         Self {
             path,
             data,
             absorbed: Counters::default(),
             dirty: false,
+            read_only,
             last_save: Instant::now(),
         }
     }
@@ -104,8 +118,19 @@ impl UsageStore {
             c.shown += now.shown.saturating_sub(prev.shown);
             c.accepted += now.accepted.saturating_sub(prev.accepted);
             c.undone += now.undone.saturating_sub(prev.undone);
-            // Undo lowers the session's saved count, so this delta can be negative.
-            c.saved = (c.saved + now.saved).saturating_sub(prev.saved);
+            c.saved += now.saved.saturating_sub(prev.saved);
+        }
+        // Undo lowers the session's saved count. After midnight the undone word may belong to an
+        // earlier day, so take the rest from there.
+        let mut undone = prev.saved.saturating_sub(now.saved);
+        self.data.total.saved = self.data.total.saved.saturating_sub(undone);
+        for d in self.data.days.iter_mut().rev() {
+            let taken = undone.min(d.counters.saved);
+            d.counters.saved -= taken;
+            undone -= taken;
+            if undone == 0 {
+                break;
+            }
         }
         self.absorbed = now;
         self.dirty = true;
@@ -141,7 +166,7 @@ impl UsageStore {
     /// Writes pending changes to disk.
     pub fn flush(&mut self) {
         self.last_save = Instant::now();
-        if !self.dirty {
+        if !self.dirty || self.read_only {
             return;
         }
         let Ok(json) = serde_json::to_string(&self.data) else {
@@ -158,10 +183,15 @@ impl UsageStore {
 
     /// Deletes all saved statistics. Call together with resetting the [`SessionMetrics`].
     pub fn clear(&mut self) -> Result<(), String> {
-        self.data = UsageFile::default();
+        // The session counters restart either way; the totals only go once the files are gone, so
+        // a failed deletion stays visible instead of coming back after a restart.
         self.absorbed = Counters::default();
+        secure_file::remove(&self.path)?;
+        secure_file::remove_set_aside(&self.path)?;
+        self.data = UsageFile::default();
         self.dirty = false;
-        crate::secure_file::remove(&self.path)
+        self.read_only = false;
+        Ok(())
     }
 
     /// Returns the stored counters for a data export.
@@ -207,6 +237,56 @@ mod tests {
     fn civil_days_match_known_dates() {
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+    }
+
+    #[test]
+    fn damaged_file_is_kept_aside_and_removed_by_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage_stats.json");
+        fs::write(&path, "{\"total\": 12").unwrap();
+        let mut store = UsageStore::open(&path);
+        let mut m = SessionMetrics::default();
+        m.record_accepted("x", "Tier-1", "Genel", 5);
+        store.absorb(&m, 1);
+        store.flush();
+        let kept = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().contains("bozuk-"))
+            .expect("damaged file kept");
+        assert_eq!(fs::read_to_string(kept.path()).unwrap(), "{\"total\": 12");
+        store.clear().unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn undo_after_midnight_lowers_the_day_that_earned_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = UsageStore::open(dir.path().join("u.json"));
+        let mut m = SessionMetrics::default();
+        m.record_accepted("x", "Tier-1", "Genel", 10);
+        store.absorb(&m, 1);
+        m.record_undone(4);
+        store.absorb(&m, 2);
+        let s = store.summary(2);
+        assert_eq!((s.today_saved, s.week_saved, s.total_saved), (0, 6, 6));
+    }
+
+    #[test]
+    fn failed_deletion_keeps_the_totals_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in place of the file makes the deletion fail.
+        let path = dir.path().join("u.json");
+        let mut store = UsageStore::open(&path);
+        let mut m = SessionMetrics::default();
+        m.record_accepted("x", "Tier-1", "Genel", 10);
+        store.absorb(&m, 1);
+        fs::create_dir(&path).unwrap();
+        assert!(store.clear().is_err());
+        assert_eq!(store.summary(1).total_saved, 10);
+        // The caller resets the session metrics; that must not count as an undo.
+        store.absorb(&SessionMetrics::default(), 1);
+        assert_eq!(store.summary(1).total_saved, 10);
     }
 
     #[test]

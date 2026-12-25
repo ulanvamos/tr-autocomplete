@@ -473,6 +473,27 @@ struct RagStoreInner {
     vectors_removed: bool,
 }
 
+impl RagStoreInner {
+    /// Stores the vector unless the note was deleted or edited while it was being embedded.
+    fn store_vector(&mut self, doc: &RagDocument, vector: Vec<f32>) -> bool {
+        let fingerprint = doc.fingerprint();
+        let current = self
+            .docs
+            .iter()
+            .any(|d| d.id == doc.id && d.fingerprint() == fingerprint);
+        if current {
+            self.vectors.insert(
+                doc.id,
+                CachedVectorEntry {
+                    fingerprint,
+                    vector,
+                },
+            );
+        }
+        current
+    }
+}
+
 enum RagCmd {
     SyncDocs,
     Shutdown,
@@ -867,14 +888,7 @@ fn run_rag_worker(
             {
                 Ok(vec) => {
                     if let Ok(mut g) = inner.lock() {
-                        g.vectors.insert(
-                            doc.id,
-                            CachedVectorEntry {
-                                fingerprint: doc.fingerprint(),
-                                vector: vec,
-                            },
-                        );
-                        updated = true;
+                        updated |= g.store_vector(&doc, vec);
                     }
                     debug!(note_id = doc.id, title = %doc.title, "Indexed personal note with Bilge-embedding-1B");
                 }
@@ -983,6 +997,25 @@ mod tests {
         assert!(!old.exists());
         assert!(!fs::read(&path).unwrap().windows(6).any(|w| w == b"vector"));
         assert_eq!(load_vector_cache(&path)[&3].fingerprint, 9);
+    }
+
+    #[test]
+    fn vector_of_a_note_deleted_meanwhile_is_not_stored() {
+        let doc = RagDocument {
+            id: 1,
+            title: "Not".into(),
+            category: "Genel".into(),
+            content: "silinecek".into(),
+        };
+        let mut store = RagStoreInner {
+            docs: vec![doc.clone()],
+            ..RagStoreInner::default()
+        };
+        assert!(store.store_vector(&doc, vec![1.0]));
+        store.docs.clear();
+        store.vectors.clear();
+        assert!(!store.store_vector(&doc, vec![1.0]));
+        assert!(store.vectors.is_empty());
     }
 
     #[test]

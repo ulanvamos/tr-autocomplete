@@ -318,7 +318,9 @@ fn extract_zip(work_root: &Path, zip_name: &str, staging_name: &str) -> Result<(
 }
 
 /// Moves the needed files into `target_dir`, `llama-server.exe` last so the runtime only
-/// counts as installed once every library is in place.
+/// counts as installed once every library is in place. Libraries of an earlier runtime are moved
+/// out first: llama.cpp loads every `ggml-*.dll` it finds, so versions must never mix. If any
+/// step fails, the folder is put back as it was.
 fn publish(staging: &Path, target_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(target_dir).map_err(|e| format!("Motor klasörü oluşturulamadı: {e}"))?;
     let mut names: Vec<String> = fs::read_dir(staging)
@@ -329,13 +331,47 @@ fn publish(staging: &Path, target_dir: &Path) -> Result<(), String> {
         .filter(|n| is_needed_runtime_file(n))
         .collect();
     names.sort_by_key(|n| n.eq_ignore_ascii_case("llama-server.exe"));
-    for name in names {
-        let dest = target_dir.join(&name);
-        let _ = fs::remove_file(&dest);
-        fs::rename(staging.join(&name), &dest)
-            .map_err(|e| format!("{name} yerleştirilemedi: {e}"))?;
+    let old: Vec<String> = fs::read_dir(target_dir)
+        .map_err(|e| format!("Motor klasörü okunamadı: {e}"))?
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| {
+            is_runtime_library(n) || names.iter().any(|new| new.eq_ignore_ascii_case(n))
+        })
+        .collect();
+
+    let backup = staging.join("previous");
+    fs::create_dir_all(&backup).map_err(|e| format!("Geçici klasör oluşturulamadı: {e}"))?;
+    let mut backed_up: Vec<&String> = Vec::new();
+    let mut placed: Vec<&String> = Vec::new();
+    let moved = (|| {
+        for name in &old {
+            fs::rename(target_dir.join(name), backup.join(name))
+                .map_err(|e| format!("Eski {name} kaldırılamadı: {e}"))?;
+            backed_up.push(name);
+        }
+        for name in &names {
+            fs::rename(staging.join(name), target_dir.join(name))
+                .map_err(|e| format!("{name} yerleştirilemedi: {e}"))?;
+            placed.push(name);
+        }
+        Ok(())
+    })();
+    if moved.is_err() {
+        for name in placed {
+            let _ = fs::remove_file(target_dir.join(name));
+        }
+        for name in backed_up {
+            let _ = fs::rename(backup.join(name), target_dir.join(name));
+        }
     }
-    Ok(())
+    moved
+}
+
+fn is_runtime_library(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".dll") && (lower.starts_with("ggml") || lower.starts_with("llama"))
 }
 
 fn is_needed_runtime_file(name: &str) -> bool {
@@ -409,6 +445,43 @@ mod tests {
         assert!(target.join("LICENSE-X").is_file());
         assert!(!target.join("llama-cli.exe").exists());
         assert!(runtime_uses_gpu(&target.join("llama-server.exe")));
+    }
+
+    #[test]
+    fn publish_removes_libraries_of_an_earlier_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staging, target) = (dir.path().join("s"), dir.path().join("llama"));
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        for n in ["ggml-vulkan.dll", "ggml.dll", "notlar.txt"] {
+            fs::write(target.join(n), "old").unwrap();
+        }
+        for n in ["ggml.dll", "llama-server.exe"] {
+            fs::write(staging.join(n), "new").unwrap();
+        }
+        publish(&staging, &target).unwrap();
+        assert!(!runtime_uses_gpu(&target.join("llama-server.exe")));
+        assert_eq!(fs::read_to_string(target.join("ggml.dll")).unwrap(), "new");
+        assert!(target.join("notlar.txt").is_file());
+    }
+
+    #[test]
+    fn failed_publish_restores_the_previous_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (staging, target) = (dir.path().join("s"), dir.path().join("llama"));
+        fs::create_dir_all(&staging).unwrap();
+        // A directory with the server's name makes the last move fail.
+        fs::create_dir_all(target.join("llama-server.exe").join("x")).unwrap();
+        for n in ["ggml-vulkan.dll", "ggml.dll"] {
+            fs::write(target.join(n), "old").unwrap();
+        }
+        for n in ["ggml.dll", "ggml-cpu.dll", "llama-server.exe"] {
+            fs::write(staging.join(n), "new").unwrap();
+        }
+        assert!(publish(&staging, &target).is_err());
+        assert_eq!(fs::read_to_string(target.join("ggml.dll")).unwrap(), "old");
+        assert!(target.join("ggml-vulkan.dll").is_file());
+        assert!(!target.join("ggml-cpu.dll").exists());
     }
 
     #[test]

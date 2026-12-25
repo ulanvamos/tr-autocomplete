@@ -3,6 +3,10 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tracing::warn;
 
 /// Marks files written by [`write_encrypted`] so older plaintext files are recognised.
 const MAGIC: &[u8] = b"TRFLOW-DPAPI-1\n";
@@ -39,9 +43,50 @@ pub fn write_encrypted(path: &Path, plaintext: &[u8]) -> Result<(), String> {
     let mut out = Vec::with_capacity(MAGIC.len() + cipher.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&cipher);
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, out).map_err(|e| format!("Geçici dosya yazılamadı: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("Dosya güncellenemedi: {e}"))
+    let tmp = temp_path(path);
+    let written = fs::write(&tmp, out)
+        .map_err(|e| format!("Geçici dosya yazılamadı: {e}"))
+        .and_then(|()| fs::rename(&tmp, path).map_err(|e| format!("Dosya güncellenemedi: {e}")));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Returns a temp name next to `path` that no other target or concurrent write shares.
+fn temp_path(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".{}-{}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
+const SET_ASIDE_TAG: &str = "bozuk-";
+
+/// Moves an unreadable file out of the way so the next save cannot destroy it.
+pub fn set_aside(path: &Path) -> std::io::Result<()> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    fs::rename(path, path.with_extension(format!("{SET_ASIDE_TAG}{stamp}")))
+}
+
+/// Deletes every copy of `path` created by [`set_aside`].
+pub fn remove_set_aside(path: &Path) -> Result<(), String> {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
+        return Ok(());
+    };
+    let prefix = format!("{}.{SET_ASIDE_TAG}", stem.to_string_lossy());
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            remove(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Deletes `path`, treating a missing file as success.
@@ -73,7 +118,11 @@ fn load_key_from(path: &Path) -> Option<String> {
         Ok(Some(Stored::Encrypted(b))) => {
             String::from_utf8(b).ok().filter(|k| !k.trim().is_empty())
         }
-        _ => None,
+        Ok(_) => None,
+        Err(err) => {
+            warn!(error = %err, "Saved Gemini key cannot be read; it has to be entered again");
+            None
+        }
     }
 }
 
@@ -106,6 +155,19 @@ mod tests {
         );
         fs::write(&p, b"{}").unwrap();
         assert_eq!(read(&p).unwrap(), Some(Stored::Plain(b"{}".to_vec())));
+    }
+
+    #[test]
+    fn same_stem_targets_and_repeated_writes_never_share_a_temp_file() {
+        let a = temp_path(Path::new("dir/data.dat"));
+        let b = temp_path(Path::new("dir/data.json"));
+        assert_ne!(a, b);
+        assert_ne!(a, temp_path(Path::new("dir/data.dat")));
+        assert_eq!(a.parent(), Some(Path::new("dir")));
+
+        let dir = tempfile::tempdir().unwrap();
+        write_encrypted(&dir.path().join("data.dat"), b"x").unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

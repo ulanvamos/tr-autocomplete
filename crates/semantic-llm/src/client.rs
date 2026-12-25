@@ -361,7 +361,8 @@ fn confident_continuation(resp: &CompletionResponse) -> Vec<String> {
 
     let mut words = Vec::new();
     let mut joint = 1.0f32;
-    let mut counted_tokens = 0usize;
+    // A token can end one word and start the next ("mak ister"), so each one is counted once.
+    let mut counted = vec![false; probs.len()];
     let mut word_index = 0usize;
     let mut pos = 0usize;
     while pos < text.len() {
@@ -376,12 +377,13 @@ fn confident_continuation(resp: &CompletionResponse) -> Vec<String> {
             break;
         }
         let raw: String = text[start..pos].iter().map(|(c, _)| *c).collect();
-        let end_token = text[pos - 1].1 + 1;
         let ends_clause = raw.chars().last().is_some_and(|c| !c.is_alphanumeric());
         if word_index > 0 {
-            joint *= probs[counted_tokens.min(end_token)..end_token]
-                .iter()
-                .product::<f32>();
+            for &(_, token) in &text[start..pos] {
+                if !std::mem::replace(&mut counted[token], true) {
+                    joint *= probs[token];
+                }
+            }
             let Some(word) = sanitize_turkish_word(&raw) else {
                 break;
             };
@@ -390,7 +392,6 @@ fn confident_continuation(resp: &CompletionResponse) -> Vec<String> {
             }
             words.push(word);
         }
-        counted_tokens = end_token;
         word_index += 1;
         if ends_clause || words.len() == MAX_CONTINUATION_WORDS {
             break;
@@ -874,6 +875,12 @@ mod tests {
 
         let unsure = resp(&[(" arz", 0.6), (" ederim", 0.2), (" size", 0.9)], "limit");
         assert_eq!(top(&unsure), "arz");
+
+        // One token spanning two words still has to be probable enough.
+        let spanning = resp(&[(" arz ederim", 0.3)], "eos");
+        assert_eq!(top(&spanning), "arz");
+        let shared = resp(&[(" bil", 0.9), ("mek ister", 0.3), ("im", 0.9)], "eos");
+        assert_eq!(top(&shared), "bilmek");
 
         // Nothing is suggested across a comma or full stop.
         let clause = resp(&[(" tamam", 0.6), (",", 0.9), (" sonra", 0.9), (" ", 0.9)], "eos");

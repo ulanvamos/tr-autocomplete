@@ -1134,6 +1134,7 @@ where
         self.pending_semantic_pause = false;
         self.last_typing_ms = None;
         self.cached_semantic_slot = None;
+        self.chain_state = None;
         self.cancel_pending_semantic_requests();
         if let Some(ref backend) = self.semantic_backend {
             backend.clear_shortlist_cache();
@@ -1201,6 +1202,17 @@ where
             }
         }
 
+        // Checked before touching the settle timer: a result that cannot be shown must leave the
+        // visible suggestion exactly as it is.
+        let sem_sug = if chained {
+            match with_leading_space(sem_sug) {
+                Some(s) => s,
+                None => return Ok(false),
+            }
+        } else {
+            sem_sug
+        };
+
         let same_target = self
             .active_target_word
             .as_deref()
@@ -1211,14 +1223,6 @@ where
             self.suggestion_shown_at_ms = Some(now_ms);
         }
 
-        let sem_sug = if chained {
-            match with_leading_space(sem_sug) {
-                Some(s) => s,
-                None => return Ok(false),
-            }
-        } else {
-            sem_sug
-        };
         self.active_suggestion = Some(sem_sug);
         self.active_target_word = Some(sem_target);
         let rendered = self.render_active_suggestion(now_ms)?;
@@ -2218,6 +2222,18 @@ mod tests {
         ctrl.handle_action(EditAction::Backspace { timestamp_ms: 600 })
             .unwrap();
         assert_eq!(ctrl.input_state().buffer(), "teşekkür");
+    }
+
+    #[test]
+    fn forgetting_the_typing_context_drops_the_pending_chain() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+            .unwrap();
+        assert!(ctrl.chain_state.is_some());
+        ctrl.forget_typing_context().unwrap();
+        assert!(ctrl.chain_state.is_none());
+        assert!(ctrl.active_suggestion().is_none());
     }
 
     #[test]

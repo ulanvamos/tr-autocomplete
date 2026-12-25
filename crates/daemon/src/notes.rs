@@ -4,7 +4,6 @@
 //! on disk. Plaintext `personal_notes.json` files from v1.0 are encrypted on first open. Designed as the direct document source for the upcoming Turkish Embedding RAG layer
 //! (`Bilge-embedding-1B` / `turkish-e5-large`).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -111,16 +110,7 @@ impl PersonalNotesStore {
         secure_file::remove(&self.path)?;
         secure_file::remove(&self.path.with_extension("json"))?;
         // Unreadable files that were set aside may still hold personal text.
-        let (Some(dir), Some(stem)) = (self.path.parent(), self.path.file_stem()) else {
-            return Ok(());
-        };
-        let prefix = format!("{}.{SET_ASIDE_TAG}", stem.to_string_lossy());
-        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
-                secure_file::remove(&entry.path())?;
-            }
-        }
-        Ok(())
+        secure_file::remove_set_aside(&self.path)
     }
 
     /// Returns all notes ordered newest-first.
@@ -331,7 +321,7 @@ fn load_payload(path: &Path) -> Option<(NotesFilePayload, bool)> {
         Ok(Some(Stored::Plain(b))) => serde_json::from_slice(&b).map(|p| (p, true)),
         Err(err) => {
             warn!(error = %err, "Notes file could not be read");
-            set_aside(path);
+            let _ = secure_file::set_aside(path);
             return None;
         }
     };
@@ -339,23 +329,16 @@ fn load_payload(path: &Path) -> Option<(NotesFilePayload, bool)> {
         Ok(v) => Some(v),
         Err(err) => {
             warn!(error = %err, "Notes file is corrupt");
-            set_aside(path);
+            let _ = secure_file::set_aside(path);
             None
         }
     }
 }
 
-const SET_ASIDE_TAG: &str = "bozuk-";
-
-fn set_aside(path: &Path) {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let _ = fs::rename(path, path.with_extension(format!("{SET_ASIDE_TAG}{stamp}")));
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
