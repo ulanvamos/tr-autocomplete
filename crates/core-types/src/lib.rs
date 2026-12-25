@@ -22,5 +22,6 @@ pub use traits::{
 };
 pub use types::{
     AcceptedEdit, AppCategory, CaretContext, EditAction, FocusState, KeyEvent, Modifiers, Rect,
-    RenderCommand, RenderMode, Suggestion, SuggestionSource,
+    RenderCommand, RenderMode, Suggestion, SuggestionSource, LIST_KEYS_OFF, LIST_KEYS_OPEN,
+    LIST_KEYS_READY,
 };

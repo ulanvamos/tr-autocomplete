@@ -44,6 +44,7 @@ pub struct WinPlatformAdapter {
     uia_worker: UiaWorker,
     tab_swallow_ready: Arc<AtomicBool>,
     accept_key_mode: Arc<AtomicU8>,
+    list_keys: Arc<AtomicU8>,
     is_menu_open: Arc<AtomicBool>,
     caret_location_seq: Arc<AtomicU64>,
     decoder: DeadKeyDecoder,
@@ -55,6 +56,7 @@ impl WinPlatformAdapter {
     pub fn new() -> Result<Self, CoreError> {
         let tab_swallow_ready = Arc::new(AtomicBool::new(false));
         let accept_key_mode = Arc::new(AtomicU8::new(AcceptKey::default() as u8));
+        let list_keys = Arc::new(AtomicU8::new(core_types::LIST_KEYS_OFF));
         let is_menu_open = Arc::new(AtomicBool::new(false));
         let caret_location_seq = Arc::new(AtomicU64::new(0));
 
@@ -63,6 +65,7 @@ impl WinPlatformAdapter {
         let hook_thread = HookThread::start(
             Arc::clone(&tab_swallow_ready),
             Arc::clone(&accept_key_mode),
+            Arc::clone(&list_keys),
             Arc::clone(&is_menu_open),
             Arc::clone(&caret_location_seq),
             focus_notifier,
@@ -73,6 +76,7 @@ impl WinPlatformAdapter {
             uia_worker,
             tab_swallow_ready,
             accept_key_mode,
+            list_keys,
             is_menu_open,
             caret_location_seq,
             decoder: DeadKeyDecoder::new(),
@@ -84,6 +88,11 @@ impl WinPlatformAdapter {
     /// inside `WH_KEYBOARD_LL` and emitted as [`EditAction::AcceptTab`].
     pub fn tab_swallow_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.tab_swallow_ready)
+    }
+
+    /// Shared `LIST_KEYS_*` state: whether `↑`, `↓` and `Esc` belong to the list of alternatives.
+    pub fn list_keys_flag(&self) -> Arc<AtomicU8> {
+        Arc::clone(&self.list_keys)
     }
 
     /// Returns the shared atomic mode flag storing the active [`AcceptKey`] (`as u8`).
@@ -117,6 +126,11 @@ impl WinPlatformAdapter {
                 self.decoder.reset();
                 self.pending_actions
                     .push_back(EditAction::AcceptTab { timestamp_ms });
+            }
+            RawHookEvent::MoveSelection { up, timestamp_ms } => {
+                self.decoder.reset();
+                self.pending_actions
+                    .push_back(EditAction::MoveSelection { up, timestamp_ms });
             }
             RawHookEvent::FocusChanged { hwnd, timestamp_ms } => {
                 self.decoder.reset();
@@ -355,9 +369,9 @@ impl PlatformAdapter for WinPlatformAdapter {
         &mut self,
         backspaces: usize,
         replacement: &str,
-        is_electron: bool,
+        _is_electron: bool,
     ) -> Result<(), CoreError> {
-        inject::inject_replace(backspaces, replacement, is_electron)
+        inject::inject_replace(backspaces, replacement)
     }
 
     fn is_hwkb_text_prediction_enabled(&self) -> bool {

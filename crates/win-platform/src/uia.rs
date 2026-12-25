@@ -13,7 +13,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_types::{AppCategory, CaretContext, CoreError, FocusState, Rect};
 use crossbeam_channel::{bounded, Sender};
@@ -55,6 +55,10 @@ use crate::policy::{
     classify_app_category, is_chromium_or_electron, is_fullscreen_game, is_process_denylisted,
     is_sensitive_window_title, normalize_process_basename,
 };
+
+/// How long the first key after a focus change waits to learn whether it may be read. Without it
+/// that letter would be lost, and what follows would look like a word of its own.
+const VERIFY_WAIT: Duration = Duration::from_millis(150);
 
 /// Standard Win32 `ES_PASSWORD` Edit control window style bit (`0x0020`).
 pub const ES_PASSWORD_STYLE: i32 = 0x0020;
@@ -177,6 +181,8 @@ pub struct UiaWorker {
     generation: Arc<AtomicU64>,
     is_menu_open: Arc<AtomicBool>,
     cache: Arc<RwLock<CachedFocus>>,
+    /// Generation already waited for, so that a slow window costs the wait only once.
+    waited_for: AtomicU64,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -203,6 +209,7 @@ impl UiaWorker {
             generation,
             is_menu_open,
             cache,
+            waited_for: AtomicU64::new(0),
             handle: Some(handle),
         })
     }
@@ -219,7 +226,8 @@ impl UiaWorker {
     /// Queries the current focus state with strict fail-closed semantics.
     ///
     /// If the foreground HWND has changed or async UIA verification has not yet completed,
-    /// returns `focus_verified = false` immediately and dispatches an async verification job.
+    /// dispatches a verification job and waits up to [`VERIFY_WAIT`] for it, once per focus change.
+    /// Returns `focus_verified = false` if there is still no answer.
     pub fn query_focus(&self) -> Result<FocusState, CoreError> {
         let fg_hwnd = foreground_hwnd_isize();
         let menu_open = self.is_menu_open.load(Ordering::Acquire);
@@ -232,17 +240,8 @@ impl UiaWorker {
             });
         }
 
-        if let Ok(guard) = self.cache.read() {
-            if guard.hwnd == fg_hwnd && guard.generation == cur_gen {
-                let mut state = guard.state.clone();
-                state.is_menu_open = menu_open;
-                // Keep fullscreen state fresh without touching COM.
-                if is_fullscreen_game() {
-                    state.is_fullscreen_game = true;
-                    state.focus_verified = false;
-                }
-                return Ok(state);
-            }
+        if let Some(state) = self.cached_focus(fg_hwnd, cur_gen, menu_open) {
+            return Ok(state);
         }
 
         // Not yet verified for this (hwnd, generation): run Stage 1 immediately and trigger
@@ -253,6 +252,17 @@ impl UiaWorker {
                 hwnd: fg_hwnd,
                 generation: cur_gen,
             });
+            if self.waited_for.swap(cur_gen, Ordering::AcqRel) != cur_gen {
+                let deadline = Instant::now() + VERIFY_WAIT;
+                while Instant::now() < deadline
+                    && self.generation.load(Ordering::Acquire) == cur_gen
+                {
+                    thread::sleep(Duration::from_millis(1));
+                    if let Some(state) = self.cached_focus(fg_hwnd, cur_gen, menu_open) {
+                        return Ok(state);
+                    }
+                }
+            }
         }
 
         let probe = UiaFocusProbe {
@@ -265,6 +275,21 @@ impl UiaWorker {
             uia_verified: None,
         };
         Ok(evaluate_focus_gate(&probe))
+    }
+
+    fn cached_focus(&self, hwnd: isize, generation: u64, menu_open: bool) -> Option<FocusState> {
+        let guard = self.cache.read().ok()?;
+        if guard.hwnd != hwnd || guard.generation != generation {
+            return None;
+        }
+        let mut state = guard.state.clone();
+        state.is_menu_open = menu_open;
+        // Keep fullscreen state fresh without touching COM.
+        if is_fullscreen_game() {
+            state.is_fullscreen_game = true;
+            state.focus_verified = false;
+        }
+        Some(state)
     }
 
     /// Queries the active caret bounding box, control bounds, font metrics, and dark theme.
@@ -333,11 +358,9 @@ impl FocusNotifier {
     /// Stage-2 verification for `hwnd`.
     pub fn notify_focus_changed(&self, hwnd: isize) {
         let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let target_hwnd = if hwnd != 0 {
-            hwnd
-        } else {
-            foreground_hwnd_isize()
-        };
+        // Focus events name the control inside the window, but `query_focus` asks about the window.
+        let foreground = foreground_hwnd_isize();
+        let target_hwnd = if foreground != 0 { foreground } else { hwnd };
         if target_hwnd != 0 {
             let _ = self.tx.try_send(UiaRequest::VerifyFocus {
                 hwnd: target_hwnd,

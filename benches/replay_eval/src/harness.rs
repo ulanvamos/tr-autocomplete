@@ -719,6 +719,7 @@ mod tests {
                     source: SuggestionSource::Ngram,
                 }),
                 caret: CaretContext::default(),
+                ..RenderCommand::default()
             })
             .unwrap();
         assert!(renderer.visible());

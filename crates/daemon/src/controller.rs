@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
@@ -18,6 +18,7 @@ use core_types::{
     tr_to_lowercase, AcceptedEdit, AppCategory, CaretContext, CoreError, EditAction, FocusState,
     InputState, NoOpSemanticProvider, OverlayRenderer, PlatformAdapter, RenderCommand, RenderMode,
     SemanticProvider, StyleProfileStore, Suggestion, SuggestionEngine, SuggestionSource,
+    LIST_KEYS_OFF, LIST_KEYS_OPEN, LIST_KEYS_READY,
 };
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use semantic_llm::{
@@ -35,6 +36,13 @@ pub const HWKB_TEXT_PREDICTION_WARNING_TR: &str =
     "Uyarı: Windows 'Donanım klavyesinde yazarken metin önerilerini göster' ayarı açık. \
      Çift öneri penceresi çakışmasını önlemek için Ayarlar > Saat ve Dil > Yazma \
      bölümünden bu ayarı kapatmanız önerilir.";
+
+/// Most rows in the list of alternatives.
+const MAX_ALTERNATIVES: usize = 3;
+
+/// Least probability of a word in the list of alternatives. The user asked to see more, so this is
+/// far below what is offered unasked; it only keeps out words that do not belong there.
+const MIN_ALTERNATIVE_PROB: f32 = 0.02;
 
 /// Outcome returned by [`DaemonController::handle_action`] for observability and testing.
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +63,8 @@ pub enum ActionOutcome {
     Undone(AcceptedEdit),
     /// Active suggestion (if any) was dismissed and the overlay hidden.
     Dismissed,
+    /// The list of alternatives was opened or closed, or another row was selected.
+    SelectionMoved,
     /// Action updated state without displaying a suggestion.
     NoSuggestion,
 }
@@ -355,6 +365,12 @@ where
     chain_state: Option<InputState>,
     async_suggestion_shown: bool,
     tab_swallow_ready: Arc<AtomicBool>,
+    /// What could be inserted here with the word it makes, best first and starting with the
+    /// suggestion shown. `None` until collected.
+    alternatives: Option<Vec<(Suggestion, String)>>,
+    /// Selected row while the list of alternatives is open.
+    selected: Option<usize>,
+    list_keys: Arc<AtomicU8>,
     snippets: SnippetMap,
 }
 
@@ -397,6 +413,9 @@ where
             async_suggestion_shown: false,
             snippets: SnippetMap::default(),
             tab_swallow_ready: Arc::new(AtomicBool::new(false)),
+            alternatives: None,
+            selected: None,
+            list_keys: Arc::new(AtomicU8::new(LIST_KEYS_OFF)),
         }
     }
 
@@ -409,6 +428,13 @@ where
     /// Attaches an external render-mode decision function (e.g. `overlay_ui::decide_render_mode`).
     pub fn with_render_mode_decider(mut self, f: RenderModeDeciderFn) -> Self {
         self.render_mode_decider = Some(f);
+        self
+    }
+
+    /// Attaches the shared `LIST_KEYS_*` state the OS hook reads before it takes `↑`, `↓` or `Esc`.
+    pub fn with_list_keys_flag(mut self, flag: Arc<AtomicU8>) -> Self {
+        flag.store(LIST_KEYS_OFF, Ordering::Release);
+        self.list_keys = flag;
         self
     }
 
@@ -666,6 +692,14 @@ where
         self.config.chain_suggestions = enabled;
     }
 
+    /// Enables or disables the list of alternatives on `↑`.
+    pub fn set_show_alternatives(&mut self, enabled: bool) {
+        self.config.show_alternatives = enabled;
+        if !enabled && self.close_list() {
+            let _ = self.render_active_suggestion(self.suggestion_shown_at_ms.unwrap_or(0));
+        }
+    }
+
     /// Returns `true` once if [`Self::tick`] displayed a new suggestion since the last call.
     pub fn take_async_suggestion_shown(&mut self) -> bool {
         std::mem::take(&mut self.async_suggestion_shown)
@@ -905,7 +939,13 @@ where
                     }
                 }
             }
-            let _ = self.poll_and_apply_async_semantic(now_ms);
+            // Nothing changes in an open list; the answer waits until it is closed.
+            if self.selected.is_none() {
+                let _ = self.poll_and_apply_async_semantic(now_ms);
+            }
+            if self.config.show_alternatives && self.alternatives.is_none() && self.is_settled(now_ms) {
+                self.alternatives = Some(self.collect_alternatives());
+            }
         } else {
             self.pending_semantic_pause = false;
         }
@@ -927,7 +967,17 @@ where
     pub fn handle_action(&mut self, action: EditAction) -> Result<ActionOutcome, CoreError> {
         // Any key ends a pending chain; accepting starts a new one below.
         let chain = self.chain_state.take();
+        if let EditAction::MoveSelection { up, timestamp_ms } = action {
+            self.chain_state = chain;
+            return self.move_selection(up, timestamp_ms);
+        }
+        // Accepting takes the selected row; anything else goes on from the best suggestion.
+        if !matches!(action, EditAction::AcceptTab { .. }) {
+            self.close_list();
+        }
         match action {
+            EditAction::MoveSelection { .. } => unreachable!("handled above"),
+
             EditAction::FocusChanged { hwnd, .. } => {
                 // Fail-closed: immediately wipe shadow state, cancel semantic requests, clear cache,
                 // hide overlay, disarm Tab swallow, and mark focus unverified.
@@ -1078,11 +1128,12 @@ where
                         .map(|m| m.is_chromium_or_electron)
                         .unwrap_or(self.last_caret.is_chromium_or_electron);
 
-                    self.platform.inject_replace(
+                    let typed = self.platform.inject_replace(
                         edit.undo_backspaces(),
                         edit.restore_text(),
                         is_electron,
-                    )?;
+                    );
+                    self.forget_if_cut_short(typed)?;
 
                     if let Some(meta) = meta {
                         self.style.record_rejected(
@@ -1239,6 +1290,8 @@ where
         let Some(res) = res_opt else {
             return Ok(false);
         };
+
+        self.alternatives = None;
 
         // Cache the shortlist for this word slot so subsequent mid-word typing filters by prefix
         // with zero new LLM calls.
@@ -1436,7 +1489,8 @@ where
 
         if !hard_safe {
             // Never retain password or unverified keystrokes in the shadow buffer or semantic cache.
-            self.input_state.clear();
+            // What follows this key is not a word of its own, so nothing is read until the next one.
+            self.input_state.mark_desync();
             self.last_accepted_meta = None;
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -1500,7 +1554,18 @@ where
     ) -> Option<Option<(Suggestion, String)>> {
         let (answer, rules) = self.active_backend()?.local_answer(state)?;
         let typed = state.current_word();
-        let tier1 = if typed.is_empty() {
+        let tier1 = self.tier1_options(state, app);
+        // Corrections of what was typed are not completions; the Tier-1 engine decides those.
+        if matches!(tier1.first(), Some(Suggestion::ReplaceCurrentWord { .. })) {
+            return None;
+        }
+        let best = answer.choose(&self.whole_words(&tier1, typed), typed, &rules);
+        Some(best.and_then(|c| c.to_suggestion_for_prefix(typed).map(|s| (s, c.word))))
+    }
+
+    /// What the Tier-1 engine considers here, whether or not it is good enough to offer.
+    fn tier1_options(&self, state: &InputState, app: AppCategory) -> Vec<Suggestion> {
+        let options = if state.current_word().is_empty() {
             self.next_words_fn
                 .map(|f| f(&self.engine, state, app, &self.style, 40))
         } else {
@@ -1508,19 +1573,118 @@ where
             self.word_ends_fn
                 .map(|f| f(&self.engine, state, app, deasciify, &self.style, 40))
         };
-        let tier1 = tier1.unwrap_or_default();
-        // Corrections of what was typed are not completions; the Tier-1 engine decides those.
-        if matches!(tier1.first(), Some(Suggestion::ReplaceCurrentWord { .. })) {
-            return None;
-        }
-        let words: Vec<(String, f32)> = tier1
+        options.unwrap_or_default()
+    }
+
+    /// The single words among `options` that begin with `typed`, with their probability.
+    fn whole_words(&self, options: &[Suggestion], typed: &str) -> Vec<(String, f32)> {
+        options
             .iter()
             .filter(|s| matches!(s, Suggestion::AppendSuffix { .. }))
             .map(|s| (self.resolve_candidate_target_word(typed, s), s.confidence()))
             .filter(|(w, _)| !w.contains(' '))
-            .collect();
-        let best = answer.choose(&words, typed, &rules);
-        Some(best.and_then(|c| c.to_suggestion_for_prefix(typed).map(|s| (s, c.word))))
+            .collect()
+    }
+
+    /// The suggestion shown and the next best ones, each making a different word.
+    fn collect_alternatives(&self) -> Vec<(Suggestion, String)> {
+        let (Some(active), Some(target)) = (&self.active_suggestion, &self.active_target_word) else {
+            return Vec::new();
+        };
+        let mut rows = vec![(active.clone(), target.clone())];
+        if active.source() == SuggestionSource::Snippet {
+            return rows;
+        }
+
+        let chained = self.chain_state.is_some();
+        let state = self.chain_state.as_ref().unwrap_or(&self.input_state);
+        let app = self.focus.app_category;
+        let typed = state.current_word();
+        let mut options = self.tier1_options(state, app);
+        if options.is_empty() {
+            let deasciify = self.config.deasciify_enabled;
+            options = self.engine.suggest_candidates(state, app, deasciify, 40);
+        }
+        if self.may_ask_model() {
+            let corrects = matches!(options.first(), Some(Suggestion::ReplaceCurrentWord { .. }));
+            let answer = self.active_backend().and_then(|b| b.local_answer(state));
+            if let Some((answer, rules)) = answer.filter(|_| !corrects) {
+                options = answer
+                    .rank(&self.whole_words(&options, typed), typed, &rules)
+                    .iter()
+                    .filter_map(|c| c.to_suggestion_for_prefix(typed))
+                    .collect();
+            } else if let Some((key, shortlist)) = &self.cached_semantic_slot {
+                let here = build_prompt_context(state, DEFAULT_PROMPT_WINDOW_WORDS);
+                if here.is_some_and(|c| c.context_key == *key) {
+                    options.extend(shortlist.iter().filter_map(|c| c.to_suggestion_for_prefix(typed)));
+                }
+            }
+        }
+        options.retain(|s| s.confidence() >= MIN_ALTERNATIVE_PROB);
+        options.sort_by(|a, b| b.confidence().total_cmp(&a.confidence()));
+
+        let typed_lower = tr_to_lowercase(typed);
+        for option in options {
+            let word = self.resolve_candidate_target_word(typed, &option);
+            let lower = tr_to_lowercase(&word);
+            if word.is_empty()
+                || lower == typed_lower
+                || rows.iter().any(|(_, w)| tr_to_lowercase(w) == lower)
+            {
+                continue;
+            }
+            let option = if chained { with_leading_space(option) } else { Some(option) };
+            rows.extend(option.map(|o| (o, word)));
+            if rows.len() == MAX_ALTERNATIVES {
+                break;
+            }
+        }
+        rows
+    }
+
+    /// `↑` opens the list with the best suggestion selected and then goes to less likely ones, which
+    /// are drawn above it. `↓` goes back and closes the list from the best one.
+    fn move_selection(&mut self, up: bool, timestamp_ms: u64) -> Result<ActionOutcome, CoreError> {
+        if let Some(blocked) = self.enforce_gates()? {
+            return Ok(blocked);
+        }
+        if !self.config.show_alternatives || self.active_suggestion.is_none() {
+            return Ok(ActionOutcome::NoSuggestion);
+        }
+        if self.alternatives.is_none() {
+            self.alternatives = Some(self.collect_alternatives());
+        }
+        let rows = self.alternatives.as_deref().unwrap_or_default();
+        if rows.len() < 2 {
+            return Ok(ActionOutcome::NoSuggestion);
+        }
+        let selected = match (self.selected, up) {
+            (None, true) => Some(0),
+            (Some(i), true) => Some((i + 1).min(rows.len() - 1)),
+            (Some(i), false) => i.checked_sub(1),
+            (None, false) => return Ok(ActionOutcome::NoSuggestion),
+        };
+        let (suggestion, word) = rows[selected.unwrap_or(0)].clone();
+        self.active_suggestion = Some(suggestion);
+        self.active_target_word = Some(word);
+        self.selected = selected;
+        self.render_active_suggestion(timestamp_ms)?;
+        Ok(ActionOutcome::SelectionMoved)
+    }
+
+    /// Forgets the alternatives and goes back to the best suggestion. Returns whether the list was
+    /// open; it stays on screen until the next render.
+    fn close_list(&mut self) -> bool {
+        let rows = self.alternatives.take();
+        let was_open = self.selected.take().is_some();
+        if was_open {
+            if let Some((suggestion, word)) = rows.and_then(|r| r.into_iter().next()) {
+                self.active_suggestion = Some(suggestion);
+                self.active_target_word = Some(word);
+            }
+        }
+        was_open
     }
 
     fn select_best_suggestion(&self) -> Option<(Suggestion, String)> {
@@ -1703,6 +1867,17 @@ where
         }
     }
 
+    /// After typing that stopped partway nobody knows what the text looks like, so nothing is
+    /// suggested or undone until the next word.
+    fn forget_if_cut_short(&mut self, typed: Result<(), CoreError>) -> Result<(), CoreError> {
+        if typed.is_err() {
+            self.last_accepted_meta = None;
+            self.input_state.mark_desync();
+            self.clear_and_hide()?;
+        }
+        typed
+    }
+
     fn accept_suggestion(
         &mut self,
         suggestion: Suggestion,
@@ -1719,7 +1894,8 @@ where
 
         match &suggestion {
             Suggestion::AppendSuffix { suffix, .. } => {
-                self.platform.inject_append(suffix)?;
+                let typed = self.platform.inject_append(suffix);
+                self.forget_if_cut_short(typed)?;
                 let edit = AcceptedEdit {
                     previous_text: String::new(),
                     inserted_text: suffix.clone(),
@@ -1734,11 +1910,12 @@ where
                 ..
             } => {
                 let previous_text = self.extract_trailing_graphemes(*backspaces);
-                self.platform.inject_replace(
+                let typed = self.platform.inject_replace(
                     *backspaces,
                     replacement,
                     caret.is_chromium_or_electron,
-                )?;
+                );
+                self.forget_if_cut_short(typed)?;
                 let edit = AcceptedEdit {
                     previous_text,
                     inserted_text: replacement.clone(),
@@ -1858,33 +2035,57 @@ where
             return Ok(false);
         }
 
-        let cmd = RenderCommand {
+        let mut cmd = RenderCommand {
             mode,
             suggestion: Some(suggestion),
             caret,
+            ..RenderCommand::default()
         };
+        if let (Some(selected), Some(rows)) = (self.selected, &self.alternatives) {
+            cmd.mode = RenderMode::FloatingPill;
+            cmd.list = rows.iter().map(|(_, word)| word.clone()).collect();
+            cmd.selected = selected;
+        }
         self.renderer.render(&cmd)?;
         self.sync_tab_swallow_flag(now_ms);
         Ok(true)
     }
 
-    fn sync_tab_swallow_flag(&self, now_ms: u64) {
-        let ready = !self.config.paused
+    /// Whether the suggestion on screen can be acted on.
+    fn is_settled(&self, now_ms: u64) -> bool {
+        !self.config.paused
             && !self.config.is_process_disabled(&self.focus.process_name)
             && self.focus.can_suggest()
             && self.active_suggestion.is_some()
             && self.suggestion_shown_at_ms.is_some_and(|shown_at| {
                 now_ms.saturating_sub(shown_at) >= self.config.settle_delay_ms
-            });
+            })
+    }
 
+    fn sync_tab_swallow_flag(&self, now_ms: u64) {
+        let ready = self.is_settled(now_ms);
         self.tab_swallow_ready.store(ready, Ordering::Release);
+
+        let list_keys = if !ready || !self.config.show_alternatives {
+            LIST_KEYS_OFF
+        } else if self.selected.is_some() {
+            LIST_KEYS_OPEN
+        } else if self.alternatives.as_ref().is_some_and(|rows| rows.len() > 1) {
+            LIST_KEYS_READY
+        } else {
+            LIST_KEYS_OFF
+        };
+        self.list_keys.store(list_keys, Ordering::Release);
     }
 
     fn clear_active_suggestion_state(&mut self) {
         self.active_suggestion = None;
         self.active_target_word = None;
         self.suggestion_shown_at_ms = None;
+        self.alternatives = None;
+        self.selected = None;
         self.tab_swallow_ready.store(false, Ordering::Release);
+        self.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
     }
 
     fn clear_and_hide(&mut self) -> Result<(), CoreError> {
@@ -1967,6 +2168,7 @@ mod tests {
         focus: FocusState,
         caret: CaretContext,
         injections: Vec<InjectionCall>,
+        cut_short: bool,
         hwkb_enabled: bool,
     }
 
@@ -1999,6 +2201,7 @@ mod tests {
                     is_chromium_or_electron: false,
                 },
                 injections: Vec::new(),
+                cut_short: false,
                 hwkb_enabled: false,
             }
         }
@@ -2018,6 +2221,9 @@ mod tests {
         }
 
         fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
+            if self.cut_short {
+                return Err(CoreError::Platform("cut short".into()));
+            }
             self.injections.push(InjectionCall::Append(text.to_string()));
             Ok(())
         }
@@ -2083,6 +2289,15 @@ mod tests {
                     confidence: 0.9,
                     source: SuggestionSource::Lexicon,
                 }];
+            }
+            if cur == "gid" {
+                return [("iyorum", 0.6), ("elim", 0.1), ("İYORUM", 0.09), ("ecek", 0.08), ("er", 0.05), ("on", 0.001)]
+                    .map(|(suffix, confidence)| Suggestion::AppendSuffix {
+                        suffix: suffix.into(),
+                        confidence,
+                        source: SuggestionSource::Lexicon,
+                    })
+                    .to_vec();
             }
             if cur == "cok" && deasciify_enabled {
                 return vec![Suggestion::ReplaceCurrentWord {
@@ -2417,6 +2632,175 @@ mod tests {
         ctrl.handle_action(EditAction::Backspace { timestamp_ms: 600 })
             .unwrap();
         assert_eq!(ctrl.input_state().buffer(), "teşekkür");
+    }
+
+    #[test]
+    fn the_rest_of_a_word_whose_beginning_was_not_read_is_ignored() {
+        let mut ctrl = make_controller();
+        ctrl.platform_mut().focus.focus_verified = false;
+        type_text(&mut ctrl, "m", 10);
+        ctrl.platform_mut().focus.focus_verified = true;
+        type_text(&mut ctrl, "erhaba", 20);
+        assert_eq!(ctrl.input_state().buffer(), "");
+        ctrl.handle_action(EditAction::WordBoundary { ch: ' ', timestamp_ms: 30 }).unwrap();
+        assert!(ctrl.style().recorded_words.is_empty(), "\"erhaba\" must not be learned");
+        type_text(&mut ctrl, "merh", 40);
+        assert_eq!(ctrl.active_suggestion().unwrap().display_text(), "aba");
+    }
+
+    #[test]
+    fn typing_cut_short_is_neither_learned_nor_built_upon() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.platform_mut().cut_short = true;
+        assert!(ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).is_err());
+        assert!(ctrl.active_suggestion().is_none());
+        assert!(ctrl.input_state().is_desynced());
+        assert!(!ctrl.is_tab_swallow_armed());
+        assert!(ctrl.style().accepted.is_empty());
+    }
+
+    fn arrow(ctrl: &mut TestController, up: bool, ts: u64) -> ActionOutcome {
+        ctrl.handle_action(EditAction::MoveSelection { up, timestamp_ms: ts })
+            .unwrap()
+    }
+
+    fn list_keys(ctrl: &TestController) -> u8 {
+        ctrl.list_keys.load(Ordering::Acquire)
+    }
+
+    /// The rows of the list on screen and the selected one; empty while a single one is shown.
+    fn shown_list(ctrl: &TestController) -> (Vec<String>, usize) {
+        let cmd = ctrl.renderer().commands.last().unwrap().clone();
+        (cmd.list, cmd.selected)
+    }
+
+    #[test]
+    fn arrows_open_the_list_move_in_it_and_close_it() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "gid", 100);
+        ctrl.tick(120);
+        assert_eq!(list_keys(&ctrl), LIST_KEYS_OFF, "not settled yet");
+        ctrl.tick(300);
+        assert_eq!(list_keys(&ctrl), LIST_KEYS_READY);
+
+        let rows = ["gidiyorum", "gidelim", "gidecek"].map(String::from).to_vec();
+        assert_eq!(arrow(&mut ctrl, true, 310), ActionOutcome::SelectionMoved);
+        assert_eq!(shown_list(&ctrl), (rows.clone(), 0));
+        assert_eq!(list_keys(&ctrl), LIST_KEYS_OPEN);
+        for expected in [1, 2, 2] {
+            arrow(&mut ctrl, true, 320);
+            assert_eq!(shown_list(&ctrl), (rows.clone(), expected));
+        }
+        for expected in [1, 0] {
+            arrow(&mut ctrl, false, 330);
+            assert_eq!(shown_list(&ctrl), (rows.clone(), expected));
+        }
+        arrow(&mut ctrl, false, 340);
+        assert!(shown_list(&ctrl).0.is_empty());
+        assert_eq!(ctrl.active_suggestion().unwrap().display_text(), "iyorum");
+        assert_eq!(list_keys(&ctrl), LIST_KEYS_READY);
+        assert_eq!(ctrl.input_state().buffer(), "gid");
+    }
+
+    #[test]
+    fn the_selected_row_is_inserted_learned_and_undone() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "gid", 100);
+        ctrl.tick(300);
+        arrow(&mut ctrl, true, 310);
+        arrow(&mut ctrl, true, 320);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 330 }).unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "gidelim");
+        assert_eq!(ctrl.style().accepted[0].2, "gidelim");
+        assert_eq!(list_keys(&ctrl), LIST_KEYS_OFF);
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 400 }).unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "gid");
+    }
+
+    #[test]
+    fn typing_on_or_leaving_closes_the_list() {
+        let open = || {
+            let mut ctrl = make_controller();
+            type_text(&mut ctrl, "gid", 100);
+            ctrl.tick(300);
+            arrow(&mut ctrl, true, 310);
+            arrow(&mut ctrl, true, 320);
+            ctrl
+        };
+        // Goes on from the best suggestion, not from the row that was selected.
+        let mut ctrl = open();
+        type_text(&mut ctrl, "i", 330);
+        assert_eq!(ctrl.active_suggestion().unwrap().display_text(), "yorum");
+        assert!(shown_list(&ctrl).0.is_empty());
+
+        for action in [
+            EditAction::DismissEscape { timestamp_ms: 330 },
+            EditAction::FocusChanged { hwnd: 7, timestamp_ms: 330 },
+            EditAction::NavigationOrMouseDesync { timestamp_ms: 330 },
+        ] {
+            let mut ctrl = open();
+            ctrl.handle_action(action).unwrap();
+            assert!(ctrl.active_suggestion().is_none());
+            assert_eq!(list_keys(&ctrl), LIST_KEYS_OFF);
+        }
+    }
+
+    #[test]
+    fn a_list_open_on_a_password_field_is_dropped() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "gid", 100);
+        ctrl.tick(300);
+        arrow(&mut ctrl, true, 310);
+        ctrl.platform_mut().focus.is_password = true;
+        assert_eq!(arrow(&mut ctrl, true, 320), ActionOutcome::Suppressed);
+        assert!(ctrl.active_suggestion().is_none());
+        assert_eq!(list_keys(&ctrl), LIST_KEYS_OFF);
+    }
+
+    #[test]
+    fn without_a_choice_the_arrow_stays_with_the_application() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.tick(300);
+        assert!(ctrl.is_tab_swallow_armed());
+        assert_eq!(list_keys(&ctrl), LIST_KEYS_OFF);
+
+        let mut ctrl = make_controller();
+        ctrl.set_show_alternatives(false);
+        type_text(&mut ctrl, "gid", 100);
+        ctrl.tick(300);
+        assert_eq!(list_keys(&ctrl), LIST_KEYS_OFF);
+
+        // Switched off while open.
+        ctrl.set_show_alternatives(true);
+        ctrl.tick(310);
+        arrow(&mut ctrl, true, 320);
+        ctrl.set_show_alternatives(false);
+        assert!(shown_list(&ctrl).0.is_empty());
+        assert_eq!(list_keys(&ctrl), LIST_KEYS_OFF);
+    }
+
+    #[test]
+    fn alternatives_of_a_chained_word_bring_their_own_space() {
+        let mut ctrl = make_controller().with_next_words(|_, state, _, _, _| {
+            assert_eq!(state.buffer(), "teşekkür ");
+            [("ler", 0.35), ("ederim", 0.3)]
+                .map(|(word, confidence)| Suggestion::AppendSuffix {
+                    suffix: word.into(),
+                    confidence,
+                    source: SuggestionSource::Ngram,
+                })
+                .to_vec()
+        });
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        ctrl.tick(500);
+        arrow(&mut ctrl, true, 510);
+        arrow(&mut ctrl, true, 520);
+        assert_eq!(shown_list(&ctrl), (vec!["ler".to_string(), "ederim".to_string()], 1));
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 530 }).unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "teşekkür ederim");
     }
 
     #[test]

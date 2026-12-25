@@ -27,6 +27,8 @@ pub struct OverlayGeometry {
     pub height: i32,
     pub dpi: u32,
     pub is_pill: bool,
+    /// Whether it goes above the caret if there is room, instead of below.
+    pub above: bool,
     pub text: String,
 }
 
@@ -212,6 +214,7 @@ pub fn compute_overlay_geometry_with_badge(
                 height,
                 dpi,
                 is_pill: false,
+                above: false,
                 text: display.to_string(),
             };
 
@@ -229,14 +232,20 @@ pub fn compute_overlay_geometry_with_badge(
             let gap_x = (10.0 * scale).round() as i32;
             let badge_pad_x = (6.0 * scale).round() as i32;
 
-            let text_w = estimate_text_width_px(display, pill_font_px);
+            let text_w = if cmd.list.is_empty() {
+                estimate_text_width_px(display, pill_font_px)
+            } else {
+                let widths = cmd.list.iter().map(|w| estimate_text_width_px(w, pill_font_px));
+                widths.max().unwrap_or(0)
+            };
             let badge_w = estimate_text_width_px(effective_badge, badge_font_px)
                 .saturating_add(badge_pad_x * 2);
             let min_w = (72.0 * scale).round() as i32;
             let width = (pad_x * 2 + text_w + gap_x + badge_w).max(min_w);
 
             let min_h = (26.0 * scale).round() as i32;
-            let height = ((pill_font_px * 1.35).ceil() as i32 + pad_y * 2).max(min_h);
+            let row_h = ((pill_font_px * 1.35).ceil() as i32 + pad_y * 2).max(min_h);
+            let height = row_h * cmd.list.len().max(1) as i32;
 
             let mut geom = OverlayGeometry {
                 x: caret_rect.x,
@@ -245,13 +254,24 @@ pub fn compute_overlay_geometry_with_badge(
                 height,
                 dpi,
                 is_pill: true,
-                text: format_pill_text_with_badge(display, effective_badge),
+                above: !cmd.list.is_empty(),
+                text: if cmd.list.is_empty() {
+                    format_pill_text_with_badge(display, effective_badge)
+                } else {
+                    list_rows(cmd).map(|(_, w)| w).collect::<Vec<_>>().join("\n")
+                },
             };
 
             place_pill_relative_to_caret(&mut geom, caret_rect, monitor_bounds);
             Some(geom)
         }
     }
+}
+
+/// The rows of the open list from top to bottom, each with its index in `cmd.list`. The best one is
+/// at the bottom, next to the text, so that `↑` goes up.
+pub fn list_rows(cmd: &RenderCommand) -> impl Iterator<Item = (usize, &str)> {
+    cmd.list.iter().map(String::as_str).enumerate().rev()
 }
 
 /// Refines an [`OverlayGeometry`] with exact glyph-measured dimensions while preserving
@@ -297,6 +317,12 @@ fn place_pill_relative_to_caret(
 
     let mut x = caret_rect.x;
     let mut y = caret_rect.bottom().saturating_add(gap_y);
+    if geom.above {
+        let top = caret_rect.y.saturating_sub(geom.height).saturating_sub(gap_y);
+        if monitor_bounds.is_none_or(|mon| top >= mon.y) {
+            y = top;
+        }
+    }
 
     if let Some(mon) = monitor_bounds {
         if y.saturating_add(geom.height) > mon.bottom() {
@@ -635,6 +661,7 @@ mod tests {
             mode: RenderMode::InlineGhost,
             suggestion: Some(append_suffix("haba")),
             caret: caret.clone(),
+            ..RenderCommand::default()
         };
         let mon = Rect::new(0, 0, 1920, 1080);
         let geom = compute_overlay_geometry(&cmd, Some(mon), 96).expect("geometry");
@@ -657,6 +684,7 @@ mod tests {
             mode: RenderMode::FloatingPill,
             suggestion: Some(replace_word("teşekkürler")),
             caret,
+            ..RenderCommand::default()
         };
         let mon = Rect::new(0, 0, 1920, 1080);
         let geom = compute_overlay_geometry(&cmd, Some(mon), 96).expect("geometry");
@@ -670,6 +698,28 @@ mod tests {
     }
 
     #[test]
+    fn an_open_list_goes_above_the_caret_or_below_without_room() {
+        let mon = Rect::new(0, 0, 1920, 1080);
+        let list_at = |y: i32| {
+            let mut caret = eol_caret();
+            caret.rect = Some(Rect::new(300, y, 2, 20));
+            let cmd = RenderCommand {
+                mode: RenderMode::FloatingPill,
+                suggestion: Some(append_suffix("iyorum")),
+                caret,
+                list: ["gidiyorum", "gidelim", "gidecek"].map(String::from).to_vec(),
+                selected: 0,
+            };
+            compute_overlay_geometry(&cmd, Some(mon), 96).expect("geometry")
+        };
+        let geom = list_at(500);
+        assert_eq!(geom.text, "gidecek\ngidelim\ngidiyorum");
+        assert_eq!(geom.y + geom.height, 500 - 4);
+        assert!(geom.height >= 3 * 26);
+        assert_eq!(list_at(30).y, 50 + 4);
+    }
+
+    #[test]
     fn compute_geometry_floating_pill_clamps_horizontally() {
         let mon = Rect::new(0, 0, 1920, 1080);
 
@@ -680,6 +730,7 @@ mod tests {
             mode: RenderMode::FloatingPill,
             suggestion: Some(replace_word("gerçekleştirebileceğimiz")),
             caret: caret_right,
+            ..RenderCommand::default()
         };
         let geom_right = compute_overlay_geometry(&cmd_right, Some(mon), 96).expect("geometry");
         assert_eq!(geom_right.x + geom_right.width, mon.right());
@@ -692,6 +743,7 @@ mod tests {
             mode: RenderMode::FloatingPill,
             suggestion: Some(replace_word("merhaba")),
             caret: caret_left,
+            ..RenderCommand::default()
         };
         let geom_left = compute_overlay_geometry(&cmd_left, Some(mon), 96).expect("geometry");
         assert_eq!(geom_left.x, mon.x);
@@ -704,6 +756,7 @@ mod tests {
             mode: RenderMode::FloatingPill,
             suggestion: Some(replace_word("günaydın")),
             caret,
+            ..RenderCommand::default()
         };
         let mon = Rect::new(0, 0, 3840, 2160);
         let geom_96 = compute_overlay_geometry(&cmd, Some(mon), 96).expect("96 dpi");
@@ -725,6 +778,7 @@ mod tests {
             mode: RenderMode::Suppressed,
             suggestion: Some(append_suffix("haba")),
             caret: eol_caret(),
+            ..RenderCommand::default()
         };
         assert!(compute_overlay_geometry(&cmd, None, 96).is_none());
     }
@@ -813,6 +867,7 @@ mod tests {
             mode: RenderMode::FloatingPill,
             suggestion: Some(replace_word("teşekkürler")),
             caret: eol_caret(),
+            ..RenderCommand::default()
         };
         let mon = Rect::new(0, 0, 1920, 1080);
         let geom_arrow =

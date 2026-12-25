@@ -191,7 +191,7 @@
     #tab-notes .pick button { font-size: 16px; }
     .finder { display: flex; align-items: center; gap: 12px; width: 100%; margin: 14px 0 2px; }
     .finder .field { flex: 1; }
-    #notes-list { flex: 1; align-self: stretch; min-height: 0; padding-right: 10px; margin-right: -10px; }
+    #notes-list, #snippet-list { flex: 1; align-self: stretch; min-height: 0; padding-right: 10px; margin-right: -10px; }
     .note { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 14px 0; border-bottom: 1.5px solid var(--line); }
     .note:last-child { border-bottom: 0; }
     .note p { font-size: 17px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -201,7 +201,13 @@
     .words small { color: var(--soft); font-size: 13px; margin-left: 4px; }
     #notes-list h3 { margin-top: 14px; font: 600 19px/1.35 var(--display); }
 
-    #snippet-form { display: grid; grid-template-columns: 150px minmax(0, 1fr) auto; gap: 8px; width: 100%; margin: 14px 0 2px; }
+    /* ---------- Shortcuts ---------- */
+    #tab-snippets { grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr); gap: 64px; }
+    #snippet-form > p { margin-top: 14px; max-width: 46ch; }
+    #snippet-form label { margin: 20px 0 6px; font-weight: 600; }
+    #snippet-form .field { width: 100%; }
+    #snippet-form button { margin-top: 20px; }
+    #snippet-count { color: var(--soft); font-weight: 600; }
     .shortcut { font-weight: 700; }
 
     /* ---------- Models ---------- */
@@ -319,14 +325,14 @@
       .view { padding: 30px 28px 26px; }
       h1 { font-size: 46px; letter-spacing: -1.5px; }
       .sandbox { font-size: 66px; letter-spacing: -2.3px; }
-      #tab-notes, #tab-privacy, #tab-style, .family { gap: 4px 36px; }
+      #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .family { gap: 4px 36px; }
       #tab-style { grid-template-columns: minmax(0, 1fr) 300px; }
     }
     @media (max-width: 860px) {
       header { flex-wrap: wrap; }
       .nav { order: 3; width: 100%; overflow-x: auto; scrollbar-width: none; }
       .view { overflow-y: auto; }
-      #tab-notes, #tab-privacy, #tab-style, .family, .foot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+      #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .family, .foot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
       #tab-notes > .col { min-height: 420px; }
       .see { display: none; }
       .models-top { flex-direction: column; align-items: flex-start; }
@@ -357,6 +363,7 @@
       <span id="nav-mark" aria-hidden="true"></span>
       <button class="nav-item active" data-tab="flow" aria-current="page">Yaz</button>
       <button class="nav-item" data-tab="notes">Hafıza</button>
+      <button class="nav-item" data-tab="snippets">Kısayollar</button>
       <button class="nav-item" data-tab="models">Modeller<span id="dot-dl" class="nav-dot"></span></button>
       <button class="nav-item" data-tab="style">Ayarlar</button>
       <button class="nav-item" data-tab="privacy">Gizlilik</button>
@@ -423,18 +430,30 @@
           <button data-mem="notes" class="active">Notların <span id="notes-count">0</span></button>
           <button data-mem="auto">Hatırlanan cümleler <span id="auto-count">0</span></button>
           <button data-mem="words">Öğrenilen kelimeler</button>
-          <button data-mem="snippets">Kısayollar <span id="snippet-count">0</span></button>
         </div>
-        <form id="snippet-form" style="display:none;">
-          <input id="snippet-key" class="field" maxlength="25" spellcheck="false" autocomplete="off" placeholder=";adres" aria-label="Kısayol adı" />
-          <input id="snippet-text" class="field" maxlength="1000" autocomplete="off" placeholder="Yazılacak metin" aria-label="Yazılacak metin" />
-          <button class="btn-primary sm" style="height:38px;">Ekle</button>
-        </form>
         <div class="finder">
           <input id="note-search" class="field" type="search" placeholder="Ara" aria-label="Kayıtlarda ara" />
           <button id="btn-clear-auto" class="btn-danger-quiet" style="display:none;">Hepsini unut</button>
         </div>
         <div id="notes-list" class="scroll-pane"></div>
+      </div>
+    </section>
+
+    <!-- Shortcuts -->
+    <section id="tab-snippets" class="view">
+      <form id="snippet-form" class="col">
+        <h1>Neyi kısaltalım?</h1>
+        <p class="soft">Bir ad ver. Herhangi bir uygulamada başına noktalı virgül koyup yazınca metnin önerilir, kabul tuşuyla yazılır.</p>
+        <label for="snippet-key">Kısayolun adı</label>
+        <input id="snippet-key" class="field" maxlength="25" spellcheck="false" autocomplete="off" placeholder=";adres" />
+        <label for="snippet-text">Yazılacak metin</label>
+        <input id="snippet-text" class="field" maxlength="1000" autocomplete="off" placeholder="Örneğin açık adresin" />
+        <button class="btn-primary">Kısayolu kaydet</button>
+      </form>
+      <div class="col">
+        <h2>Kısayolların <span id="snippet-count">0</span></h2>
+        <div class="finder"><input id="snippet-search" class="field" type="search" placeholder="Ara" aria-label="Kısayollarda ara" /></div>
+        <div id="snippet-list" class="scroll-pane"></div>
       </div>
     </section>
 
@@ -523,6 +542,7 @@
           </div>
         </div>
         <label class="set"><span class="t">Kabul edince sıradaki kelimeyi <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-chain" type="checkbox" checked aria-label="Kabul edince sıradaki kelimeyi göster" /><span class="sw"></span></label>
+        <label class="set"><span class="t">↑ tuşuna basınca diğer önerileri <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-alternatives" type="checkbox" checked aria-label="↑ tuşuna basınca diğer önerileri göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Türkçe harf unutursam <span class="verb">düzelt<span class="neg"><span>me</span></span></span></span><input id="sw-deasciify" type="checkbox" checked aria-label="Türkçe harf unutursam düzelt" /><span class="sw"></span></label>
         <label class="set"><span class="t">Öneriyi satırın içinde <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-ghost" type="checkbox" checked aria-label="Öneriyi satırın içinde göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Ekranın altında durum kapsülünü <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-dock" type="checkbox" checked aria-label="Ekranın altında durum kapsülünü göster" /><span class="sw"></span></label>
@@ -665,7 +685,7 @@
     }
 
     // ==================== MARKER ====================
-    const MARKERS = { flow: "#b9ee1f", notes: "#ff7cc4", models: "#34dbe6", style: "#ffb71c", privacy: "#959dff" };
+    const MARKERS = { flow: "#b9ee1f", notes: "#ff7cc4", snippets: "#ff9a6b", models: "#34dbe6", style: "#ffb71c", privacy: "#959dff" };
     const calm = matchMedia("(prefers-reduced-motion: reduce)");
     let currentTab = "flow";
 
@@ -787,6 +807,7 @@
       document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "tab-" + tab));
       if (tab === "models") refreshModels().then(offerModel);
       if (tab === "notes") refreshMemory();
+      if (tab === "snippets") refreshSnippets();
       if (tab === "flow") renderSandboxMirror();
     }
 
@@ -2279,6 +2300,7 @@
       renderCloud(s);
       renderApps(s);
       document.getElementById("sw-chain").checked = !!s.chain_suggestions;
+      document.getElementById("sw-alternatives").checked = !!s.show_alternatives;
       const engine = s.active_model_name || "Tier-1";
       const light = engine === "Tier-1";
       const engineLabel = light ? "Hafif motor" : engine;
@@ -2413,9 +2435,20 @@
     async function refreshSnippets() {
       try {
         snippets = (await postJson("/api/snippets/list", {})).snippets || {};
-        renderMemory();
+        renderSnippets();
       } catch (_) {}
     }
+
+    function renderSnippets() {
+      const names = Object.keys(snippets);
+      const query = fold(document.getElementById("snippet-search").value.trim());
+      const found = names.filter((k) => fold(k + " " + snippets[k]).includes(query));
+      setTextIfChanged(document.getElementById("snippet-count"), String(names.length));
+      document.getElementById("snippet-list").replaceChildren(...(found.length ? found.map(snippetRow) : [emptyState(names.length
+        ? "Aradığın bulunamadı."
+        : "Henüz kısayol yok. Adını adres koyduğun metin, ;adres yazınca önerilir.")]));
+    }
+    document.getElementById("snippet-search").addEventListener("input", renderSnippets);
 
     document.getElementById("snippet-form").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -2471,20 +2504,10 @@
       setTextIfChanged(document.getElementById("notes-count"), String(manual.length));
       setTextIfChanged(document.getElementById("auto-count"), String(auto.length));
       document.querySelectorAll("#mem-tabs button").forEach((b) => setPressed(b, b.dataset.mem === memoryTab));
-      setTextIfChanged(document.getElementById("snippet-count"), String(Object.keys(snippets).length));
-      setDisplayIfChanged(document.getElementById("snippet-form"), memoryTab === "snippets" ? "grid" : "none");
       setDisplayIfChanged(document.getElementById("btn-clear-auto"), memoryTab === "auto" && auto.length ? "inline-flex" : "none");
 
       const list = document.getElementById("notes-list");
       const query = fold(document.getElementById("note-search").value.trim());
-      if (memoryTab === "snippets") {
-        const names = Object.keys(snippets);
-        const found = names.filter((k) => fold(k + " " + snippets[k]).includes(query));
-        list.replaceChildren(...(found.length ? found.map(snippetRow) : [emptyState(names.length
-          ? "Aradığın bulunamadı."
-          : "Sık yazdığın metinlere kısa bir ad ver. Örneğin adını adres koyarsan, ;adres yazınca adresin önerilir ve kabul tuşuyla yazılır.")]));
-        return;
-      }
       if (memoryTab === "words") {
         if (!learned) {
           list.replaceChildren(emptyState("Yükleniyor…"));
@@ -2541,7 +2564,6 @@
 
     function refreshMemory() {
       refreshNotes();
-      refreshSnippets();
       if (memoryTab === "words") refreshLearned();
     }
 
@@ -2568,6 +2590,7 @@
     document.getElementById("sw-deasciify").addEventListener("change", (e) => patchSettings({ deasciify_enabled: e.target.checked }));
     document.getElementById("sw-ghost").addEventListener("change", (e) => patchSettings({ inline_ghost_enabled: e.target.checked }));
     document.getElementById("sw-chain").addEventListener("change", (e) => patchSettings({ chain_suggestions: e.target.checked }));
+    document.getElementById("sw-alternatives").addEventListener("change", (e) => patchSettings({ show_alternatives: e.target.checked }));
     document.getElementById("sw-auto-rag").addEventListener("change", (e) => {
       patchSettings({ auto_rag_enabled: e.target.checked }, e.target.checked ? "Cümlelerin hatırlanacak" : "Yeni cümleler hatırlanmayacak");
     });

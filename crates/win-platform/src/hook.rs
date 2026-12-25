@@ -25,8 +25,8 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CAPITAL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RIGHT,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB,
+    GetKeyState, VK_CAPITAL, VK_DOWN, VK_ESCAPE, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RIGHT,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -39,6 +39,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     WTS_SESSION_UNLOCK,
 };
+
+use core_types::{Modifiers, LIST_KEYS_OFF, LIST_KEYS_OPEN, LIST_KEYS_READY};
 
 use crate::dead_key::ModifierState;
 use crate::inject::OUR_MAGIC_TAG;
@@ -198,6 +200,42 @@ pub fn should_swallow_accept(
     }
 }
 
+/// A key that belongs to the list of alternatives instead of the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListKey {
+    Up = 1,
+    Down = 2,
+    Escape = 4,
+}
+
+impl ListKey {
+    const fn from_vk(vk_code: u32) -> Option<Self> {
+        match vk_code {
+            v if v == VK_UP.0 as u32 => Some(Self::Up),
+            v if v == VK_DOWN.0 as u32 => Some(Self::Down),
+            v if v == VK_ESCAPE.0 as u32 => Some(Self::Escape),
+            _ => None,
+        }
+    }
+}
+
+/// The list key to swallow for this key press, given the shared `LIST_KEYS_*` state.
+#[inline]
+pub fn list_key(vk_code: u32, is_key_down: bool, modifiers: &ModifierState, state: u8) -> Option<ListKey> {
+    if !is_key_down || !matches!(state, LIST_KEYS_READY | LIST_KEYS_OPEN) || modifiers.to_modifiers() != Modifiers::default() {
+        return None;
+    }
+    ListKey::from_vk(vk_code).filter(|k| *k == ListKey::Up || state == LIST_KEYS_OPEN)
+}
+
+/// Whether to swallow this key-up because its key-down was swallowed. `swallowed` holds one bit per
+/// [`ListKey`], since two of them can be held at once.
+#[inline]
+pub fn consume_swallowed_list_keyup(swallowed: &AtomicU8, vk_code: u32) -> bool {
+    ListKey::from_vk(vk_code)
+        .is_some_and(|k| swallowed.fetch_and(!(k as u8), Ordering::AcqRel) & k as u8 != 0)
+}
+
 /// Backward-compatible wrapper checking whether unmodified `VK_TAB` should be swallowed.
 #[inline]
 pub fn should_swallow_tab(
@@ -246,6 +284,10 @@ pub enum RawHookEvent {
     AcceptTab {
         timestamp_ms: u64,
     },
+    MoveSelection {
+        up: bool,
+        timestamp_ms: u64,
+    },
     FocusChanged {
         hwnd: isize,
         timestamp_ms: u64,
@@ -258,6 +300,9 @@ struct HookSharedState {
     tab_swallow_ready: Arc<AtomicBool>,
     accept_key_mode: Arc<AtomicU8>,
     swallowed_accept_vk: AtomicU32,
+    /// `LIST_KEYS_*`: whether the arrows and `Esc` belong to the list of alternatives.
+    list_keys: Arc<AtomicU8>,
+    swallowed_list_keys: AtomicU8,
     is_menu_open: Arc<AtomicBool>,
     caret_location_seq: Arc<AtomicU64>,
     modifier_bits: AtomicU16,
@@ -430,6 +475,7 @@ impl HookThread {
     pub fn start(
         tab_swallow_ready: Arc<AtomicBool>,
         accept_key_mode: Arc<AtomicU8>,
+        list_keys: Arc<AtomicU8>,
         is_menu_open: Arc<AtomicBool>,
         caret_location_seq: Arc<AtomicU64>,
         focus_notifier: FocusNotifier,
@@ -448,6 +494,8 @@ impl HookThread {
             tab_swallow_ready,
             accept_key_mode,
             swallowed_accept_vk: AtomicU32::new(0),
+            list_keys,
+            swallowed_list_keys: AtomicU8::new(0),
             is_menu_open,
             caret_location_seq,
             modifier_bits: AtomicU16::new(initial_bits),
@@ -647,6 +695,38 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 {
                     return LRESULT(1);
                 }
+                if is_key_up && consume_swallowed_list_keyup(&state.swallowed_list_keys, kb.vkCode) {
+                    return LRESULT(1);
+                }
+
+                let list_state = state.list_keys.load(Ordering::Acquire);
+                if let Some(key) = list_key(kb.vkCode, is_key_down, &modifiers, list_state) {
+                    state.swallowed_list_keys.fetch_or(key as u8, Ordering::AcqRel);
+                    if key == ListKey::Escape {
+                        state.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
+                        let _ = state.tx.try_send(RawHookEvent::KeyDown {
+                            vk_code: kb.vkCode,
+                            scan_code: kb.scanCode,
+                            modifiers,
+                            is_injected: (kb.flags.0 & LLKHF_INJECTED.0) != 0,
+                            timestamp_ms,
+                        });
+                    } else {
+                        // Already open for a second arrow that comes before the daemon has drawn it.
+                        state.list_keys.store(LIST_KEYS_OPEN, Ordering::Release);
+                        let _ = state.tx.try_send(RawHookEvent::MoveSelection {
+                            up: key == ListKey::Up,
+                            timestamp_ms,
+                        });
+                    }
+                    return LRESULT(1);
+                }
+                if is_key_down {
+                    // Whatever this key does, the alternatives may no longer fit. The daemon arms
+                    // the list keys again if they do.
+                    state.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
+                    consume_swallowed_list_keyup(&state.swallowed_list_keys, kb.vkCode);
+                }
 
                 let accept_key = AcceptKey::from_u8(state.accept_key_mode.load(Ordering::Acquire));
                 if should_swallow_accept(
@@ -701,6 +781,7 @@ unsafe extern "system" fn win_event_proc(
         EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_FOCUS => {
             // Fail-closed immediately: disarm accept swallow and invalidate focus verification.
             state.tab_swallow_ready.store(false, Ordering::Release);
+            state.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
             let hwnd_isize = hwnd.0 as isize;
             state.focus_notifier.notify_focus_changed(hwnd_isize);
             let _ = state.tx.try_send(RawHookEvent::FocusChanged {
@@ -711,6 +792,7 @@ unsafe extern "system" fn win_event_proc(
         EVENT_SYSTEM_MENUPOPUPSTART => {
             state.is_menu_open.store(true, Ordering::Release);
             state.tab_swallow_ready.store(false, Ordering::Release);
+            state.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
             debug!("menu popup started; suppressing suggestions");
         }
         EVENT_SYSTEM_MENUPOPUPEND => {
@@ -793,6 +875,40 @@ mod tests {
         assert!(!should_swallow_tab(tab_vk, true, &ctrl_mod, true));
         // Non-Tab key -> do not swallow
         assert!(!should_swallow_tab(0x41, true, &no_mods, true));
+    }
+
+    #[test]
+    fn list_keys_are_taken_only_while_there_is_a_list_to_use_them_on() {
+        let none = ModifierState::default();
+        let (up, down, esc) = (u32::from(VK_UP.0), u32::from(VK_DOWN.0), u32::from(VK_ESCAPE.0));
+        for vk in [up, down, esc] {
+            assert_eq!(list_key(vk, true, &none, LIST_KEYS_OFF), None);
+        }
+        assert_eq!(list_key(up, true, &none, LIST_KEYS_READY), Some(ListKey::Up));
+        assert_eq!(list_key(down, true, &none, LIST_KEYS_READY), None);
+        assert_eq!(list_key(esc, true, &none, LIST_KEYS_READY), None);
+        assert_eq!(list_key(down, true, &none, LIST_KEYS_OPEN), Some(ListKey::Down));
+        assert_eq!(list_key(esc, true, &none, LIST_KEYS_OPEN), Some(ListKey::Escape));
+        assert_eq!(list_key(0x41, true, &none, LIST_KEYS_OPEN), None);
+        assert_eq!(list_key(up, false, &none, LIST_KEYS_OPEN), None);
+        for modified in [
+            ModifierState { lshift: true, ..none },
+            ModifierState { lctrl: true, ..none },
+            ModifierState { lalt: true, ..none },
+            ModifierState { lwin: true, ..none },
+        ] {
+            assert_eq!(list_key(up, true, &modified, LIST_KEYS_OPEN), None);
+        }
+    }
+
+    #[test]
+    fn only_the_key_up_of_a_swallowed_list_key_is_swallowed() {
+        let (up, down) = (u32::from(VK_UP.0), u32::from(VK_DOWN.0));
+        let held = AtomicU8::new(ListKey::Up as u8 | ListKey::Down as u8);
+        assert!(consume_swallowed_list_keyup(&held, up));
+        assert!(!consume_swallowed_list_keyup(&held, up));
+        assert!(!consume_swallowed_list_keyup(&held, 0x41));
+        assert!(consume_swallowed_list_keyup(&held, down));
     }
 
     #[test]

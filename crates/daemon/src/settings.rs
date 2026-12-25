@@ -42,6 +42,8 @@ pub struct UserSettings {
     pub auto_rag_enabled: bool,
     /// Suggest the next word right after accepting one.
     pub chain_suggestions: bool,
+    /// Let `↑` open a list of alternatives to the suggestion shown.
+    pub show_alternatives: bool,
     /// Lowercase executable names TR Flow stays silent in.
     pub disabled_apps: BTreeSet<String>,
     /// Dashboard visual theme (`"light"` or `"dark"`).
@@ -68,6 +70,7 @@ impl Default for UserSettings {
             inline_ghost_enabled: true,
             auto_rag_enabled: true,
             chain_suggestions: true,
+            show_alternatives: true,
             disabled_apps: BTreeSet::new(),
             theme: "light".to_string(),
             launch_at_startup: false,
@@ -479,6 +482,7 @@ mod tests {
             selected_rag_file: "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf".to_string(),
             settle_delay_ms: 210,
             chain_suggestions: false,
+            show_alternatives: false,
             disabled_apps: BTreeSet::from(["chrome.exe".to_string()]),
             dock_visible: false,
             deasciify_enabled: true,
