@@ -948,6 +948,23 @@ where
         self.sync_tab_swallow_flag(now_ms);
     }
 
+    /// The sentence `action` is about to complete, for automatic remembering. Call it before
+    /// [`Self::handle_action`]: the buffer and the focus still belong to the field it was typed in.
+    #[must_use]
+    pub fn finished_sentence(&self, action: &EditAction) -> Option<(AppCategory, String)> {
+        let EditAction::WordBoundary { ch, .. } = action else {
+            return None;
+        };
+        if self.config.paused
+            || self.config.is_process_disabled(&self.focus.process_name)
+            || !self.focus.can_suggest()
+        {
+            return None;
+        }
+        core_types::finished_sentence(self.input_state.buffer(), *ch)
+            .map(|s| (self.focus.app_category, s.to_string()))
+    }
+
     /// Polls one pending event from `PlatformAdapter` and processes it, if available.
     pub fn poll_and_handle(&mut self) -> Result<Option<ActionOutcome>, CoreError> {
         let Some(action) = self.platform.poll_event() else {
@@ -2642,6 +2659,42 @@ mod tests {
         assert!(ctrl.style().recorded_words.is_empty(), "\"erhaba\" must not be learned");
         type_text(&mut ctrl, "merh", 40);
         assert_eq!(ctrl.active_suggestion().unwrap().display_text(), "aba");
+    }
+
+    /// Types `text` key by key and returns the sentences the main loop would remember.
+    fn finished_while_typing(ctrl: &mut TestController, text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for ch in text.chars() {
+            let action = if ch.is_alphanumeric() || core_types::is_apostrophe(ch) {
+                EditAction::InsertText { text: ch.into(), timestamp_ms: 10 }
+            } else {
+                EditAction::WordBoundary { ch, timestamp_ms: 10 }
+            };
+            found.extend(ctrl.finished_sentence(&action).map(|(_, s)| s));
+            ctrl.handle_action(action).unwrap();
+        }
+        found
+    }
+
+    #[test]
+    fn sentences_are_remembered_whole_and_only_from_the_field_they_were_typed_in() {
+        let mut ctrl = make_controller();
+        assert_eq!(
+            finished_while_typing(&mut ctrl, "Şifrem Zumrut2026! Adres gizliportal.com oldu.\nTamam\n"),
+            ["Şifrem Zumrut2026!", "Adres gizliportal.com oldu.", "Tamam"]
+        );
+
+        // Enter sends the form and a password field has the focus before the key is handled.
+        assert!(finished_while_typing(&mut ctrl, "Yarın gelirim").is_empty());
+        ctrl.platform_mut().focus.hwnd = 2002;
+        ctrl.platform_mut().focus.is_password = true;
+        assert_eq!(finished_while_typing(&mut ctrl, "\n"), ["Yarın gelirim"]);
+        assert!(finished_while_typing(&mut ctrl, "gizli parola. \n").is_empty());
+
+        ctrl.platform_mut().focus.is_password = false;
+        assert_eq!(finished_while_typing(&mut ctrl, "x Geldim.\n"), ["Geldim."; 0]);
+        ctrl.set_paused(true).unwrap();
+        assert!(finished_while_typing(&mut ctrl, "Gizli kalsın. ").is_empty());
     }
 
     #[test]
