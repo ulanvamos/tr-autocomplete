@@ -263,6 +263,15 @@ fn parse_semantic_mode_key(key: &str) -> Option<SemanticMode> {
     }
 }
 
+/// Internal names as the user knows them.
+fn shown_name(label: &str) -> &str {
+    match label {
+        "Tier-1" => "Hafif motor",
+        "Deasciify" => "Harf düzeltme",
+        other => other,
+    }
+}
+
 fn suggestion_source_label(source: SuggestionSource, semantic_backend_label: &str) -> String {
     match source {
         SuggestionSource::Lexicon | SuggestionSource::Ngram | SuggestionSource::Morphology => {
@@ -787,7 +796,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         &active_accept_key.display_name_tr(),
     )
     .map_err(|e| format!("Sistem tepsisi başlatılamadı: {e}"))?;
-    tray.set_semantic_backend_label(&active_model_display);
+    tray.set_semantic_backend_label(shown_name(&active_model_display));
     tray.set_semantic_enabled(controller.is_semantic_enabled());
     tray.set_dock_visible(dock_visible);
 
@@ -897,13 +906,15 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         DockState {
             visible,
             paused: ctrl.is_paused(),
-            ai_backend_label: model_lbl.to_string(),
+            ai_backend_label: Some(model_lbl).filter(|l| *l != "Tier-1").unwrap_or_default().to_string(),
             ai_active: ctrl.is_semantic_enabled(),
             app_category: ctrl.focus_state().app_category,
             accept_badge: key.badge_label(),
             active_suggestion_text: active_sugg.map(|s| s.display_text().to_string()),
             suggestion_source_label: active_sugg
-                .map(|s| suggestion_source_label(s.source(), model_lbl)),
+                .map(|s| suggestion_source_label(s.source(), model_lbl))
+                .filter(|l| l != "Tier-1")
+                .map(|l| shown_name(&l).to_string()),
             confidence: active_sugg.map_or(0.0, |s| s.confidence()),
         }
     };
@@ -1112,7 +1123,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     let summary = format!(
                         "{}\nAktif Model: {}\nTamamlama Tuşu: {}",
                         controller.status_summary(),
-                        active_model_display,
+                        shown_name(&active_model_display),
                         active_accept_key.display_name_tr()
                     );
                     tray.show_status_dialog(&summary);
@@ -1251,7 +1262,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             }
                             user_settings.semantic_mode = mode_key;
                             persist_settings(&user_settings);
-                            tray.set_semantic_backend_label(&active_model_display);
+                            tray.set_semantic_backend_label(shown_name(&active_model_display));
                             tray.set_semantic_enabled(controller.is_semantic_enabled());
                         }
                     }
@@ -1370,7 +1381,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             } else {
                                 active_model_display = "Tier-1".to_string();
                             }
-                            tray.set_semantic_backend_label(&active_model_display);
+                            tray.set_semantic_backend_label(shown_name(&active_model_display));
                             tray.set_semantic_enabled(controller.is_semantic_enabled());
                         }
                         let _ = reply.send(changed);
@@ -1448,7 +1459,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if !cloud.is_ready() && controller.cloud_provider().is_some() {
                             controller.set_semantic_mode(SemanticMode::Off);
                             active_model_display = "Tier-1".to_string();
-                            tray.set_semantic_backend_label(&active_model_display);
+                            tray.set_semantic_backend_label(shown_name(&active_model_display));
                             tray.set_semantic_enabled(false);
                         }
                         let _ = reply.send(if errors.is_empty() {
@@ -1609,7 +1620,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     } else if provider_mode != SemanticMode::Off {
                         active_model_display = "Tier-1".to_string();
                     }
-                    tray.set_semantic_backend_label(&active_model_display);
+                    tray.set_semantic_backend_label(shown_name(&active_model_display));
                     tray.set_semantic_enabled(controller.is_semantic_enabled());
                     info!(model = %resolved_llm_model.display(), "Local model activated without restart");
                 }

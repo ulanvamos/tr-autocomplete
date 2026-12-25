@@ -279,12 +279,13 @@
     .set:has(:checked) .sw::after { background: var(--mark); transform: translateX(22px); }
     input[type="range"] { width: 170px; accent-color: var(--ink); cursor: pointer; }
 
-    #apps { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-    #apps button { display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px; border-radius: 9px; box-shadow: inset 0 0 0 1.5px var(--line); font-weight: 600; transition: background-color 0.2s; }
-    #apps button:hover { background: var(--fill); }
-    #apps button::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--ink); }
-    #apps [aria-pressed="false"] { text-decoration: line-through; text-decoration-thickness: 2px; color: var(--soft); }
-    #apps [aria-pressed="false"]::before { background: none; box-shadow: inset 0 0 0 2px var(--soft); }
+    #apps small { display: block; margin: 12px 0 6px; color: var(--soft); font-size: 14px; }
+    .app-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    #apps button[aria-pressed] { display: inline-flex; align-items: center; gap: 8px; padding: 6px 13px; border-radius: 9px; box-shadow: inset 0 0 0 1.5px var(--line); font-weight: 600; transition: background-color 0.2s; }
+    #apps button[aria-pressed]:hover { background: var(--fill); }
+    #apps button[aria-pressed]::before { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--ink); }
+    #apps button[aria-pressed="false"] { text-decoration: line-through; text-decoration-thickness: 2px; color: var(--soft); }
+    #apps button[aria-pressed="false"]::before { background: none; box-shadow: inset 0 0 0 2px var(--soft); }
 
     .see { position: relative; align-self: stretch; min-height: 380px; padding: 14px 14px 0; border-radius: 18px; background: #17211b; overflow: hidden; }
     .see-win { height: 100%; padding: 14px 20px; border-radius: 10px 10px 0 0; background: var(--card); }
@@ -529,7 +530,7 @@
       <div class="models-top">
         <div>
           <h2>Hafıza modeli</h2>
-          <p class="soft">İsteğe bağlı. Hafıza bölümündeki notların ve cümlelerin arasından yazdığınla ilgili olanı bulur, öneriler ona göre gelir. <span id="rag-status"></span></p>
+          <p class="soft">İsteğe bağlı, ayrıca iner. Hafıza bölümündeki notların ve cümlelerin arasından yazdığınla ilgili olanı bulur, öneriler ona göre gelir. <span id="rag-status"></span></p>
           <p id="custom-rag-bar" style="display:none;">Kendi dosyan: <strong id="custom-rag-name"></strong> <span class="custom-rag-badge tag">Çalışıyor</span></p>
         </div>
         <button id="btn-browse-rag" class="btn-secondary sm" title="Bilgisayarından bir embedding .gguf dosyası seç">Dosyadan seç</button>
@@ -672,7 +673,7 @@
       <div class="legal-text scroll-pane">
         <div>
           <h3>1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</h3>
-          Yerel modlarda (Tier-1, Yerel AI ve Yerel RAG) TR Flow %100 cihaz içi çalışır; geliştiriciye veya üçüncü taraf sunuculara hiçbir metin, tuş vuruşu, not, analitik veya telemetri gönderilmez.
+          Yerel modlarda (hafif motor, yerel yapay zekâ ve hafıza modeli) TR Flow %100 cihaz içi çalışır; geliştiriciye veya üçüncü taraf sunuculara hiçbir metin, tuş vuruşu, not, analitik veya telemetri gönderilmez.
           Yazma stiliniz, notlarınız ve otomatik yakalanan cümleleriniz (en fazla 500) yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır; kullanım istatistikleri yalnızca sayı içerir;
           parola alanları, IDE/terminaller, TCKN, TR IBAN, kart ve OTP otomatik olarak engellenir. Yalnızca kendi API anahtarınızla bir yapay zekâ servisini (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığınız adres) özellikle seçerseniz tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
         </div>
@@ -1277,13 +1278,13 @@
       const model = modelsSnap.custom_llm_path ? null : strongModel();
       try {
         if (model && !model.installed && !model.active) {
-          await postJson("/api/models/download", { id: model.id });
-          toast("İniyor. Bu sırada yazmaya devam edebilirsin.");
+          await putToUse(model);
+          toast("İniyor, bitince kendiliğinden devreye girer. Yazmaya devam edebilirsin.");
         } else if (!modelsSnap.llama_server_present) {
           document.getElementById("btn-install-runtime").click();
         } else {
-          if (model && !model.active) await postJson("/api/models/select", { id: model.id });
-          await patchSettings({ semantic_mode: "auto" }, "Güçlü model seçildi");
+          await (model ? putToUse(model) : patchSettings({ semantic_mode: "auto" }));
+          toast("Güçlü model seçildi");
         }
       } catch (err) {
         toast("Olmadı: " + errorText(err));
@@ -1346,14 +1347,10 @@
       ];
       ribbon.textContent = facts.join(", ");
 
-      const installed = new Set(((modelsSnap && modelsSnap.models) || []).filter((m) => m.installed).map((m) => m.id));
-      const isReady = (card) => [card.llm_id, card.rag_id].every((id) => !id || installed.has(id));
-      const runtime = modelsSnap && !modelsSnap.llama_server_present && modelsSnap.runtime;
-      // The engine that runs the models comes with the first one.
+      // Only the model itself, as in the simple view and the list below; the memory model is its own choice.
       const download = (card) => {
-        const engine = runtime && (card.llm_id || card.rag_id) ? runtime.package_mb : 0;
-        const mb = (isReady(card) ? 0 : card.total_mb) + engine;
-        return mb > 0 ? fmtSize(mb) : "";
+        const model = findModelById(card.llm_id);
+        return model && !model.installed && !model.active ? fmtSize(model.expected_mb) : "";
       };
       const family = (card) => {
         const model = findModelById(card.llm_id);
@@ -1366,11 +1363,11 @@
 
       const cards = (report.cards || []).filter((c) => !c.llm_id || (findModelById(c.llm_id) && isOffered(findModelById(c.llm_id))));
       const best = cards.find((c) => c.recommended) || cards[0];
+      // Some differ only in the memory model.
+      const rest = cards.filter((c, i) => c !== best && c.llm_id !== best.llm_id && cards.findIndex((o) => o.llm_id === c.llm_id) === i);
       if (!best) return;
       document.getElementById("hw-best-title").innerHTML = 'Sana <span class="m go">' + escapeHtml(name(best)) + "</span> uygun";
-      document.getElementById("hw-best-text").textContent = note(best).replace("İyi bir ekran kartı ister.", "Ekran kartın bunun için yeterli.") + " " + (best.rag_id
-        ? "Notlarını hatırlayan küçük hafıza modeliyle birlikte kurulur. "
-        : "") + "İnerken yazmaya başlayabilirsin.";
+      document.getElementById("hw-best-text").textContent = note(best).replace("İyi bir ekran kartı ister.", "Ekran kartın bunun için yeterli.") + " İnerken yazmaya devam edebilirsin.";
       const bestBtn = document.getElementById("btn-hw-best");
       bestBtn.textContent = download(best) ? "Kur (" + download(best) + " iner)" : "Bunu kullan";
       bestBtn.onclick = () => applyChoice(best, name(best));
@@ -1378,7 +1375,7 @@
       const others = document.getElementById("hw-others");
       others.classList.remove("open");
       document.getElementById("btn-hw-others").setAttribute("aria-expanded", "false");
-      others.replaceChildren(...cards.filter((c) => c !== best).map((card) => {
+      others.replaceChildren(...rest.map((card) => {
         const row = document.createElement("div");
         row.className = "row";
         const size = download(card);
@@ -1398,23 +1395,25 @@
       e.currentTarget.setAttribute("aria-expanded", String(open));
     });
 
+    /** Puts a model to use; if it is not on the disk yet, once it has been downloaded. */
+    async function putToUse(model) {
+      if (!model.installed && !model.active) await postJson("/api/models/download", { id: model.id });
+      if (!model.active) await postJson("/api/models/select", { id: model.id });
+      await patchSettings({ semantic_mode: "auto" });
+    }
+
     async function applyChoice(card, name) {
       clearHwBundleError();
+      const model = findModelById(card.llm_id);
+      const loading = !!model && !model.installed && !model.active;
       try {
-        const res = await postJson("/api/models/apply-bundle", { llm_id: card.llm_id || null, rag_id: card.rag_id || null });
-        const errors = (res && res.errors || []).filter(Boolean);
-        const downloading = (res && res.started_downloads || []).length > 0;
-        refreshModels();
-        setTimeout(refreshState, 90);
-        if (!res || res.ok === false || errors.length) {
-          showHwBundleError(downloading ? "Bir kısmı kurulamadı:" : "Kurulamadı:", errors.length ? errors : ["Bilinmeyen bir hata oluştu."]);
-          return;
-        }
+        await (model ? putToUse(model) : patchSettings({ semantic_mode: "off" }));
         hideSuggestion();
-        toast(downloading ? name + " iniyor, bitince kendiliğinden devreye girer" : name + " seçildi");
+        toast(loading ? name + " iniyor, bitince kendiliğinden devreye girer" : name + " seçildi");
       } catch (err) {
         showHwBundleError("Kurulamadı:", [errorText(err)]);
       }
+      refreshModels();
     }
 
     // ==================== FIRST STEPS ====================
@@ -2233,33 +2232,63 @@
 
     /** Programs used lately, plus the ones that are switched off; a click switches one. */
     let appsSig = null;
+    const APPS_SHOWN = 6;
+    let allAppsShown = false;
+
+    function appButton(app, on) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = app.name;
+      btn.title = app.id;
+      btn.setAttribute("aria-pressed", String(on));
+      btn.addEventListener("click", async () => {
+        try {
+          await postJson("/api/apps", { app: app.id, enabled: !on });
+          toast(app.name + (on ? ": öneriler kapalı" : ": öneriler açık"));
+          setTimeout(refreshState, 60);
+        } catch (err) {
+          toast("Değiştirilemedi: " + errorText(err));
+        }
+      });
+      return btn;
+    }
+
+    /** What is switched off stays in the list for good, so it gets a row of its own that folds. */
     function renderApps(s) {
-      const off = new Set((s.disabled_apps || []).map((a) => a.id));
-      const all = [...(s.recent_apps || []), ...(s.disabled_apps || [])];
-      const apps = all.filter((a, i) => all.findIndex((b) => b.id === a.id) === i);
-      const sig = JSON.stringify([apps, [...off]]);
+      const off = s.disabled_apps || [];
+      const isOff = new Set(off.map((a) => a.id));
+      const recent = (s.recent_apps || []).filter((a) => !isOff.has(a.id)).slice(0, APPS_SHOWN);
+      const sig = JSON.stringify([recent, off, allAppsShown]);
       if (sig === appsSig) return;
       appsSig = sig;
-      document.getElementById("apps").replaceChildren(...apps.map((app) => {
-        const btn = document.createElement("button");
-        const on = !off.has(app.id);
-        btn.type = "button";
-        btn.textContent = app.name;
-        btn.title = app.id;
-        btn.setAttribute("aria-pressed", String(on));
-        btn.addEventListener("click", async () => {
-          try {
-            await postJson("/api/apps", { app: app.id, enabled: !on });
-            toast(app.name + (on ? ": öneriler kapalı" : ": öneriler açık"));
-            setTimeout(refreshState, 60);
-          } catch (err) {
-            toast("Değiştirilemedi: " + errorText(err));
-          }
+
+      const row = (title, buttons) => {
+        if (!buttons.length) return [];
+        const head = document.createElement("small");
+        head.textContent = title;
+        const box = document.createElement("div");
+        box.className = "app-row";
+        box.append(...buttons);
+        return [head, box];
+      };
+      const shown = allAppsShown ? off : off.slice(0, APPS_SHOWN);
+      const offButtons = shown.map((a) => appButton(a, false));
+      if (off.length > APPS_SHOWN) {
+        const more = document.createElement("button");
+        more.type = "button";
+        more.className = "link";
+        more.textContent = allAppsShown ? "Daha az göster" : "+" + (off.length - APPS_SHOWN) + " daha";
+        more.addEventListener("click", () => {
+          allAppsShown = !allAppsShown;
+          renderApps(state);
         });
-        return btn;
-      }));
-      document.getElementById("apps-note").textContent = apps.length
-        ? "Kapatmak istediğine tıkla. Parola yöneticileri, kod editörleri ve terminaller zaten kapalıdır."
+        offButtons.push(more);
+      }
+      document.getElementById("apps").replaceChildren(
+        ...row("Son kullandıkların", recent.map((a) => appButton(a, true))),
+        ...row("Kapattıkların (" + off.length + ")", offButtons));
+      document.getElementById("apps-note").textContent = recent.length || off.length
+        ? "Kapatmak ya da yeniden açmak için tıkla. Parola yöneticileri, kod editörleri ve terminaller zaten kapalıdır."
         : "Bir uygulamada yazmaya başladığında burada görünür, istersen orada kapatabilirsin.";
     }
 

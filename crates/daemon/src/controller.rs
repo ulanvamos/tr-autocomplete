@@ -888,11 +888,11 @@ where
                     .as_ref()
                     .map_or(self.generic_semantic_worker.is_some(), |b| b.is_healthy());
                 if !power_ok {
-                    format!("{} (Pil Gücü - Tier-1 Yedek)", mode.display_name_tr())
+                    format!("{} (Pilde: hafif motor)", mode.display_name_tr())
                 } else if health_ok {
                     format!("{} (Hazır)", mode.display_name_tr())
                 } else {
-                    format!("{} (Yükleniyor / Tier-1 Yedek)", mode.display_name_tr())
+                    format!("{} (Yükleniyor, o sırada hafif motor)", mode.display_name_tr())
                 }
             }
         };

@@ -79,7 +79,7 @@ pub struct DockState {
     pub visible: bool,
     /// Whether autocomplete is currently paused.
     pub paused: bool,
-    /// Short label for the active AI backend (`"Kumru"`, `"Gemini"`, or `"Tier-1"`).
+    /// Short label for the active AI backend (`"Kumru"`, `"Gemini"`); empty for the light engine.
     pub ai_backend_label: String,
     /// Whether semantic AI is currently active/enabled.
     pub ai_active: bool,
@@ -89,10 +89,21 @@ pub struct DockState {
     pub accept_badge: String,
     /// Active suggestion preview text (when `Some`, the capsule expands cleanly to display it).
     pub active_suggestion_text: Option<String>,
-    /// Short source badge for the active suggestion (e.g. `"Kumru"`, `"Tier-1"`, `"Stil"`).
+    /// Short source badge for the active suggestion (e.g. `"Kumru"`, `"Stil"`).
     pub suggestion_source_label: Option<String>,
     /// Confidence score `[0.0, 1.0]` of the active suggestion.
     pub confidence: f32,
+}
+
+impl DockState {
+    /// Shown while there is no suggestion: the program's name, and the model if a larger one runs.
+    fn idle_text(&self) -> String {
+        if self.ai_active && !self.ai_backend_label.is_empty() {
+            format!("TR · {}", self.ai_backend_label)
+        } else {
+            "TR Flow".to_string()
+        }
+    }
 }
 
 impl Default for DockState {
@@ -677,10 +688,8 @@ impl DockUiState {
             truncate_dock_preview(sugg, DOCK_MAX_SUGGESTION_CHARS)
         } else if state.paused {
             "Duraklatıldı".to_string()
-        } else if state.ai_active {
-            format!("TR · {}", state.ai_backend_label)
         } else {
-            "TR · Tier-1".to_string()
+            state.idle_text()
         };
 
         let source_chip_text = if is_suggesting {
@@ -855,7 +864,7 @@ impl DockUiState {
             );
             cursor_x += main_w + gap;
 
-            // Optional source pill (e.g. "Kumru", "Tier-1")
+            // Optional source pill (e.g. "Kumru", "Stil")
             if let (Some(src_layout), Some(src_metrics)) = (&source_layout, &source_metrics) {
                 let chip_y = ((h - chip_h) * 0.5).max(2.0);
                 let src_rr = D2D1_ROUNDED_RECT {
@@ -1293,6 +1302,14 @@ mod tests {
         assert_eq!((corner.x, corner.y), (-200, 1014));
         let other = compute_dock_geometry(Some((-5000, -50)), work, 96, 200, 26);
         assert_eq!((other.x, other.y), (-1920, 0));
+    }
+
+    #[test]
+    fn the_light_engine_is_not_named() {
+        let light = DockState { ai_backend_label: String::new(), ..DockState::default() };
+        assert_eq!(light.idle_text(), "TR Flow");
+        assert_eq!(DockState { ai_active: false, ..DockState::default() }.idle_text(), "TR Flow");
+        assert_eq!(DockState::default().idle_text(), "TR · Kumru");
     }
 
     #[test]
