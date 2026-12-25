@@ -28,14 +28,18 @@ use crate::{dpapi, pii};
 /// Minimum number of distinct sessions a token or n-gram must appear in before promotion.
 pub const MIN_SESSIONS_FOR_PROMOTION: usize = 3;
 
-const LEGACY_PROFILE_SCHEMA_VERSION: u32 = 1;
-const PROFILE_SCHEMA_VERSION: u32 = 2;
+/// What 1.5.0 writes and reads. The profile keeps this form, so going back to it works.
+const PROFILE_SCHEMA_VERSION: u32 = 1;
+/// Written only by unreleased builds, with the pending hashes in the same record.
+const COMBINED_SCHEMA_VERSION: u32 = 2;
 /// Dedicated unigram hash budget so heavy n-gram volume never crowds out single words.
 const MAX_STAGING_UNI_HASHES: usize = 16_384;
 /// Dedicated bigram/trigram hash budget.
 const MAX_STAGING_NGRAM_HASHES: usize = 16_384;
 const PROFILE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("style_profile_v1");
 const KEY_PROFILE_BLOB: &str = "encrypted_profile_blob";
+/// What is not yet learned lives in a record of its own that 1.5.0 does not look at.
+const KEY_PENDING_BLOB: &str = "encrypted_pending_blob";
 
 /// Weight multipliers applied per n-gram order in [`LocalStyleProfile::score_boost`].
 const UNIGRAM_ORDER_WEIGHT: f32 = 1.0;
@@ -295,38 +299,50 @@ impl PromotedData {
     }
 }
 
-/// Legacy v1 binary payload (read-only migration support for released v1.5.0 profiles).
+/// Payload of the profile record, encrypted before it is written.
 #[derive(Debug, Serialize, Deserialize)]
-struct PersistedProfileV1 {
+struct PersistedProfile {
     schema_version: u32,
     current_session: u64,
     promoted: PromotedData,
 }
 
-/// Binary payload encrypted with DPAPI before writing to `redb`.
-///
-/// Unpromoted words are NEVER persisted in plaintext: only salted 128-bit hashes of keys
-/// and their session counters live in `staging_uni_hashes` / `staging_ngram_hashes`
-/// (and both `staging_salt` and the hash maps stay inside the DPAPI ciphertext).
+/// The same as [`PersistedProfile`] byte for byte, without a copy of the data.
+#[derive(Serialize)]
+struct PersistedProfileRef<'a> {
+    schema_version: u32,
+    current_session: u64,
+    promoted: &'a PromotedData,
+}
+
+/// Words seen in fewer sessions than it takes, as salted 128-bit hashes with their counters. The
+/// words themselves are never written. Encrypted like the profile.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedPending {
+    /// Session of the profile this was saved with.
+    current_session: u64,
+    staging_salt: [u8; 16],
+    staging_uni_hashes: HashMap<[u8; 16], CompactStagingEntry>,
+    staging_ngram_hashes: HashMap<[u8; 16], CompactStagingEntry>,
+}
+
+#[derive(Serialize)]
+struct PersistedPendingRef<'a> {
+    current_session: u64,
+    staging_salt: [u8; 16],
+    staging_uni_hashes: &'a HashMap<[u8; 16], CompactStagingEntry>,
+    staging_ngram_hashes: &'a HashMap<[u8; 16], CompactStagingEntry>,
+}
+
+/// [`COMBINED_SCHEMA_VERSION`], read only.
 #[derive(Debug, Serialize, Deserialize)]
-struct PersistedProfile {
+struct CombinedProfile {
     schema_version: u32,
     current_session: u64,
     staging_salt: [u8; 16],
     promoted: PromotedData,
     staging_uni_hashes: HashMap<[u8; 16], CompactStagingEntry>,
     staging_ngram_hashes: HashMap<[u8; 16], CompactStagingEntry>,
-}
-
-/// Zero-clone borrowed serialization view matching `PersistedProfile` byte-for-byte in bincode.
-#[derive(Serialize)]
-struct PersistedProfileRef<'a> {
-    schema_version: u32,
-    current_session: u64,
-    staging_salt: [u8; 16],
-    promoted: &'a PromotedData,
-    staging_uni_hashes: &'a HashMap<[u8; 16], CompactStagingEntry>,
-    staging_ngram_hashes: &'a HashMap<[u8; 16], CompactStagingEntry>,
 }
 
 /// Human-readable JSON export structure (promoted entries only; sorted deterministically).
@@ -403,62 +419,45 @@ impl LocalStyleProfile {
         let db = Database::create(db_path)
             .map_err(|e| StyleProfileError::Database(format!("open redb failed: {e}")))?;
 
-        let loaded = load_persisted_blob(&db)?;
-        let mut dropped = false;
-        let (current_session, staging_salt, promoted, staging_uni_hashes, staging_ngram_hashes) =
-            match loaded {
-                Some(mut persisted) => {
-                    dropped = persisted.promoted.drop_sensitive();
-                    debug!(
-                        unigrams = persisted.promoted.unigrams.len(),
-                        bigrams = persisted.promoted.bigrams.len(),
-                        trigrams = persisted.promoted.trigrams.len(),
-                        staging_uni_hashes = persisted.staging_uni_hashes.len(),
-                        staging_ngram_hashes = persisted.staging_ngram_hashes.len(),
-                        session = persisted.current_session,
-                        "loaded encrypted style profile"
-                    );
-                    (
-                        persisted.current_session.saturating_add(1).max(1),
-                        persisted.staging_salt,
-                        persisted.promoted,
-                        persisted.staging_uni_hashes,
-                        persisted.staging_ngram_hashes,
-                    )
-                }
-                None => {
-                    // Ensure the profile table exists on first creation without fsyncing on every warm boot.
-                    let write_txn = db
-                        .begin_write()
-                        .map_err(|e| StyleProfileError::Database(format!("begin write failed: {e}")))?;
-                    {
-                        let _table = write_txn.open_table(PROFILE_TABLE).map_err(|e| {
-                            StyleProfileError::Database(format!("open table failed: {e}"))
-                        })?;
-                    }
-                    write_txn
-                        .commit()
-                        .map_err(|e| StyleProfileError::Database(format!("commit init failed: {e}")))?;
-                    (
-                        1,
-                        generate_staging_salt(),
-                        PromotedData::default(),
-                        HashMap::new(),
-                        HashMap::new(),
-                    )
-                }
-            };
+        let loaded = load_records(&db)?;
+        if loaded.is_none() {
+            // Ensure the profile table exists on first creation without fsyncing on every warm boot.
+            let write_txn = db
+                .begin_write()
+                .map_err(|e| StyleProfileError::Database(format!("begin write failed: {e}")))?;
+            write_txn
+                .open_table(PROFILE_TABLE)
+                .map_err(|e| StyleProfileError::Database(format!("open table failed: {e}")))?;
+            write_txn
+                .commit()
+                .map_err(|e| StyleProfileError::Database(format!("commit init failed: {e}")))?;
+        }
 
-        Ok(Self {
-            db: Some(db),
-            current_session,
-            staging_salt,
-            staging: VolatileStaging::default(),
-            staging_uni_hashes,
-            staging_ngram_hashes,
-            promoted,
-            dirty: AtomicBool::new(dropped),
-        })
+        let mut profile = Self::in_memory()?;
+        if let Some((mut persisted, pending)) = loaded {
+            let dropped = persisted.promoted.drop_sensitive();
+            let combined = persisted.schema_version != PROFILE_SCHEMA_VERSION;
+            profile.current_session = persisted.current_session.saturating_add(1).max(1);
+            profile.promoted = persisted.promoted;
+            // An older version can delete or restart the profile without knowing about the pending
+            // words. Then those belong to something the user wanted gone.
+            if let Some(p) = pending.filter(|p| p.current_session <= persisted.current_session) {
+                profile.staging_salt = p.staging_salt;
+                profile.staging_uni_hashes = p.staging_uni_hashes;
+                profile.staging_ngram_hashes = p.staging_ngram_hashes;
+            }
+            profile.dirty = AtomicBool::new(dropped || combined);
+            debug!(
+                unigrams = profile.promoted.unigrams.len(),
+                bigrams = profile.promoted.bigrams.len(),
+                trigrams = profile.promoted.trigrams.len(),
+                pending = profile.staging_uni_hashes.len() + profile.staging_ngram_hashes.len(),
+                session = profile.current_session,
+                "loaded encrypted style profile"
+            );
+        }
+        profile.db = Some(db);
+        Ok(profile)
     }
 
     /// Creates an in-memory style profile with no disk backing (for tests and headless replay).
@@ -475,26 +474,25 @@ impl LocalStyleProfile {
         })
     }
 
-    /// Serializes promoted entries + salted staging hashes (zero clones), encrypts them with DPAPI,
-    /// and commits the ciphertext blob to `redb`. No-op for [`Self::in_memory`] profiles.
+    /// Encrypts the learned words and, in a record of its own, the pending hashes, and writes both
+    /// at once. No-op for [`Self::in_memory`] profiles.
     pub fn flush(&self) -> Result<(), CoreError> {
         let Some(db) = self.db.as_ref() else {
             self.dirty.store(false, Ordering::Relaxed);
             return Ok(());
         };
 
-        let persisted = PersistedProfileRef {
+        let profile = encrypted(&PersistedProfileRef {
             schema_version: PROFILE_SCHEMA_VERSION,
             current_session: self.current_session,
-            staging_salt: self.staging_salt,
             promoted: &self.promoted,
+        })?;
+        let pending = encrypted(&PersistedPendingRef {
+            current_session: self.current_session,
+            staging_salt: self.staging_salt,
             staging_uni_hashes: &self.staging_uni_hashes,
             staging_ngram_hashes: &self.staging_ngram_hashes,
-        };
-
-        let serialized = bincode::serialize(&persisted)
-            .map_err(|e| StyleProfileError::Serialization(format!("bincode serialize failed: {e}")))?;
-        let encrypted = dpapi::protect(&serialized)?;
+        })?;
 
         let write_txn = db
             .begin_write()
@@ -503,9 +501,11 @@ impl LocalStyleProfile {
             let mut table = write_txn
                 .open_table(PROFILE_TABLE)
                 .map_err(|e| StyleProfileError::Database(format!("open table failed: {e}")))?;
-            table
-                .insert(KEY_PROFILE_BLOB, encrypted.as_slice())
-                .map_err(|e| StyleProfileError::Database(format!("insert blob failed: {e}")))?;
+            for (key, blob) in [(KEY_PROFILE_BLOB, &profile), (KEY_PENDING_BLOB, &pending)] {
+                table
+                    .insert(key, blob.as_slice())
+                    .map_err(|e| StyleProfileError::Database(format!("insert blob failed: {e}")))?;
+            }
         }
         write_txn
             .commit()
@@ -1103,9 +1103,11 @@ impl StyleProfileStore for LocalStyleProfile {
                 let mut table = write_txn
                     .open_table(PROFILE_TABLE)
                     .map_err(|e| StyleProfileError::Database(format!("open table failed: {e}")))?;
-                table
-                    .remove(KEY_PROFILE_BLOB)
-                    .map_err(|e| StyleProfileError::Database(format!("remove blob failed: {e}")))?;
+                for key in [KEY_PROFILE_BLOB, KEY_PENDING_BLOB] {
+                    table.remove(key).map_err(|e| {
+                        StyleProfileError::Database(format!("remove blob failed: {e}"))
+                    })?;
+                }
             }
             write_txn
                 .commit()
@@ -1335,7 +1337,22 @@ fn prune_staging_hashes(map: &mut HashMap<[u8; 16], CompactStagingEntry>, max_le
     }
 }
 
-fn load_persisted_blob(db: &Database) -> Result<Option<PersistedProfile>, CoreError> {
+fn encrypted<T: Serialize>(payload: &T) -> Result<Vec<u8>, CoreError> {
+    let bytes = bincode::serialize(payload)
+        .map_err(|e| StyleProfileError::Serialization(format!("bincode serialize failed: {e}")))?;
+    dpapi::protect(&bytes)
+}
+
+fn decoded<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, CoreError> {
+    bincode::deserialize(bytes).map_err(|e| {
+        StyleProfileError::Serialization(format!("bincode deserialize failed: {e}")).into()
+    })
+}
+
+/// Reads the profile and what is pending beside it; `None` if there is no profile.
+fn load_records(
+    db: &Database,
+) -> Result<Option<(PersistedProfile, Option<PersistedPending>)>, CoreError> {
     let read_txn = db
         .begin_read()
         .map_err(|e| StyleProfileError::Database(format!("begin read failed: {e}")))?;
@@ -1346,38 +1363,46 @@ fn load_persisted_blob(db: &Database) -> Result<Option<PersistedProfile>, CoreEr
             return Err(StyleProfileError::Database(format!("open read table failed: {e}")).into())
         }
     };
-
-    let Some(guard) = table
-        .get(KEY_PROFILE_BLOB)
-        .map_err(|e| StyleProfileError::Database(format!("read blob failed: {e}")))?
-    else {
-        return Ok(None);
+    let record = |key: &str| -> Result<Option<Vec<u8>>, CoreError> {
+        let guard = table
+            .get(key)
+            .map_err(|e| StyleProfileError::Database(format!("read blob failed: {e}")))?;
+        guard.map(|g| dpapi::unprotect(g.value())).transpose()
     };
 
-    let decrypted = dpapi::unprotect(guard.value())?;
-    if decrypted.len() < 4 {
-        return Err(StyleProfileError::Serialization("profile blob too short".into()).into());
-    }
-    let version = u32::from_le_bytes([decrypted[0], decrypted[1], decrypted[2], decrypted[3]]);
+    let Some(bytes) = record(KEY_PROFILE_BLOB)? else {
+        return Ok(None);
+    };
+    let version = bytes
+        .first_chunk::<4>()
+        .map(|b| u32::from_le_bytes(*b))
+        .ok_or_else(|| StyleProfileError::Serialization("profile blob too short".into()))?;
     match version {
         PROFILE_SCHEMA_VERSION => {
-            let persisted: PersistedProfile = bincode::deserialize(&decrypted).map_err(|e| {
-                StyleProfileError::Serialization(format!("bincode v2 deserialize failed: {e}"))
-            })?;
-            Ok(Some(persisted))
+            // Losing what is pending costs a few sessions of learning, not the profile.
+            let pending = record(KEY_PENDING_BLOB)
+                .and_then(|b| b.map(|b| decoded(&b)).transpose())
+                .unwrap_or_else(|err| {
+                    warn!(error = %err, "Pending words could not be read; counting starts again");
+                    None
+                });
+            Ok(Some((decoded(&bytes)?, pending)))
         }
-        LEGACY_PROFILE_SCHEMA_VERSION => {
-            let v1: PersistedProfileV1 = bincode::deserialize(&decrypted).map_err(|e| {
-                StyleProfileError::Serialization(format!("bincode v1 deserialize failed: {e}"))
-            })?;
-            Ok(Some(PersistedProfile {
-                schema_version: PROFILE_SCHEMA_VERSION,
-                current_session: v1.current_session,
-                staging_salt: generate_staging_salt(),
-                promoted: v1.promoted,
-                staging_uni_hashes: HashMap::new(),
-                staging_ngram_hashes: HashMap::new(),
-            }))
+        COMBINED_SCHEMA_VERSION => {
+            let all: CombinedProfile = decoded(&bytes)?;
+            Ok(Some((
+                PersistedProfile {
+                    schema_version: all.schema_version,
+                    current_session: all.current_session,
+                    promoted: all.promoted,
+                },
+                Some(PersistedPending {
+                    current_session: all.current_session,
+                    staging_salt: all.staging_salt,
+                    staging_uni_hashes: all.staging_uni_hashes,
+                    staging_ngram_hashes: all.staging_ngram_hashes,
+                }),
+            )))
         }
         other => Err(CoreError::InvalidFormat(format!(
             "unsupported style profile schema version: {other}"
@@ -1816,43 +1841,149 @@ mod tests {
         }
     }
 
-    #[test]
-    fn legacy_v1_profile_loads_cleanly() {
-        let dir = TempDir::new().expect("tempdir");
-        let db_path = dir.path().join("legacy_v1.redb");
+    const APP: AppCategory = AppCategory::General;
 
-        // Write a genuine v1 DPAPI blob directly into redb
-        {
-            let db = Database::create(&db_path).expect("create db");
-            let mut promoted = PromotedData::default();
-            promoted.unigrams.insert(
-                UnigramKey((AppCategory::General, "merhaba".into())),
-                PromotedEntry {
-                    count: 5,
-                    accepted: 2,
-                    rejected: 0,
-                    last_session: 4,
+    fn record(path: &Path, key: &str) -> Option<Vec<u8>> {
+        let db = Database::create(path).unwrap();
+        let read = db.begin_read().unwrap();
+        let table = read.open_table(PROFILE_TABLE).unwrap();
+        let blob = table.get(key).unwrap().map(|g| g.value().to_vec());
+        blob.map(|b| dpapi::unprotect(&b).unwrap())
+    }
+
+    fn put_record<T: Serialize>(path: &Path, key: &str, payload: &T) {
+        let db = Database::create(path).unwrap();
+        let write = db.begin_write().unwrap();
+        let blob = encrypted(payload).unwrap();
+        write.open_table(PROFILE_TABLE).unwrap().insert(key, blob.as_slice()).unwrap();
+        write.commit().unwrap();
+    }
+
+    fn promoted_word(word: &str) -> PromotedData {
+        let mut data = PromotedData::default();
+        let entry = PromotedEntry { count: 5, accepted: 2, rejected: 0, last_session: 4 };
+        data.unigrams.insert(UnigramKey((APP, word.into())), entry);
+        data
+    }
+
+    #[test]
+    fn the_profile_record_keeps_the_form_of_1_5_0() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("p.redb");
+        // Written by 1.5.0.
+        let old = PersistedProfile {
+            schema_version: 1,
+            current_session: 4,
+            promoted: promoted_word("merhaba"),
+        };
+        put_record(&path, KEY_PROFILE_BLOB, &old);
+
+        let mut profile = LocalStyleProfile::open(&path).unwrap();
+        assert_eq!(profile.current_session(), 5);
+        assert!(profile.is_persisted_word(APP, "merhaba"));
+        profile.record_word(APP, &[], "poyraz");
+        profile.flush().unwrap();
+        drop(profile);
+
+        // 1.5.0 reads these three fields and accepts only version 1. Nothing may follow them.
+        let bytes = record(&path, KEY_PROFILE_BLOB).unwrap();
+        let read: PersistedProfile = bincode::deserialize(&bytes).unwrap();
+        assert_eq!((read.schema_version, read.current_session), (1, 5));
+        assert_eq!(read.promoted.unigrams.len(), 1);
+        assert_eq!(bincode::serialize(&read).unwrap().len(), bytes.len());
+        assert!(record(&path, KEY_PENDING_BLOB).is_some());
+
+        // Back in this version, what was pending goes on.
+        let profile = LocalStyleProfile::open(&path).unwrap();
+        assert_eq!(profile.staging_uni_hashes.len(), 1);
+    }
+
+    #[test]
+    fn a_combined_record_of_an_unreleased_build_is_split() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("p.redb");
+        let salt = [7; 16];
+        let mut seen = CompactStagingEntry::default();
+        seen.record(8);
+        let combined = CombinedProfile {
+            schema_version: COMBINED_SCHEMA_VERSION,
+            current_session: 9,
+            staging_salt: salt,
+            promoted: promoted_word("merhaba"),
+            staging_uni_hashes: HashMap::from([(hash_unigram(&salt, APP, "poyraz"), seen)]),
+            staging_ngram_hashes: HashMap::new(),
+        };
+        put_record(&path, KEY_PROFILE_BLOB, &combined);
+
+        LocalStyleProfile::open(&path).unwrap().flush_if_dirty().unwrap();
+        assert_eq!(record(&path, KEY_PROFILE_BLOB).unwrap()[..4], [1, 0, 0, 0]);
+        let mut profile = LocalStyleProfile::open(&path).unwrap();
+        assert!(profile.is_persisted_word(APP, "merhaba"));
+        profile.record_word(APP, &[], "poyraz");
+        profile.start_new_session();
+        profile.record_word(APP, &[], "poyraz");
+        assert!(profile.is_persisted_word(APP, "poyraz"), "the session before counts");
+    }
+
+    #[test]
+    fn forgetting_and_resetting_clean_both_records() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("p.redb");
+        let pending = |path: &Path| -> PersistedPending {
+            bincode::deserialize(&record(path, KEY_PENDING_BLOB).unwrap()).unwrap()
+        };
+        let mut profile = LocalStyleProfile::open(&path).unwrap();
+        profile.record_word(APP, &["bugün".into()], "poyraz");
+        profile.flush().unwrap();
+        drop(profile);
+        assert_eq!(pending(&path).staging_uni_hashes.len(), 1);
+
+        let mut profile = LocalStyleProfile::open(&path).unwrap();
+        assert!(profile.forget_word("poyraz"));
+        profile.flush_if_dirty().unwrap();
+        drop(profile);
+        let left = pending(&path);
+        assert!(left.staging_uni_hashes.is_empty() && left.staging_ngram_hashes.is_empty());
+
+        let mut profile = LocalStyleProfile::open(&path).unwrap();
+        profile.record_word(APP, &[], "poyraz");
+        profile.flush().unwrap();
+        profile.reset().unwrap();
+        drop(profile);
+        assert_eq!(record(&path, KEY_PROFILE_BLOB), None);
+        assert_eq!(record(&path, KEY_PENDING_BLOB), None);
+    }
+
+    #[test]
+    fn pending_words_do_not_survive_a_reset_done_in_an_older_version() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("p.redb");
+        let seen_in_session = |session: u64| {
+            put_record(
+                &path,
+                KEY_PENDING_BLOB,
+                &PersistedPending {
+                    current_session: session,
+                    staging_salt: [7; 16],
+                    staging_uni_hashes: HashMap::from([([1; 16], CompactStagingEntry::default())]),
+                    staging_ngram_hashes: HashMap::new(),
                 },
             );
-            let v1 = PersistedProfileV1 {
-                schema_version: LEGACY_PROFILE_SCHEMA_VERSION,
-                current_session: 4,
-                promoted,
-            };
-            let bytes = bincode::serialize(&v1).expect("serialize v1");
-            let enc = dpapi::protect(&bytes).expect("protect v1");
-            let wt = db.begin_write().expect("begin write");
-            {
-                let mut t = wt.open_table(PROFILE_TABLE).expect("open table");
-                t.insert(KEY_PROFILE_BLOB, enc.as_slice()).expect("insert");
-            }
-            wt.commit().expect("commit");
-        }
-
-        let loaded = LocalStyleProfile::open(&db_path).expect("open legacy v1");
-        assert_eq!(loaded.current_session(), 5);
-        assert!(loaded.is_persisted_word(AppCategory::General, "merhaba"));
-        assert!(loaded.score_boost(AppCategory::General, &[], "merhaba") > 0.0);
+        };
+        // 1.5.0 deletes only the record it knows.
+        seen_in_session(9);
+        assert!(LocalStyleProfile::open(&path).unwrap().staging_uni_hashes.is_empty());
+        // Then it starts counting from one again.
+        let fresh = PersistedProfile {
+            schema_version: 1,
+            current_session: 1,
+            promoted: promoted_word("merhaba"),
+        };
+        put_record(&path, KEY_PROFILE_BLOB, &fresh);
+        seen_in_session(9);
+        let profile = LocalStyleProfile::open(&path).unwrap();
+        assert!(profile.staging_uni_hashes.is_empty());
+        assert!(profile.is_persisted_word(APP, "merhaba"));
     }
 
     #[test]
