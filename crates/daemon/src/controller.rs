@@ -3905,4 +3905,29 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn no_part_of_a_password_or_an_address_reaches_the_style_profile() {
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "Zumrut2026! ayse.yilmaz@ornek.com zumrut#2026\n");
+        finished_while_typing(&mut ctrl, "şifrem:ZumrutKale ");
+        assert_eq!(ctrl.style().recorded_words, []);
+
+        // Nor as the word before another one, typed or accepted.
+        finished_while_typing(&mut ctrl, "bana ayse@ornek.com yaz merh");
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
+        let words = |list: &[(AppCategory, Vec<String>, String)]| -> Vec<(String, String)> {
+            list.iter().map(|(_, prev, word)| (prev.join(" "), word.clone())).collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(words(&ctrl.style().recorded_words), [pair("", "bana"), pair("", "yaz")]);
+        finished_while_typing(&mut ctrl, " ");
+        assert_eq!(words(&ctrl.style().accepted), [pair("yaz", "merhaba")]);
+
+        // Everyday marks do not stop learning.
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "dün geldim, (yarın) evet/hayır ");
+        let learned: Vec<_> = ctrl.style().recorded_words.iter().map(|w| w.2.as_str()).collect();
+        assert_eq!(learned, ["dün", "geldim", "yarın", "evet", "hayır"]);
+    }
 }

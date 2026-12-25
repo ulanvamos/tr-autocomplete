@@ -18,17 +18,39 @@ pub enum Stored {
     Plain(Vec<u8>),
 }
 
+/// Why a file that exists gave no contents.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// It could not be opened, for example because another program holds it. It may be fine.
+    Unreadable(String),
+    /// It was read but cannot be decrypted.
+    Damaged(String),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Unreadable(why) | Self::Damaged(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl From<ReadError> for String {
+    fn from(err: ReadError) -> Self {
+        err.to_string()
+    }
+}
+
 /// Reads `path`, decrypting it when it carries the encryption marker. `Ok(None)` if missing.
-pub fn read(path: &Path) -> Result<Option<Stored>, String> {
+pub fn read(path: &Path) -> Result<Option<Stored>, ReadError> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("Dosya okunamadı: {e}")),
+        Err(e) => return Err(ReadError::Unreadable(format!("Dosya okunamadı: {e}"))),
     };
     match bytes.strip_prefix(MAGIC) {
         Some(cipher) => style_profile::unprotect(cipher)
             .map(|p| Some(Stored::Encrypted(p)))
-            .map_err(|e| format!("Şifreli dosya çözülemedi: {e}")),
+            .map_err(|e| ReadError::Damaged(format!("Şifreli dosya çözülemedi: {e}"))),
         None => Ok(Some(Stored::Plain(bytes))),
     }
 }

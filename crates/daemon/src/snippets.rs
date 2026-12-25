@@ -37,7 +37,7 @@ impl SnippetStore {
             Ok(Some(Stored::Encrypted(bytes) | Stored::Plain(bytes))) => {
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())
             }
-            Err(e) => Err(e),
+            Err(e) => Err(e.to_string()),
         };
         let items = loaded.unwrap_or_else(|err| {
             warn!(error = %err, "Text shortcuts could not be loaded");
