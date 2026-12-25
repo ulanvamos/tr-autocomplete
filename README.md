@@ -110,7 +110,7 @@ Kurmadan kullanmak için `TRFlow-v<sürüm>-win64.zip` paketini yazılabilir bir
 - Kendi bilgisayarınızdaki herhangi bir `.gguf` modelini (LLM veya RAG) Modeller bölümündeki **Dosyadan seç** düğmesiyle doğrudan seçebilirsiniz.
 - Yerel model yerine kendi API anahtarınızı kullanabilirsiniz (**Ayarlar → Kendi API'm**): Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok ve Ollama, LM Studio gibi OpenAI uyumlu her adres. Anahtar şifreli saklanır; tamamlanan cümle seçtiğiniz servise gönderilir.
 - **Hafıza** bölümünde TR Flow'un kaydettiği her şeyi (notlar, hatırlanan cümleler, öğrenilen kelimeler) okuyabilirsiniz; not ve cümleler tek tek silinebilir.
-- **Kısayollar:** Hafıza bölümünde `adres` adıyla bir metin kaydedin, herhangi bir yerde `;adres` yazınca önerilir.
+- **Kısayollar:** Kısayollar bölümünde `adres` adıyla bir metin kaydedin, herhangi bir yerde `;adres` yazınca önerilir.
 - **Uygulamaya göre kapatma:** Ayarlar bölümünden veya sistem tepsisi menüsünden TR Flow'u tek bir uygulamada susturabilirsiniz.
 - Yerel yapay zekâ yeni kurulumda kapalıdır ve kendiliğinden bir şey indirilmez. Bir modeli tek tıkla kurduğunuzda yerel AI motoru (`llama-server`) da **onunla birlikte iner**: ekran kartı varsa Vulkan (~37 MB), yoksa CPU sürümü (~24 MB). llama.cpp'nin resmî GitHub sürümünden indirilir, SHA-256 ile doğrulanır ve uygulama yeniden başlatılmadan devreye girer.
 - NVIDIA kartlarda biraz daha düşük gecikme için CUDA derlemesini `./artifacts/llm/llama/` klasörüne kendiniz de koyabilirsiniz; klasörde `llama-server.exe` varsa otomatik kurulum yapılmaz.
