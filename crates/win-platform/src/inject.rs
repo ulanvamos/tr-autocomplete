@@ -6,6 +6,8 @@ use std::thread;
 use std::time::Duration;
 
 use core_types::CoreError;
+
+use crate::uia::foreground_hwnd_isize;
 use windows::core::w;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
@@ -102,10 +104,19 @@ fn dispatch_inputs(inputs: &[INPUT]) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Dispatches one batch per keystroke, [`KEY_GAP`] apart.
-fn dispatch_paced(keystrokes: impl Iterator<Item = Vec<INPUT>>) -> Result<(), CoreError> {
+/// Dispatches one batch per keystroke, [`KEY_GAP`] apart. Stops with an error once another window
+/// comes to the front: the rest was not meant for it.
+fn dispatch_paced(
+    keystrokes: impl Iterator<Item = Vec<INPUT>>,
+    front_window: impl Fn() -> isize,
+    mut send: impl FnMut(&[INPUT]) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let target = front_window();
     for inputs in keystrokes {
-        dispatch_inputs(&inputs)?;
+        if front_window() != target {
+            return Err(CoreError::Platform("another window came to the front while typing".into()));
+        }
+        send(&inputs)?;
         thread::sleep(KEY_GAP);
     }
     Ok(())
@@ -119,13 +130,13 @@ fn keystrokes(text: &str) -> impl Iterator<Item = Vec<INPUT>> + '_ {
 /// Injects `text` at the current caret via `KEYEVENTF_UNICODE` UTF-16 pairs tagged with
 /// [`OUR_MAGIC_TAG`].
 pub fn inject_append(text: &str) -> Result<(), CoreError> {
-    dispatch_paced(keystrokes(text))
+    inject_replace(0, text)
 }
 
 /// Performs a minimal-diff replacement: sends `backspaces` × `VK_BACK`, then `replacement`.
 pub fn inject_replace(backspaces: usize, replacement: &str) -> Result<(), CoreError> {
-    dispatch_paced((0..backspaces).map(|_| build_backspace_inputs(1)))?;
-    inject_append(replacement)
+    let deletions = (0..backspaces).map(|_| build_backspace_inputs(1));
+    dispatch_paced(deletions.chain(keystrokes(replacement)), foreground_hwnd_isize, dispatch_inputs)
 }
 
 /// Checks `HKCU\Software\Microsoft\Input\Settings\EnableHwkbTextPrediction`.
@@ -198,6 +209,18 @@ mod tests {
     fn text_goes_out_one_character_at_a_time() {
         let sizes: Vec<usize> = keystrokes("aş😀").map(|k| k.len()).collect();
         assert_eq!(sizes, [2, 2, 4]);
+    }
+
+    #[test]
+    fn typing_stops_when_another_window_comes_to_the_front() {
+        let sent = std::cell::Cell::new(0);
+        let front = || if sent.get() < 2 { 1 } else { 2 };
+        let count = |_: &[INPUT]| {
+            sent.set(sent.get() + 1);
+            Ok(())
+        };
+        assert!(dispatch_paced(keystrokes("abcd"), front, count).is_err());
+        assert_eq!(sent.get(), 2);
     }
 
     #[test]

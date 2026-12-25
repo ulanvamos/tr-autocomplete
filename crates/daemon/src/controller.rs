@@ -1128,11 +1128,12 @@ where
                         .map(|m| m.is_chromium_or_electron)
                         .unwrap_or(self.last_caret.is_chromium_or_electron);
 
-                    self.platform.inject_replace(
+                    let typed = self.platform.inject_replace(
                         edit.undo_backspaces(),
                         edit.restore_text(),
                         is_electron,
-                    )?;
+                    );
+                    self.forget_if_cut_short(typed)?;
 
                     if let Some(meta) = meta {
                         self.style.record_rejected(
@@ -1866,6 +1867,17 @@ where
         }
     }
 
+    /// After typing that stopped partway nobody knows what the text looks like, so nothing is
+    /// suggested or undone until the next word.
+    fn forget_if_cut_short(&mut self, typed: Result<(), CoreError>) -> Result<(), CoreError> {
+        if typed.is_err() {
+            self.last_accepted_meta = None;
+            self.input_state.mark_desync();
+            self.clear_and_hide()?;
+        }
+        typed
+    }
+
     fn accept_suggestion(
         &mut self,
         suggestion: Suggestion,
@@ -1882,7 +1894,8 @@ where
 
         match &suggestion {
             Suggestion::AppendSuffix { suffix, .. } => {
-                self.platform.inject_append(suffix)?;
+                let typed = self.platform.inject_append(suffix);
+                self.forget_if_cut_short(typed)?;
                 let edit = AcceptedEdit {
                     previous_text: String::new(),
                     inserted_text: suffix.clone(),
@@ -1897,11 +1910,12 @@ where
                 ..
             } => {
                 let previous_text = self.extract_trailing_graphemes(*backspaces);
-                self.platform.inject_replace(
+                let typed = self.platform.inject_replace(
                     *backspaces,
                     replacement,
                     caret.is_chromium_or_electron,
-                )?;
+                );
+                self.forget_if_cut_short(typed)?;
                 let edit = AcceptedEdit {
                     previous_text,
                     inserted_text: replacement.clone(),
@@ -2154,6 +2168,7 @@ mod tests {
         focus: FocusState,
         caret: CaretContext,
         injections: Vec<InjectionCall>,
+        cut_short: bool,
         hwkb_enabled: bool,
     }
 
@@ -2186,6 +2201,7 @@ mod tests {
                     is_chromium_or_electron: false,
                 },
                 injections: Vec::new(),
+                cut_short: false,
                 hwkb_enabled: false,
             }
         }
@@ -2205,6 +2221,9 @@ mod tests {
         }
 
         fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
+            if self.cut_short {
+                return Err(CoreError::Platform("cut short".into()));
+            }
             self.injections.push(InjectionCall::Append(text.to_string()));
             Ok(())
         }
@@ -2627,6 +2646,18 @@ mod tests {
         assert!(ctrl.style().recorded_words.is_empty(), "\"erhaba\" must not be learned");
         type_text(&mut ctrl, "merh", 40);
         assert_eq!(ctrl.active_suggestion().unwrap().display_text(), "aba");
+    }
+
+    #[test]
+    fn typing_cut_short_is_neither_learned_nor_built_upon() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.platform_mut().cut_short = true;
+        assert!(ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).is_err());
+        assert!(ctrl.active_suggestion().is_none());
+        assert!(ctrl.input_state().is_desynced());
+        assert!(!ctrl.is_tab_swallow_armed());
+        assert!(ctrl.style().accepted.is_empty());
     }
 
     fn arrow(ctrl: &mut TestController, up: bool, ts: u64) -> ActionOutcome {
