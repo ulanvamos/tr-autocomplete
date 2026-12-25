@@ -245,6 +245,80 @@ impl AcceptKey {
     }
 }
 
+/// The key that opens the list of alternatives and goes up in it. While the list is open the arrows
+/// work too, whichever key opened it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListOpenKey {
+    /// Unmodified `↑`.
+    #[default]
+    Up,
+    /// Any key that could also accept a suggestion.
+    Other(AcceptKey),
+}
+
+impl ListOpenKey {
+    const UP: u32 = u32::MAX;
+
+    #[must_use]
+    pub fn code(self) -> u32 {
+        match self {
+            Self::Up => Self::UP,
+            Self::Other(key) => key.code(),
+        }
+    }
+
+    #[must_use]
+    pub const fn from_code(code: u32) -> Self {
+        if code == Self::UP { Self::Up } else { Self::Other(AcceptKey::from_code(code)) }
+    }
+
+    #[must_use]
+    pub fn id(self) -> String {
+        match self {
+            Self::Up => "up".into(),
+            Self::Other(key) => key.id(),
+        }
+    }
+
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "up" => Some(Self::Up),
+            // Two keys at once are only offered for accepting.
+            "tab-or-right" => None,
+            _ => AcceptKey::from_id(id).map(Self::Other),
+        }
+    }
+
+    #[must_use]
+    pub fn badge_label(self) -> String {
+        match self {
+            Self::Up => "↑".into(),
+            Self::Other(key) => key.badge_label(),
+        }
+    }
+
+    /// Whether `accept` is or includes the same key, so that one of the two would never work.
+    #[must_use]
+    pub fn clashes_with(self, accept: AcceptKey) -> bool {
+        match self {
+            Self::Up => false,
+            Self::Other(key) => {
+                key == accept
+                    || (accept == AcceptKey::TabOrRight
+                        && matches!(key, AcceptKey::Tab | AcceptKey::Right))
+            }
+        }
+    }
+
+    fn matches(self, vk_code: u32, modifiers: &ModifierState) -> bool {
+        match self {
+            Self::Up => vk_code == u32::from(VK_UP.0) && modifiers.to_modifiers() == Modifiers::default(),
+            Self::Other(key) => should_swallow_accept(vk_code, true, modifiers, true, key),
+        }
+    }
+}
+
 /// Pure keyboard-event metadata used for unit-testing hook filtering decisions without
 /// installing a live Windows hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,11 +410,23 @@ impl ListKey {
 
 /// The list key to swallow for this key press, given the shared `LIST_KEYS_*` state.
 #[inline]
-pub fn list_key(vk_code: u32, is_key_down: bool, modifiers: &ModifierState, state: u8) -> Option<ListKey> {
-    if !is_key_down || !matches!(state, LIST_KEYS_READY | LIST_KEYS_OPEN) || modifiers.to_modifiers() != Modifiers::default() {
+pub fn list_key(
+    vk_code: u32,
+    is_key_down: bool,
+    modifiers: &ModifierState,
+    state: u8,
+    open_key: ListOpenKey,
+) -> Option<ListKey> {
+    if !is_key_down || !matches!(state, LIST_KEYS_READY | LIST_KEYS_OPEN) {
         return None;
     }
-    ListKey::from_vk(vk_code).filter(|k| *k == ListKey::Up || state == LIST_KEYS_OPEN)
+    if open_key.matches(vk_code, modifiers) {
+        return Some(ListKey::Up);
+    }
+    if state != LIST_KEYS_OPEN || modifiers.to_modifiers() != Modifiers::default() {
+        return None;
+    }
+    ListKey::from_vk(vk_code)
 }
 
 /// Whether to swallow this key-up because its key-down was swallowed. `swallowed` holds one bit per
@@ -418,6 +504,10 @@ struct HookSharedState {
     /// `LIST_KEYS_*`: whether the arrows and `Esc` belong to the list of alternatives.
     list_keys: Arc<AtomicU8>,
     swallowed_list_keys: AtomicU8,
+    /// [`ListOpenKey::code`] of the key that opens the list.
+    list_open_key: Arc<AtomicU32>,
+    /// That key while it is held, if it is not an arrow.
+    swallowed_open_vk: AtomicU32,
     is_menu_open: Arc<AtomicBool>,
     caret_location_seq: Arc<AtomicU64>,
     modifier_bits: AtomicU16,
@@ -592,6 +682,7 @@ impl HookThread {
         tab_swallow_ready: Arc<AtomicBool>,
         accept_key_mode: Arc<AtomicU32>,
         list_keys: Arc<AtomicU8>,
+        list_open_key: Arc<AtomicU32>,
         is_menu_open: Arc<AtomicBool>,
         caret_location_seq: Arc<AtomicU64>,
         focus_notifier: FocusNotifier,
@@ -612,6 +703,8 @@ impl HookThread {
             swallowed_accept_vk: AtomicU32::new(0),
             list_keys,
             swallowed_list_keys: AtomicU8::new(0),
+            list_open_key,
+            swallowed_open_vk: AtomicU32::new(0),
             is_menu_open,
             caret_location_seq,
             modifier_bits: AtomicU16::new(initial_bits),
@@ -815,6 +908,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 let timestamp_ms = monotonic_now_ms();
 
                 if consume_swallowed_accept_keyup(&state.swallowed_accept_vk, kb.vkCode, is_key_up)
+                    || consume_swallowed_accept_keyup(&state.swallowed_open_vk, kb.vkCode, is_key_up)
                 {
                     return LRESULT(1);
                 }
@@ -823,8 +917,14 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 }
 
                 let list_state = state.list_keys.load(Ordering::Acquire);
-                if let Some(key) = list_key(kb.vkCode, is_key_down, &modifiers, list_state) {
-                    state.swallowed_list_keys.fetch_or(key as u8, Ordering::AcqRel);
+                let open_key = ListOpenKey::from_code(state.list_open_key.load(Ordering::Acquire));
+                if let Some(key) = list_key(kb.vkCode, is_key_down, &modifiers, list_state, open_key) {
+                    match ListKey::from_vk(kb.vkCode) {
+                        Some(k) => {
+                            state.swallowed_list_keys.fetch_or(k as u8, Ordering::AcqRel);
+                        }
+                        None => state.swallowed_open_vk.store(kb.vkCode, Ordering::Release),
+                    }
                     if key == ListKey::Escape {
                         state.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
                         let _ = state.tx.try_send(RawHookEvent::KeyDown {
@@ -844,7 +944,8 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     }
                     return LRESULT(1);
                 }
-                if is_key_down {
+                // A modifier alone changes nothing, and it may belong to the key that opens the list.
+                if is_key_down && !crate::is_modifier_vk(kb.vkCode as u16) {
                     // Whatever this key does, the alternatives may no longer fit. The daemon arms
                     // the list keys again if they do.
                     state.list_keys.store(LIST_KEYS_OFF, Ordering::Release);
@@ -1005,23 +1106,49 @@ mod tests {
         let none = ModifierState::default();
         let (up, down, esc) = (u32::from(VK_UP.0), u32::from(VK_DOWN.0), u32::from(VK_ESCAPE.0));
         for vk in [up, down, esc] {
-            assert_eq!(list_key(vk, true, &none, LIST_KEYS_OFF), None);
+            assert_eq!(list_key(vk, true, &none, LIST_KEYS_OFF, ListOpenKey::Up), None);
         }
-        assert_eq!(list_key(up, true, &none, LIST_KEYS_READY), Some(ListKey::Up));
-        assert_eq!(list_key(down, true, &none, LIST_KEYS_READY), None);
-        assert_eq!(list_key(esc, true, &none, LIST_KEYS_READY), None);
-        assert_eq!(list_key(down, true, &none, LIST_KEYS_OPEN), Some(ListKey::Down));
-        assert_eq!(list_key(esc, true, &none, LIST_KEYS_OPEN), Some(ListKey::Escape));
-        assert_eq!(list_key(0x41, true, &none, LIST_KEYS_OPEN), None);
-        assert_eq!(list_key(up, false, &none, LIST_KEYS_OPEN), None);
+        assert_eq!(list_key(up, true, &none, LIST_KEYS_READY, ListOpenKey::Up), Some(ListKey::Up));
+        assert_eq!(list_key(down, true, &none, LIST_KEYS_READY, ListOpenKey::Up), None);
+        assert_eq!(list_key(esc, true, &none, LIST_KEYS_READY, ListOpenKey::Up), None);
+        assert_eq!(list_key(down, true, &none, LIST_KEYS_OPEN, ListOpenKey::Up), Some(ListKey::Down));
+        assert_eq!(list_key(esc, true, &none, LIST_KEYS_OPEN, ListOpenKey::Up), Some(ListKey::Escape));
+        assert_eq!(list_key(0x41, true, &none, LIST_KEYS_OPEN, ListOpenKey::Up), None);
+        assert_eq!(list_key(up, false, &none, LIST_KEYS_OPEN, ListOpenKey::Up), None);
         for modified in [
             ModifierState { lshift: true, ..none },
             ModifierState { lctrl: true, ..none },
             ModifierState { lalt: true, ..none },
             ModifierState { lwin: true, ..none },
         ] {
-            assert_eq!(list_key(up, true, &modified, LIST_KEYS_OPEN), None);
+            assert_eq!(list_key(up, true, &modified, LIST_KEYS_OPEN, ListOpenKey::Up), None);
         }
+    }
+
+    #[test]
+    fn another_key_can_open_the_list_and_then_the_arrow_stays_with_the_application() {
+        let f8 = ListOpenKey::from_id("119").unwrap();
+        let ctrl_down = ListOpenKey::from_id("ctrl+75").unwrap();
+        let none = ModifierState::default();
+        let ctrl = ModifierState { lctrl: true, ..none };
+        let (up, down) = (u32::from(VK_UP.0), u32::from(VK_DOWN.0));
+        assert_eq!(list_key(0x77, true, &none, LIST_KEYS_READY, f8), Some(ListKey::Up));
+        assert_eq!(list_key(0x77, true, &none, LIST_KEYS_OFF, f8), None);
+        assert_eq!(list_key(up, true, &none, LIST_KEYS_READY, f8), None);
+        assert_eq!(list_key(up, true, &none, LIST_KEYS_OPEN, f8), Some(ListKey::Up));
+        assert_eq!(list_key(down, true, &none, LIST_KEYS_OPEN, f8), Some(ListKey::Down));
+        assert_eq!(list_key(75, true, &ctrl, LIST_KEYS_READY, ctrl_down), Some(ListKey::Up));
+        assert_eq!(list_key(75, true, &none, LIST_KEYS_READY, ctrl_down), None);
+
+        for key in [ListOpenKey::Up, f8, ctrl_down] {
+            assert_eq!(ListOpenKey::from_code(key.code()), key);
+            assert_eq!(ListOpenKey::from_id(&key.id()), Some(key));
+        }
+        assert_eq!((ListOpenKey::Up.badge_label(), f8.badge_label()), ("↑".into(), "F8".into()));
+        assert_eq!(ListOpenKey::from_id("tab-or-right"), None);
+        let tab = ListOpenKey::from_id("tab").unwrap();
+        assert!(tab.clashes_with(AcceptKey::Tab) && tab.clashes_with(AcceptKey::TabOrRight));
+        assert!(!tab.clashes_with(AcceptKey::Right) && !ListOpenKey::Up.clashes_with(AcceptKey::Right));
     }
 
     #[test]

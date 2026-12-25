@@ -30,7 +30,7 @@ use semantic_llm::{
 use style_profile::LocalStyleProfile;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use win_platform::{AcceptKey, WinPlatformAdapter};
+use win_platform::{AcceptKey, ListOpenKey, WinPlatformAdapter};
 
 use crate::apps::{AppInfo, RecentApps};
 use crate::snippets::SnippetStore;
@@ -234,6 +234,14 @@ pub struct CliArgs {
     /// Delete the user's data too, with `--finish-uninstall`.
     #[arg(long, hide = true)]
     pub with_data: bool,
+}
+
+/// Goes back to `↑` for the list of alternatives if its key was just chosen for accepting.
+fn free_accept_key(platform: &WinPlatformAdapter, settings: &mut UserSettings, accept: AcceptKey) {
+    if ListOpenKey::from_id(&settings.list_key).is_some_and(|k| k.clashes_with(accept)) {
+        settings.list_key = ListOpenKey::Up.id();
+        platform.set_list_open_key(ListOpenKey::Up);
+    }
 }
 
 fn semantic_mode_key(mode: SemanticMode) -> &'static str {
@@ -678,6 +686,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let platform = WinPlatformAdapter::new()
         .map_err(|e| format!("Win32 platform adaptörü başlatılamadı: {e}"))?;
     platform.set_accept_key(active_accept_key);
+    let list_key = ListOpenKey::from_id(&user_settings.list_key)
+        .filter(|k| !k.clashes_with(active_accept_key))
+        .unwrap_or_default();
+    user_settings.list_key = list_key.id();
+    platform.set_list_open_key(list_key);
     let tab_swallow_flag = platform.tab_swallow_flag();
     let list_keys_flag = platform.list_keys_flag();
 
@@ -935,6 +948,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             metrics: m.snapshot(),
             chain_suggestions: ctrl.config().chain_suggestions,
             show_alternatives: ctrl.config().show_alternatives,
+            list_key_id: settings.list_key.clone(),
+            list_key_badge: ListOpenKey::from_id(&settings.list_key).unwrap_or_default().badge_label(),
             usage: extras.usage.clone(),
             update: extras.update.clone(),
             cloud: extras.cloud.clone(),
@@ -1078,6 +1093,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                 TrayCommand::CycleAcceptKey => {
                     active_accept_key = active_accept_key.next();
                     user_settings.accept_key = active_accept_key.id();
+                    free_accept_key(controller.platform(), &mut user_settings, active_accept_key);
                     persist_settings(&user_settings);
                     controller.platform().set_accept_key(active_accept_key);
                     controller
@@ -1151,6 +1167,15 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         user_settings.show_alternatives = enabled;
                         persist_settings(&user_settings);
                     }
+                    DashboardCommand::SetListKey(id) => {
+                        if let Some(key) =
+                            ListOpenKey::from_id(&id).filter(|k| !k.clashes_with(active_accept_key))
+                        {
+                            user_settings.list_key = key.id();
+                            persist_settings(&user_settings);
+                            controller.platform().set_list_open_key(key);
+                        }
+                    }
                     DashboardCommand::SetSettleDelayMs(ms) => {
                         controller.set_settle_delay_ms(ms);
                         user_settings.settle_delay_ms = ms;
@@ -1160,6 +1185,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if let Some(key) = AcceptKey::from_id(&id) {
                             active_accept_key = key;
                             user_settings.accept_key = key.id();
+                            free_accept_key(controller.platform(), &mut user_settings, key);
                             persist_settings(&user_settings);
                             controller.platform().set_accept_key(active_accept_key);
                             controller

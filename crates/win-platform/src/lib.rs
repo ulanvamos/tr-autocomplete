@@ -24,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 pub use dead_key::{compose_dead_key, DeadKeyDecoder, DeadKeyOutcome, ModifierState};
 pub use hook::{
     consume_swallowed_accept_keyup, monotonic_now_ms, should_ignore_keyboard_event,
-    should_swallow_accept, should_swallow_tab, AcceptKey, RawKeyInput,
+    should_swallow_accept, should_swallow_tab, AcceptKey, ListOpenKey, RawKeyInput,
 };
 pub use inject::{is_hwkb_text_prediction_enabled, OUR_MAGIC_TAG};
 pub use mock::{InjectedOp, MockPlatformAdapter};
@@ -45,6 +45,7 @@ pub struct WinPlatformAdapter {
     tab_swallow_ready: Arc<AtomicBool>,
     accept_key_mode: Arc<AtomicU32>,
     list_keys: Arc<AtomicU8>,
+    list_open_key: Arc<AtomicU32>,
     is_menu_open: Arc<AtomicBool>,
     caret_location_seq: Arc<AtomicU64>,
     decoder: DeadKeyDecoder,
@@ -57,6 +58,7 @@ impl WinPlatformAdapter {
         let tab_swallow_ready = Arc::new(AtomicBool::new(false));
         let accept_key_mode = Arc::new(AtomicU32::new(AcceptKey::default().code()));
         let list_keys = Arc::new(AtomicU8::new(core_types::LIST_KEYS_OFF));
+        let list_open_key = Arc::new(AtomicU32::new(ListOpenKey::default().code()));
         let is_menu_open = Arc::new(AtomicBool::new(false));
         let caret_location_seq = Arc::new(AtomicU64::new(0));
 
@@ -66,6 +68,7 @@ impl WinPlatformAdapter {
             Arc::clone(&tab_swallow_ready),
             Arc::clone(&accept_key_mode),
             Arc::clone(&list_keys),
+            Arc::clone(&list_open_key),
             Arc::clone(&is_menu_open),
             Arc::clone(&caret_location_seq),
             focus_notifier,
@@ -77,6 +80,7 @@ impl WinPlatformAdapter {
             tab_swallow_ready,
             accept_key_mode,
             list_keys,
+            list_open_key,
             is_menu_open,
             caret_location_seq,
             decoder: DeadKeyDecoder::new(),
@@ -103,6 +107,11 @@ impl WinPlatformAdapter {
     /// Updates the active accept-key shortcut live without restarting the keyboard hook.
     pub fn set_accept_key(&self, key: AcceptKey) {
         self.accept_key_mode.store(key.code(), Ordering::Release);
+    }
+
+    /// Updates the key that opens the list of alternatives, without restarting the hook.
+    pub fn set_list_open_key(&self, key: ListOpenKey) {
+        self.list_open_key.store(key.code(), Ordering::Release);
     }
 
     /// Returns the currently configured accept-key shortcut.
@@ -283,7 +292,7 @@ fn emit_decoded_text_actions(
 }
 
 #[inline]
-fn is_modifier_vk(vk: u16) -> bool {
+pub(crate) fn is_modifier_vk(vk: u16) -> bool {
     matches!(
         vk,
         x if x == VK_SHIFT.0

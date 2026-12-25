@@ -215,10 +215,21 @@
     .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .models-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
     .models-top h1 { font-size: 50px; letter-spacing: -1.8px; }
-    .what { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 36px; padding: 6px 0 14px; border-bottom: 1.5px solid var(--line); }
-    .what p { color: var(--soft); }
-    #own-key-note:empty { display: none; }
-    .what b { display: block; margin-bottom: 2px; color: var(--ink); font: 600 19px/1.35 var(--display); }
+    #models-simple { display: grid; gap: 22px; }
+    #models-pro { display: none; gap: 12px; }
+    #tab-models.pro #models-simple { display: none; }
+    #tab-models.pro #models-pro { display: grid; }
+    .lead-in { max-width: 62ch; font-size: 19px; }
+    .choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+    .choice { display: flex; flex-direction: column; gap: 10px; padding: 26px 28px; border-radius: 20px; background: var(--card); box-shadow: inset 0 0 0 2px transparent; }
+    .choice.on { box-shadow: inset 0 0 0 2.5px var(--ink); }
+    .choice h2 { font-size: 34px; letter-spacing: -1px; }
+    .choice p { font-size: 17px; }
+    .choice .license { color: var(--soft); font-size: 14px; }
+    .choice-end { display: flex; align-items: center; min-height: 44px; margin-top: auto; padding-top: 8px; }
+    .choice .tag, .choice.on .btn-primary { display: none; }
+    .choice.on .tag { display: inline-flex; }
+    #own-key-note:empty, #own-list-note:empty, #strong-name:empty, #simple-note:empty { display: none; }
     .quant-code { margin-left: 8px; color: var(--soft); font-size: 13px; }
     .family { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 4px 48px; padding: 18px 0; border-bottom: 1.5px solid var(--line); }
     .family h2 { font-size: 27px; }
@@ -338,7 +349,7 @@
       header { flex-wrap: wrap; }
       .nav { order: 3; width: 100%; overflow-x: auto; scrollbar-width: none; }
       .view { overflow-y: auto; }
-      #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .what, .family, .foot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+      #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .choices, .family, .foot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
       #tab-notes > .col { min-height: 420px; }
       .see { display: none; }
       .models-top { flex-direction: column; align-items: flex-start; }
@@ -467,14 +478,31 @@
     <section id="tab-models" class="view">
       <div class="models-top">
         <h1 id="models-title">Modeller</h1>
-        <button id="btn-models-scan" class="btn-primary">Bana uygununu bul</button>
+        <div class="pick" id="models-view" role="group" aria-label="Görünüm">
+          <button data-view="simple">Basit</button>
+          <button data-view="pro">Meraklısına</button>
+        </div>
       </div>
-      <div class="what">
-        <p><b>Model ne işe yarar?</b> Yazdığın cümleyi okuyup sıradaki kelimeyi tahmin eden parçadır.</p>
-        <p><b>Kurmam gerekir mi?</b> Hayır. TR Flow’un içindeki hafif motor zaten çalışıyor ve çoğu kişiye yeter. Aşağıdakiler isteğe bağlı: biraz daha iyi tahmin eder, karşılığında yer kaplar ve bilgisayarı daha çok yorar.</p>
-        <p><b>Hangisini seçeyim?</b> “Bana uygununu bul” düğmesine bas, bilgisayarına bakıp söylesin. Hepsi bu bilgisayarda çalışır, yazdıkların dışarı gönderilmez.</p>
+      <div id="models-simple">
+        <p class="lead-in">Model, yazdığın cümleye bakıp sıradaki kelimeyi tahmin eden parçadır. İkisi de bu bilgisayarda çalışır, yazdıkların dışarı gönderilmez.</p>
+        <div class="choices">
+          <div class="choice" id="choice-light">
+            <h2>Hafif</h2>
+            <p>TR Flow ile birlikte geldi, hemen çalışır. Hiçbir şey inmez, pili az harcar. <b>Çoğu kişiye yeter.</b></p>
+            <div class="choice-end"><button class="btn-primary" id="btn-choice-light">Bunu kullan</button><span class="tag m">Çalışıyor</span></div>
+          </div>
+          <div class="choice" id="choice-strong">
+            <h2>Güçlü</h2>
+            <p id="strong-text">Bilgisayarına bakılıyor…</p>
+            <p class="license" id="strong-name"></p>
+            <div class="choice-end"><button class="btn-primary" id="btn-choice-strong"></button><span class="tag m">Çalışıyor</span></div>
+          </div>
+        </div>
+        <p id="simple-note" class="soft"></p>
       </div>
+      <div id="models-pro">
       <div class="tools">
+        <button id="btn-models-scan" class="btn-primary sm">Bana uygununu bul</button>
         <span id="models-runtime-badge" class="soft">Motor kontrol ediliyor…</span>
         <button id="btn-install-runtime" class="btn-primary sm" style="display:none;">Motoru kur</button>
         <span id="custom-llm-chip" class="tag" style="display:none;"></span>
@@ -508,6 +536,7 @@
       </div>
       <div id="rag-models-box"></div>
       <p style="padding-top:8px;">Bilge modelleri <span class="m">Bilge ile geliştirilmiştir</span>. Lisans: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir.</p>
+      </div>
     </section>
 
     <!-- Settings -->
@@ -554,8 +583,16 @@
           </div>
           <p id="own-key-note"></p>
         </div>
+        <div class="ask">
+          <b>Diğer önerileri hangi tuş açsın?</b>
+          <div class="pick" id="seg-list">
+            <button class="seg-btn" data-key="up">↑</button>
+            <button id="btn-own-list" aria-live="polite">Başka tuş seç</button>
+          </div>
+          <p id="own-list-note"></p>
+        </div>
         <label class="set"><span class="t">Kabul edince sıradaki kelimeyi <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-chain" type="checkbox" checked aria-label="Kabul edince sıradaki kelimeyi göster" /><span class="sw"></span></label>
-        <label class="set"><span class="t">↑ tuşuna basınca diğer önerileri <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-alternatives" type="checkbox" checked aria-label="↑ tuşuna basınca diğer önerileri göster" /><span class="sw"></span></label>
+        <label class="set"><span class="t"><span id="alt-key">↑</span> tuşuna basınca diğer önerileri <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-alternatives" type="checkbox" checked aria-label="Tuşa basınca diğer önerileri göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Türkçe harf unutursam <span class="verb">düzelt<span class="neg"><span>me</span></span></span></span><input id="sw-deasciify" type="checkbox" checked aria-label="Türkçe harf unutursam düzelt" /><span class="sw"></span></label>
         <label class="set"><span class="t">Öneriyi satırın içinde <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-ghost" type="checkbox" checked aria-label="Öneriyi satırın içinde göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Durum kapsülünü <span class="verb">göster<span class="neg"><span>me</span></span></span><small>Fareyle sürükleyip istediğin yere koy. Çift tıklarsan eski yerine döner, üstündeki × gizler.</small></span><input id="sw-dock" type="checkbox" checked aria-label="Durum kapsülünü göster" /><span class="sw"></span></label>
@@ -1166,8 +1203,97 @@
     }
 
     function offerModel() {
-      if (currentTab === "models" && modelsSnap && !suggestionHidden && !hasLocalLlm()) showSuggestion();
+      if (currentTab !== "models" || !modelsSnap) return;
+      if (modelsView === "simple") lookForStrong();
+      else if (!suggestionHidden && !hasLocalLlm()) showSuggestion();
     }
+
+    // ==================== MODELS, THE SIMPLE VIEW ====================
+    // Two choices: what is there anyway, and the one larger model that suits this computer.
+    let modelsView = localStorage.getItem("trflow-models-view") === "pro" ? "pro" : "simple";
+
+    function showModelsView(view) {
+      modelsView = view;
+      localStorage.setItem("trflow-models-view", view);
+      document.getElementById("tab-models").classList.toggle("pro", view === "pro");
+      document.querySelectorAll("#models-view button").forEach((b) => setPressed(b, b.dataset.view === view));
+      offerModel();
+    }
+
+    /** Only models trimmed for completing words are offered; one already on the disk stays visible. */
+    const isOffered = (m) => m.role !== "llm" || /\bWSP\b/.test(m.name) || m.installed || m.active;
+
+    async function lookForStrong() {
+      if (hwReport) return;
+      try {
+        hwReport = await getJson("/api/hardware");
+      } catch (err) {
+        toast("Bilgisayar taranamadı: " + errorText(err));
+      }
+      renderSimpleModels();
+    }
+
+    /** The larger model of the simple view: the one in use or on the disk, else the one that suits. */
+    function strongModel() {
+      const llms = modelsSnap.models.filter((m) => m.role === "llm" && isOffered(m));
+      const have = llms.find((m) => m.active) || llms.find((m) => m.pending_restart) || llms.find((m) => m.downloading) || llms.find((m) => m.installed);
+      if (have) return have;
+      const card = hwReport && (hwReport.cards || []).find((c) => c.recommended);
+      // The smallest one saves fewer keys than the light engine does by itself.
+      return llms.find((m) => card && m.id === card.llm_id && m.family_id !== "kumru-mini-15l") || null;
+    }
+
+    function renderSimpleModels() {
+      if (!modelsSnap || !state) return;
+      const own = modelsSnap.custom_llm_path;
+      const model = own ? null : strongModel();
+      const rt = modelsSnap.runtime || {};
+      const cloud = state.semantic_mode_key === "gemini";
+      const wanted = state.semantic_mode_key !== "off" && !cloud;
+      const ready = !!own || (!!model && (model.installed || model.active));
+      const strongOn = wanted && ready && !!modelsSnap.llama_server_present;
+      document.getElementById("choice-strong").classList.toggle("on", strongOn);
+      document.getElementById("choice-light").classList.toggle("on", !cloud && !strongOn);
+
+      const text = document.getElementById("strong-text");
+      const btn = document.getElementById("btn-choice-strong");
+      const size = model ? fmtSize(model.expected_mb) : "";
+      setTextIfChanged(text, own ? "Kendi seçtiğin model. Pildeyken yerine hafif olan çalışır."
+        : model ? "Biraz daha iyi tahmin eder. Diskte " + size + " yer kaplar ve bilgisayarı daha çok yorar. Pildeyken yerine hafif olan çalışır."
+        : hwReport ? "Bu bilgisayar için önermiyorum: burada hafif olan daha iyi sonuç verir."
+        : "Bilgisayarına bakılıyor…");
+      setTextIfChanged(document.getElementById("strong-name"), own ? modelsSnap.active_llm_file || modelsSnap.pending_llm_file || ""
+        : model ? model.family_name + ", " + model.license_note : "");
+      const busy = (model && model.downloading) ? "İniyor, %" + Math.floor(model.progress_pct)
+        : ready && rt.installing ? "Hazırlanıyor, %" + Math.round(rt.progress_pct || 0) : "";
+      setTextIfChanged(btn, busy || (!ready ? "Kur (" + size + " iner)" : !modelsSnap.llama_server_present ? "Eksik parçayı indir" : "Bunu kullan"));
+      btn.disabled = !!busy;
+      setDisplayIfChanged(btn, (own || model) ? "" : "none");
+      setTextIfChanged(document.getElementById("simple-note"), cloud ? "Şu an önerileri kendi API’n üretiyor. Buradan birini seçersen ona geçilir."
+        : (model && model.error) || (ready && rt.error) || "");
+    }
+
+    async function useStrong() {
+      const model = modelsSnap.custom_llm_path ? null : strongModel();
+      try {
+        if (model && !model.installed && !model.active) {
+          await postJson("/api/models/download", { id: model.id });
+          toast("İniyor. Bu sırada yazmaya devam edebilirsin.");
+        } else if (!modelsSnap.llama_server_present) {
+          document.getElementById("btn-install-runtime").click();
+        } else {
+          if (model && !model.active) await postJson("/api/models/select", { id: model.id });
+          await patchSettings({ semantic_mode: "auto" }, "Güçlü model seçildi");
+        }
+      } catch (err) {
+        toast("Olmadı: " + errorText(err));
+      }
+      refreshModels();
+    }
+
+    document.getElementById("btn-choice-strong").addEventListener("click", useStrong);
+    document.getElementById("btn-choice-light").addEventListener("click", () => patchSettings({ semantic_mode: "off" }, "Hafif motor seçildi"));
+    document.querySelectorAll("#models-view button").forEach((b) => b.addEventListener("click", () => showModelsView(b.dataset.view)));
 
     document.addEventListener("keydown", (e) => {
       const topModal = legalModal.classList.contains("open")
@@ -1233,13 +1359,14 @@
         const model = findModelById(card.llm_id);
         return model ? model.family_id : "";
       };
-      const name = (card) => card.llm_id ? modelName(card.llm_label).split(" WSP")[0] : "Hafif motor";
+      const name = (card) => card.llm_id ? modelName(card.llm_label).replace(/ I?Q\d\S*$/, "") : "Hafif motor";
       const note = (card) => !card.llm_id
         ? "İndirme gerekmez, en az pili harcar."
         : FAMILY_NOTES[family(card)] || "";
 
-      const cards = report.cards || [];
+      const cards = (report.cards || []).filter((c) => !c.llm_id || (findModelById(c.llm_id) && isOffered(findModelById(c.llm_id))));
       const best = cards.find((c) => c.recommended) || cards[0];
+      if (!best) return;
       document.getElementById("hw-best-title").innerHTML = 'Sana <span class="m go">' + escapeHtml(name(best)) + "</span> uygun";
       document.getElementById("hw-best-text").textContent = note(best).replace("İyi bir ekran kartı ister.", "Ekran kartın bunun için yeterli.") + " " + (best.rag_id
         ? "Notlarını hatırlayan küçük hafıza modeliyle birlikte kurulur. "
@@ -1484,7 +1611,7 @@
         }
       }
 
-      const llms = (snap.models || []).filter((m) => m.role === "llm");
+      const llms = (snap.models || []).filter((m) => m.role === "llm" && isOffered(m));
       const sig = llms.map((m) => m.family_id + ":" + m.id).join("|");
 
       if (sig !== llmCatalogSig) {
@@ -2003,6 +2130,7 @@
       document.getElementById("dot-dl").classList.toggle("on", (snap.models || []).some((m) => m.downloading));
       renderLlmModels(snap);
       renderRagModels(snap);
+      renderSimpleModels();
       maybeWelcome();
     }
 
@@ -2362,7 +2490,10 @@
       document.querySelectorAll("#seg-key .seg-btn").forEach((b) => {
         setPressed(b, b.dataset.key === s.accept_key_id);
       });
-      renderOwnKey();
+      document.querySelectorAll("#seg-list .seg-btn").forEach((b) => setPressed(b, b.dataset.key === s.list_key_id));
+      setTextIfChanged(document.getElementById("alt-key"), s.list_key_badge);
+      renderOwnKeys();
+      renderSimpleModels();
 
       const slider = document.getElementById("settle-slider");
       if (document.activeElement !== slider) {
@@ -2656,9 +2787,15 @@
       b.addEventListener("click", () => patchSettings({ accept_key: b.dataset.key }, "Kabul tuşu değişti"));
     });
 
-    // The next key pressed becomes the accept key. The program knows which keys it can take; ownKey()
-    // has the same rules so that the answer is there at once.
-    let listening = false;
+    // The next key pressed becomes the accept key or the one that opens the list. The program knows
+    // which keys it can take; ownKey() has the same rules so that the answer is there at once.
+    const KEY_PICKS = {
+      accept: { button: "btn-own-key", note: "own-key-note", group: "seg-key", setting: "accept_key", done: "Kabul tuşu değişti",
+        id: (s) => s.accept_key_id, badge: (s) => s.accept_badge },
+      list: { button: "btn-own-list", note: "own-list-note", group: "seg-list", setting: "list_key", done: "Liste tuşu değişti",
+        id: (s) => s.list_key_id, badge: (s) => s.list_key_badge }
+    };
+    let listening = null;
     let ownKeyProblem = "";
     const PRESET_KEYS = { "39": "right", "9": "tab", "ctrl+32": "ctrl-space" };
 
@@ -2673,42 +2810,54 @@
       return ok ? id : null;
     }
 
-    function renderOwnKey() {
-      const btn = document.getElementById("btn-own-key");
-      const own = !!state && !document.querySelector('#seg-key [data-key="' + state.accept_key_id + '"]');
-      setTextIfChanged(btn, listening ? "Tuşa bas…" : own ? state.accept_badge : "Başka tuş seç");
-      setPressed(btn, listening || own);
+    function renderOwnKeys() {
       const hint = "F1-F24, End, Insert, Page Up ve Page Down tek başına olur. Harf ve rakamlar Ctrl ile. Vazgeçmek için Esc.";
-      setTextIfChanged(document.getElementById("own-key-note"), listening ? ownKeyProblem || hint : "");
+      for (const [name, pick] of Object.entries(KEY_PICKS)) {
+        const btn = document.getElementById(pick.button);
+        const own = !!state && !document.querySelector("#" + pick.group + ' [data-key="' + pick.id(state) + '"]');
+        const waiting = listening === name;
+        setTextIfChanged(btn, waiting ? "Tuşa bas…" : own ? pick.badge(state) : "Başka tuş seç");
+        setPressed(btn, waiting || own);
+        setTextIfChanged(document.getElementById(pick.note), waiting ? ownKeyProblem || hint : "");
+      }
     }
 
-    document.getElementById("btn-own-key").addEventListener("click", () => {
-      listening = !listening;
+    function listenFor(name) {
+      listening = name;
       ownKeyProblem = "";
-      renderOwnKey();
-    });
-    document.getElementById("btn-own-key").addEventListener("blur", () => {
-      listening = false;
-      renderOwnKey();
-    });
+      renderOwnKeys();
+    }
+
+    for (const [name, pick] of Object.entries(KEY_PICKS)) {
+      const btn = document.getElementById(pick.button);
+      btn.addEventListener("click", () => listenFor(listening === name ? null : name));
+      btn.addEventListener("blur", () => { if (listening === name) listenFor(null); });
+    }
+    document.querySelector('#seg-list [data-key="up"]').addEventListener("click", () => patchSettings({ list_key: "up" }, "Liste tuşu değişti"));
+
+    const clashes = (id) => id === state.accept_key_id || (state.accept_key_id === "tab-or-right" && (id === "tab" || id === "right"));
+
     window.addEventListener("keydown", (e) => {
       if (!listening) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       if (["Control", "Shift", "Alt", "AltGraph", "Meta"].includes(e.key)) return;
       if (e.key === "Escape") {
-        listening = false;
-        renderOwnKey();
+        listenFor(null);
         return;
       }
-      const id = ownKey(e);
-      if (!id) {
-        ownKeyProblem = "Bu tuş yazarken ya da düzenlerken gerekiyor. Başka bir tuş dene, örneğin F8 ya da Ctrl + B.";
-        renderOwnKey();
+      const pick = KEY_PICKS[listening];
+      const plainUp = e.keyCode === 38 && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey;
+      const id = listening === "list" && plainUp ? "up" : ownKey(e);
+      ownKeyProblem = !id
+        ? "Bu tuş yazarken ya da düzenlerken gerekiyor. Başka bir tuş dene, örneğin F8 ya da Ctrl + B."
+        : listening === "list" && clashes(id) ? "Bu tuş öneriyi kabul ediyor. Liste için başka bir tuş seç." : "";
+      if (ownKeyProblem) {
+        renderOwnKeys();
         return;
       }
-      listening = false;
-      patchSettings({ accept_key: id }, "Kabul tuşu değişti");
+      listenFor(null);
+      patchSettings({ [pick.setting]: id }, pick.done);
     }, true);
 
     document.getElementById("settle-slider").addEventListener("input", (e) => {
@@ -2782,6 +2931,7 @@
     // Open with a live suggestion instead of an empty page.
     sandbox.value = "Çok teşekkür ";
     sandbox.setSelectionRange(sandbox.value.length, sandbox.value.length);
+    showModelsView(modelsView);
     applyMarker(currentTab);
     setPage(currentTab);
     moveNavMark(null);

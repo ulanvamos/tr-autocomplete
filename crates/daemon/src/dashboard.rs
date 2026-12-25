@@ -98,6 +98,8 @@ pub struct DashboardStateSnapshot {
     pub metrics: MetricsSnapshot,
     pub chain_suggestions: bool,
     pub show_alternatives: bool,
+    pub list_key_id: String,
+    pub list_key_badge: String,
     pub usage: UsageSummary,
     pub update: UpdateStatus,
     pub cloud: CloudStatus,
@@ -155,6 +157,8 @@ impl Default for DashboardStateSnapshot {
             },
             chain_suggestions: true,
             show_alternatives: true,
+            list_key_id: "up".to_string(),
+            list_key_badge: "↑".to_string(),
             usage: UsageSummary::default(),
             update: UpdateStatus::default(),
             cloud: CloudStatus::default(),
@@ -194,6 +198,7 @@ pub enum DashboardCommand {
     SetInlineGhost(bool),
     SetChainSuggestions(bool),
     SetShowAlternatives(bool),
+    SetListKey(String),
     SetSettleDelayMs(u64),
     SetAcceptKey(String),
     SetSemanticMode(String),
@@ -248,6 +253,7 @@ struct SettingsPatch {
     inline_ghost_enabled: Option<bool>,
     chain_suggestions: Option<bool>,
     show_alternatives: Option<bool>,
+    list_key: Option<String>,
     settle_delay_ms: Option<u64>,
     accept_key: Option<String>,
     semantic_mode: Option<String>,
@@ -863,6 +869,9 @@ fn handle_connection(
             }
             if let Some(v) = patch.show_alternatives {
                 let _ = cmd_tx.send(DashboardCommand::SetShowAlternatives(v));
+            }
+            if let Some(v) = patch.list_key {
+                let _ = cmd_tx.send(DashboardCommand::SetListKey(v));
             }
             if let Some(v) = patch.settle_delay_ms {
                 let _ = cmd_tx.send(DashboardCommand::SetSettleDelayMs(v.clamp(50, 500)));

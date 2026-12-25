@@ -46,6 +46,8 @@ pub struct UserSettings {
     pub chain_suggestions: bool,
     /// Let `↑` open a list of alternatives to the suggestion shown.
     pub show_alternatives: bool,
+    /// Key that opens that list, as in `ListOpenKey::id`.
+    pub list_key: String,
     /// Lowercase executable names TR Flow stays silent in.
     pub disabled_apps: BTreeSet<String>,
     /// Dashboard visual theme (`"light"` or `"dark"`).
@@ -74,6 +76,7 @@ impl Default for UserSettings {
             auto_rag_enabled: true,
             chain_suggestions: true,
             show_alternatives: true,
+            list_key: "up".to_string(),
             disabled_apps: BTreeSet::new(),
             theme: "light".to_string(),
             launch_at_startup: false,
@@ -212,7 +215,7 @@ pub fn friendly_model_label(path: &Path) -> String {
     if fname.contains("bilge-5b") || fname.contains("bilge-mini-5b") {
         "Bilge-5B WSP".to_string()
     } else if fname.contains("mini-15l") {
-        "Kumru-15L".to_string()
+        "Kumru-15L WSP".to_string()
     } else if fname.contains("kumru") && fname.contains("wsp") {
         "Kumru-2B WSP".to_string()
     } else if fname.contains("kumru") {
@@ -486,6 +489,7 @@ mod tests {
             settle_delay_ms: 210,
             chain_suggestions: false,
             show_alternatives: false,
+            list_key: "119".to_string(),
             disabled_apps: BTreeSet::from(["chrome.exe".to_string()]),
             dock_visible: false,
             dock_place: Some((-300, 40)),
@@ -522,7 +526,7 @@ mod tests {
             friendly_model_label(Path::new(
                 "./artifacts/llm/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf"
             )),
-            "Kumru-15L"
+            "Kumru-15L WSP"
         );
     }
 
