@@ -37,6 +37,11 @@ pub trait PlatformAdapter: Send {
         is_electron: bool,
     ) -> Result<(), CoreError>;
 
+    /// Whether the user's own Backspace has already deleted a character when it is read as an undo.
+    fn undo_key_deletes(&self) -> bool {
+        false
+    }
+
     /// Returns `true` if Windows Hardware Keyboard Text Prediction is enabled in the registry.
     fn is_hwkb_text_prediction_enabled(&self) -> bool;
 }

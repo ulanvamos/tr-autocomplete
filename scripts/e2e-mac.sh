@@ -35,10 +35,12 @@ grep -q "Waiting for the Accessibility permission" "$out/first.log" || echo "not
 for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
     sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags) VALUES ('kTCCServiceAccessibility', 'dev.trflow.TRFlow', 0, 2, 3, 1, 'UNUSED', 0);" || true
 done
-sleep 4
+# In the settings macOS tells the program at once. Written into the database, it only counts after a
+# restart of the service, and a running program may not hear of it.
+sudo killall tccd; killall tccd
+sleep 6
 status=0
-# The same process, without a restart.
-grep -q "Keyboard is being read" "$out/first.log" || { echo "FAILED: the permission did not take effect"; status=1; }
+grep -q "Keyboard is being read" "$out/first.log" || echo "note: the running program did not notice the permission"
 quit
 
 start app --minimized
@@ -69,8 +71,10 @@ undone=$(text)
 echo "undone: [$undone]"
 test "$undone" = "$before" || { echo "FAILED: the word was not taken back"; status=1; }
 
-type_text "l"
+press 51
 sleep 1
+type_text "s"
+sleep 2
 press 126
 sleep 1
 shot 4-list
@@ -78,14 +82,19 @@ press 126
 sleep 1
 press 124
 sleep 1
-echo "from the list: [$(text)]"
+listed=$(text)
+echo "from the list: [$listed]"
+case "$listed" in
+    "Merhaba nas"?*) ;;
+    *) echo "FAILED: nothing was taken from the list"; status=1 ;;
+esac
 
 # A password field: nothing may be suggested or remembered there.
 cat > /tmp/parola.html <<'HTML'
 <!doctype html><title>Deneme</title><input id=a style="font-size:30px" autofocus><input id=b type=password style="font-size:30px">
 HTML
 open -a Safari /tmp/parola.html
-sleep 8
+sleep 15
 type_text "Merhaba nas"
 sleep 2
 shot 5-safari

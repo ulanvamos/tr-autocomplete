@@ -253,6 +253,11 @@ impl PlatformAdapter for MacPlatformAdapter {
         inject::inject_replace(backspaces, replacement, || self.watcher.front.target())
     }
 
+    /// The event tap lets Backspace pass to the application.
+    fn undo_key_deletes(&self) -> bool {
+        true
+    }
+
     fn is_hwkb_text_prediction_enabled(&self) -> bool {
         false
     }
