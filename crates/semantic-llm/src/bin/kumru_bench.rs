@@ -20,7 +20,7 @@ use nlp_engine::TurkishNlpEngine;
 use semantic_llm::{
     build_prompt_context, extract_candidates_from_response, CompletionRequest, LlamaServerConfig,
     LlamaServerProcess, SemanticCandidate, DEFAULT_KUMRU_MODEL_PATH, DEFAULT_LLAMA_SERVER_PATH,
-    DEFAULT_N_PREDICT, DEFAULT_N_PROBS, DEFAULT_PROMPT_WINDOW_WORDS,
+    DEFAULT_N_PROBS, DEFAULT_PROMPT_WINDOW_WORDS, GPU_N_PREDICT,
 };
 
 #[derive(Debug, Parser)]
@@ -45,6 +45,10 @@ struct BenchArgs {
     /// Per-request HTTP timeout in milliseconds.
     #[arg(long, default_value_t = 250)]
     timeout_ms: u64,
+
+    /// Tokens generated per request (the app uses 4 on a GPU and 3 on a CPU).
+    #[arg(long, default_value_t = GPU_N_PREDICT)]
+    n_predict: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -421,7 +425,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let timeout = Duration::from_millis(args.timeout_ms);
 
     // Warm-up call to prime CUDA kernels.
-    let warmup_req = CompletionRequest::for_prompt("Merhaba dünya".into(), DEFAULT_N_PREDICT, DEFAULT_N_PROBS);
+    let warmup_req = CompletionRequest::for_prompt("Merhaba dünya".into(), args.n_predict, DEFAULT_N_PROBS);
     let _ = client.complete(&warmup_req, Duration::from_secs(2));
 
     let samples = held_out_turkish_contexts();
@@ -449,7 +453,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .expect("valid prompt context");
         let req = CompletionRequest::for_prompt(
             prompt_ctx.prompt,
-            DEFAULT_N_PREDICT,
+            args.n_predict,
             DEFAULT_N_PROBS,
         );
         let t0 = Instant::now();

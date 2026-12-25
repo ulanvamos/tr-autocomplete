@@ -54,6 +54,11 @@ impl SessionMetrics {
         }
     }
 
+    /// Records a suggestion that appeared without a key press (LLM result or chained word).
+    pub fn record_shown_async(&mut self) {
+        self.suggestions_shown = self.suggestions_shown.saturating_add(1);
+    }
+
     /// Records a user acceptance event.
     pub fn record_accepted(
         &mut self,

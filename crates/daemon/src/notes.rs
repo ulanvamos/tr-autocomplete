@@ -1,7 +1,7 @@
-//! Local Personal Memory / Notes store (`personal_notes.json`).
+//! Local Personal Memory / Notes store (`personal_notes.dat`, DPAPI-encrypted).
 //!
 //! Stores user templates, project glossary notes, and frequently reused Turkish context locally
-//! on disk. Designed as the direct document source for the upcoming Turkish Embedding RAG layer
+//! on disk. Plaintext `personal_notes.json` files from v1.0 are encrypted on first open. Designed as the direct document source for the upcoming Turkish Embedding RAG layer
 //! (`Bilge-embedding-1B` / `turkish-e5-large`).
 
 use std::fs;
@@ -10,6 +10,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_types::tr_to_lowercase;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::secure_file::{self, Stored};
 use style_profile::{is_sensitive_or_pii, is_valid_luhn_card, is_valid_tr_iban};
 
 /// Maximum number of rolling auto-captured sentences kept in local RAG memory.
@@ -36,7 +39,7 @@ struct NotesFilePayload {
     notes: Vec<PersonalNote>,
 }
 
-/// JSON-persisted local store for user personal memory notes.
+/// Encrypted local store for user personal memory notes.
 #[derive(Debug)]
 pub struct PersonalNotesStore {
     path: PathBuf,
@@ -45,43 +48,79 @@ pub struct PersonalNotesStore {
 }
 
 impl PersonalNotesStore {
-    /// Returns the default `%LOCALAPPDATA%\TrAutocomplete\personal_notes.json` path.
+    /// Returns the default `%LOCALAPPDATA%\TrAutocomplete\personal_notes.dat` path.
     #[must_use]
     pub fn default_path() -> PathBuf {
         if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
             let mut path = PathBuf::from(local_app_data);
             path.push("TrAutocomplete");
-            path.push("personal_notes.json");
+            path.push("personal_notes.dat");
             return path;
         }
-        PathBuf::from("./artifacts/personal_notes.json")
+        PathBuf::from("./artifacts/personal_notes.dat")
     }
 
     /// Loads an existing notes file or initializes an empty store at `path`.
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(payload) = serde_json::from_str::<NotesFilePayload>(&raw) {
-                let next_id = payload.next_id.max(
-                    payload
-                        .notes
-                        .iter()
-                        .map(|n| n.id.saturating_add(1))
-                        .max()
-                        .unwrap_or(1),
-                );
-                return Self {
-                    path,
-                    next_id,
-                    notes: payload.notes,
-                };
+        if let Some((payload, was_plain)) = load_payload(&path) {
+            let store = Self::from_payload(path, payload);
+            if was_plain {
+                if let Err(err) = store.save() {
+                    warn!(error = %err, "Could not encrypt existing notes file");
+                }
+            }
+            return store;
+        }
+
+        let legacy = path.with_extension("json");
+        if legacy != path && !path.exists() {
+            if let Some((payload, _)) = load_payload(&legacy) {
+                let store = Self::from_payload(path, payload);
+                // Only drop the plaintext once the encrypted copy is proven readable.
+                let migrated = store.save().and_then(|()| match load_payload(&store.path) {
+                    Some((p, false)) if p.notes == store.notes => secure_file::remove(&legacy),
+                    _ => Err("Şifreli kopya doğrulanamadı".to_string()),
+                });
+                if let Err(err) = migrated {
+                    warn!(error = %err, "Notes migration incomplete; plaintext file kept");
+                }
+                return store;
             }
         }
+        Self::from_payload(path, NotesFilePayload::default())
+    }
+
+    fn from_payload(path: PathBuf, payload: NotesFilePayload) -> Self {
+        let min_next = payload
+            .notes
+            .iter()
+            .map(|n| n.id.saturating_add(1))
+            .max()
+            .unwrap_or(1);
         Self {
             path,
-            next_id: 1,
-            notes: Vec::new(),
+            next_id: payload.next_id.max(min_next),
+            notes: payload.notes,
         }
+    }
+
+    /// Permanently deletes every note, including the file on disk.
+    pub fn clear_all(&mut self) -> Result<(), String> {
+        self.notes.clear();
+        secure_file::remove(&self.path)?;
+        secure_file::remove(&self.path.with_extension("json"))?;
+        // Unreadable files that were set aside may still hold personal text.
+        let (Some(dir), Some(stem)) = (self.path.parent(), self.path.file_stem()) else {
+            return Ok(());
+        };
+        let prefix = format!("{}.{SET_ASIDE_TAG}", stem.to_string_lossy());
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                secure_file::remove(&entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     /// Returns all notes ordered newest-first.
@@ -273,23 +312,46 @@ impl PersonalNotesStore {
     }
 
     fn save(&self) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("Not dizini oluşturulamadı: {e}"))?;
-            }
-        }
         let payload = NotesFilePayload {
             next_id: self.next_id,
             notes: self.notes.clone(),
         };
-        let json = serde_json::to_string_pretty(&payload)
+        let json = serde_json::to_vec(&payload)
             .map_err(|e| format!("Notlar JSON olarak serileştirilemedi: {e}"))?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, json).map_err(|e| format!("Geçici not dosyası yazılamadı: {e}"))?;
-        fs::rename(&tmp, &self.path).map_err(|e| format!("Not dosyası güncellenemedi: {e}"))?;
-        Ok(())
+        secure_file::write_encrypted(&self.path, &json)
     }
+}
+
+/// Loads a notes file; the flag is `true` when it was still plaintext. An unreadable file is
+/// moved aside instead of being overwritten by the next save.
+fn load_payload(path: &Path) -> Option<(NotesFilePayload, bool)> {
+    let parsed = match secure_file::read(path) {
+        Ok(None) => return None,
+        Ok(Some(Stored::Encrypted(b))) => serde_json::from_slice(&b).map(|p| (p, false)),
+        Ok(Some(Stored::Plain(b))) => serde_json::from_slice(&b).map(|p| (p, true)),
+        Err(err) => {
+            warn!(error = %err, "Notes file could not be read");
+            set_aside(path);
+            return None;
+        }
+    };
+    match parsed {
+        Ok(v) => Some(v),
+        Err(err) => {
+            warn!(error = %err, "Notes file is corrupt");
+            set_aside(path);
+            None
+        }
+    }
+}
+
+const SET_ASIDE_TAG: &str = "bozuk-";
+
+fn set_aside(path: &Path) {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let _ = fs::rename(path, path.with_extension(format!("{SET_ASIDE_TAG}{stamp}")));
 }
 
 #[cfg(test)]
@@ -326,6 +388,39 @@ mod tests {
         assert_eq!(reloaded.len(), 2);
         assert!(reloaded.delete(n2.id).unwrap());
         assert_eq!(reloaded.len(), 1);
+    }
+
+    #[test]
+    fn plaintext_notes_are_migrated_encrypted_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("personal_notes.json");
+        fs::write(
+            &old,
+            r#"{"next_id":8,"notes":[{"id":7,"title":"Başlık","category":"Genel","content":"gizli içerik","created_at_unix":1}]}"#,
+        )
+        .unwrap();
+        let path = dir.path().join("personal_notes.dat");
+        let mut store = PersonalNotesStore::open(&path);
+        assert_eq!(store.list()[0].content, "gizli içerik");
+        assert!(!old.exists());
+        assert!(!fs::read(&path).unwrap().windows(5).any(|w| w == b"gizli"));
+        assert_eq!(PersonalNotesStore::open(&path).len(), 1);
+        store.clear_all().unwrap();
+        assert!(!path.exists());
+        assert!(PersonalNotesStore::open(&path).is_empty());
+    }
+
+    #[test]
+    fn corrupt_notes_file_is_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal_notes.dat");
+        fs::write(&path, b"TRFLOW-DPAPI-1\nbozuk").unwrap();
+        let mut store = PersonalNotesStore::open(&path);
+        assert!(store.is_empty());
+        let kept = fs::read_dir(dir.path()).unwrap().flatten().next().unwrap();
+        assert!(kept.file_name().to_string_lossy().contains("bozuk-"));
+        store.clear_all().unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

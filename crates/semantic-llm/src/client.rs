@@ -106,6 +106,9 @@ pub struct CompletionResponse {
     pub content: String,
     #[serde(default)]
     pub completion_probabilities: Vec<TokenProbabilityEntry>,
+    /// Why generation ended; `"limit"` means the text was cut at `n_predict` tokens.
+    #[serde(default)]
+    pub stop_type: String,
 }
 
 /// Per-token probability distribution entry returned by `llama-server` when `n_probs > 0`.
@@ -292,7 +295,17 @@ pub fn extract_candidates_from_response(
         let confidence = calibrate_semantic_confidence(top1_prob);
         push_unique_candidate(&mut results, first_word.clone(), confidence);
 
-        if let Some(second_word) = second_word_opt {
+        let continuation = if current_word.is_empty() {
+            confident_continuation(resp)
+        } else {
+            Vec::new()
+        };
+        if !continuation.is_empty() {
+            // The model is sure how the sentence goes on: offer the longer text first. Typing or
+            // rejecting it still falls back to the single word kept in the shortlist.
+            let phrase = format!("{first_word} {}", continuation.join(" "));
+            push_unique_candidate(&mut results, phrase, (confidence + 0.001).min(0.98));
+        } else if let Some(second_word) = second_word_opt {
             // Offer a 2-word phrase only at word boundaries when confidence is high.
             if current_word.is_empty() && confidence >= 0.65 {
                 let phrase = format!("{first_word} {second_word}");
@@ -327,6 +340,63 @@ pub fn extract_candidates_from_response(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     results
+}
+
+/// Minimum joint probability of all words after the first one in a longer suggestion.
+const MIN_CONTINUATION_PROB: f32 = 0.40;
+
+/// Maximum number of words added after the first one.
+const MAX_CONTINUATION_WORDS: usize = 3;
+
+/// Returns the complete words after the first generated word while their joint probability stays
+/// at or above [`MIN_CONTINUATION_PROB`]. Stops at punctuation and never returns a cut-off word.
+fn confident_continuation(resp: &CompletionResponse) -> Vec<String> {
+    let mut text: Vec<(char, usize)> = Vec::new();
+    let mut probs: Vec<f32> = Vec::new();
+    for (i, entry) in resp.completion_probabilities.iter().enumerate() {
+        // Greedy decoding: the generated token is the most probable one.
+        probs.push(extract_top_prob_from_entry(entry).unwrap_or(0.0));
+        text.extend(entry.content.chars().map(|c| (c, i)));
+    }
+
+    let mut words = Vec::new();
+    let mut joint = 1.0f32;
+    let mut counted_tokens = 0usize;
+    let mut word_index = 0usize;
+    let mut pos = 0usize;
+    while pos < text.len() {
+        while pos < text.len() && text[pos].0.is_whitespace() {
+            pos += 1;
+        }
+        let start = pos;
+        while pos < text.len() && !text[pos].0.is_whitespace() {
+            pos += 1;
+        }
+        if start == pos || (pos == text.len() && resp.stop_type != "eos") {
+            break;
+        }
+        let raw: String = text[start..pos].iter().map(|(c, _)| *c).collect();
+        let end_token = text[pos - 1].1 + 1;
+        let ends_clause = raw.chars().last().is_some_and(|c| !c.is_alphanumeric());
+        if word_index > 0 {
+            joint *= probs[counted_tokens.min(end_token)..end_token]
+                .iter()
+                .product::<f32>();
+            let Some(word) = sanitize_turkish_word(&raw) else {
+                break;
+            };
+            if joint < MIN_CONTINUATION_PROB {
+                break;
+            }
+            words.push(word);
+        }
+        counted_tokens = end_token;
+        word_index += 1;
+        if ends_clause || words.len() == MAX_CONTINUATION_WORDS {
+            break;
+        }
+    }
+    words
 }
 
 fn push_unique_candidate(out: &mut Vec<SemanticCandidate>, word: String, confidence: f32) {
@@ -774,9 +844,47 @@ mod tests {
     }
 
     #[test]
+    fn long_suggestions_need_a_confident_complete_continuation() {
+        let resp = |tokens: &[(&str, f32)], stop: &str| CompletionResponse {
+            content: tokens.iter().map(|(t, _)| *t).collect(),
+            stop_type: stop.into(),
+            completion_probabilities: tokens
+                .iter()
+                .map(|(t, p)| TokenProbabilityEntry {
+                    content: (*t).into(),
+                    probs: vec![TokenProbItem {
+                        tok_str: (*t).into(),
+                        prob: *p,
+                    }],
+                    top_logprobs: Vec::new(),
+                })
+                .collect(),
+        };
+        let top = |r: &CompletionResponse| extract_candidates_from_response(r, "")[0].word.clone();
+
+        let sure = resp(
+            &[(" bilgi", 0.5), ("lerinize", 0.9), (" arz", 0.9), (" ederim", 0.95), (".", 0.9)],
+            "eos",
+        );
+        assert_eq!(top(&sure), "bilgilerinize arz ederim");
+
+        // The last word may be cut off when the token limit is reached.
+        let cut = resp(&[(" arz", 0.6), (" eder", 0.95)], "limit");
+        assert_eq!(top(&cut), "arz");
+
+        let unsure = resp(&[(" arz", 0.6), (" ederim", 0.2), (" size", 0.9)], "limit");
+        assert_eq!(top(&unsure), "arz");
+
+        // Nothing is suggested across a comma or full stop.
+        let clause = resp(&[(" tamam", 0.6), (",", 0.9), (" sonra", 0.9), (" ", 0.9)], "eos");
+        assert_eq!(top(&clause), "tamam");
+    }
+
+    #[test]
     fn extract_candidates_filters_special_tokens_and_ranks_n_probs() {
         let resp = CompletionResponse {
             content: " güzel<|eot_id|>".into(),
+            stop_type: String::new(),
             completion_probabilities: vec![TokenProbabilityEntry {
                 content: " güzel".into(),
                 probs: vec![

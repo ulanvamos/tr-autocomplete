@@ -39,6 +39,9 @@ pub struct DaemonConfig {
     pub min_confidence: f32,
     /// Whether `RenderMode::InlineGhost` is permitted when geometry allows it.
     pub inline_ghost_enabled: bool,
+    /// Whether the next word is suggested right after accepting one.
+    #[serde(default = "default_true")]
+    pub chain_suggestions: bool,
     /// Weight for personal style profile reranking boosts.
     pub style_boost_weight: f32,
     /// Maximum number of candidates queried from the engine for style reranking.
@@ -47,6 +50,10 @@ pub struct DaemonConfig {
     pub disabled_processes: HashSet<String>,
     /// Lowercased (Turkish-aware) process names explicitly enabled by the user.
     pub enabled_processes: HashSet<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for DaemonConfig {
@@ -60,6 +67,7 @@ impl Default for DaemonConfig {
             semantic_timeout_ms: DEFAULT_HARD_TIMEOUT_MS,
             min_confidence: 0.0,
             inline_ghost_enabled: true,
+            chain_suggestions: true,
             style_boost_weight: DEFAULT_STYLE_BOOST_WEIGHT,
             max_candidates: 5,
             disabled_processes: HashSet::new(),

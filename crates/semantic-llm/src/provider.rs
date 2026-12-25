@@ -32,6 +32,10 @@ pub const DEFAULT_BATTERY_HARD_TIMEOUT_MS: u64 = 350;
 /// Default number of tokens predicted per `/completion` request (1 word, optionally 2 words).
 pub const DEFAULT_N_PREDICT: usize = 3;
 
+/// Tokens predicted per request on a GPU: room for long words and an occasional short phrase.
+/// In the keystroke replay 6 tokens nearly doubled latency without saving more keystrokes.
+pub const GPU_N_PREDICT: usize = 4;
+
 /// Default number of alternative token probabilities requested via `n_probs`.
 pub const DEFAULT_N_PROBS: usize = 10;
 
@@ -463,7 +467,12 @@ impl KumruSemanticProvider {
         let effective_timeout = self
             .config
             .effective_timeout(self.power_probe.is_on_ac_power());
-        let wait_budget = effective_timeout + Duration::from_millis(25);
+        let rag_budget = if self.rag_engine.lock().is_ok_and(|g| g.is_some()) {
+            Duration::from_millis(crate::embedding::DEFAULT_RAG_QUERY_TIMEOUT_MS)
+        } else {
+            Duration::ZERO
+        };
+        let wait_budget = effective_timeout + rag_budget + Duration::from_millis(25);
         match reply_rx.recv_timeout(wait_budget) {
             Ok(Some(res)) if res.generation_id == self.current_generation_id() => Some(res),
             _ => None,
@@ -615,7 +624,6 @@ fn run_worker_loop(
             continue;
         }
 
-        let start = Instant::now();
         let rag_prefix = rag_engine
             .lock()
             .ok()
@@ -631,6 +639,17 @@ fn run_worker_loop(
             config.n_probs,
         );
 
+        // Note lookup may take a while; skip the LLM call if the user typed on meanwhile.
+        if req.generation_id != generation_id.load(Ordering::Acquire) {
+            if let Some(tx) = req.reply_tx {
+                let _ = tx.send(None);
+            }
+            continue;
+        }
+
+        // The LLM gets its full time budget: note lookup has its own limit
+        // (`DEFAULT_RAG_QUERY_TIMEOUT_MS`) and must not cause good answers to be dropped.
+        let start = Instant::now();
         let effective_timeout = config.effective_timeout(on_ac);
         let resp_res = client.complete(&http_req, effective_timeout);
         let elapsed = start.elapsed();

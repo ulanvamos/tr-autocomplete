@@ -1,0 +1,448 @@
+//! One-click installer for the local AI runtime (`llama-server.exe`).
+//!
+//! Downloads a pinned, SHA-256 verified official llama.cpp build from GitHub, extracts it with
+//! the `tar.exe` that ships with Windows 10 1803+, and publishes it beside the models so nobody
+//! has to copy files by hand.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tracing::{info, warn};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Dedicated VRAM (MB) from which the Vulkan build is preferred over the CPU build.
+/// Integrated GPUs report little dedicated memory and are served better by the CPU build.
+const MIN_VULKAN_VRAM_MB: u64 = 2_048;
+
+/// A pinned official llama.cpp Windows build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimePackage {
+    pub variant: &'static str,
+    pub label: &'static str,
+    pub url: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+}
+
+/// Vulkan build: works on NVIDIA, AMD and Intel GPUs without a vendor toolkit.
+pub const VULKAN_PACKAGE: RuntimePackage = RuntimePackage {
+    variant: "vulkan",
+    label: "GPU (Vulkan)",
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12600/llama-b12600-bin-win-vulkan-x64.zip",
+    bytes: 38_857_771,
+    sha256: "cca8bf28bf4193d0b7d674e8498bec8c8b82fb8fbd09a97759b79f542d984906",
+};
+
+/// CPU build for machines without a dedicated GPU.
+pub const CPU_PACKAGE: RuntimePackage = RuntimePackage {
+    variant: "cpu",
+    label: "İşlemci (CPU)",
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b12600/llama-b12600-bin-win-cpu-x64.zip",
+    bytes: 25_012_254,
+    sha256: "a31a14f1630408422228d02ff2a3fc41c06a6b3b3849d8d2782c37f0f6e30951",
+};
+
+/// Picks the right build for the detected dedicated VRAM.
+#[must_use]
+pub fn package_for_vram(vram_mb: u64) -> RuntimePackage {
+    if vram_mb >= MIN_VULKAN_VRAM_MB {
+        VULKAN_PACKAGE
+    } else {
+        CPU_PACKAGE
+    }
+}
+
+/// Returns `true` when the runtime next to `server_path` can offload to a GPU.
+#[must_use]
+pub fn runtime_uses_gpu(server_path: &Path) -> bool {
+    let Some(dir) = server_path.parent() else {
+        return false;
+    };
+    ["ggml-vulkan.dll", "ggml-cuda.dll", "ggml-hip.dll", "ggml-sycl.dll"]
+        .iter()
+        .any(|dll| dir.join(dll).is_file())
+}
+
+/// Live installer status exposed in `GET /api/models`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeStatus {
+    pub present: bool,
+    pub installing: bool,
+    /// Turkish description of the current step.
+    pub stage: String,
+    pub progress_pct: f32,
+    pub package_label: String,
+    pub package_mb: u64,
+    pub error: Option<String>,
+}
+
+/// Installs `llama-server.exe` in the background.
+pub struct RuntimeManager {
+    server_path: PathBuf,
+    package: RuntimePackage,
+    status: Arc<Mutex<RuntimeStatus>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl RuntimeManager {
+    /// Creates a manager for `server_path`, choosing the package from the detected hardware.
+    #[must_use]
+    pub fn new(server_path: PathBuf, vram_mb: u64) -> Self {
+        Self {
+            server_path,
+            package: package_for_vram(vram_mb),
+            status: Arc::new(Mutex::new(RuntimeStatus::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Returns whether `llama-server.exe` is installed.
+    #[must_use]
+    pub fn is_present(&self) -> bool {
+        self.server_path.is_file()
+    }
+
+    /// Returns the current installer status.
+    #[must_use]
+    pub fn status(&self) -> RuntimeStatus {
+        let mut s = self.status.lock().map(|g| g.clone()).unwrap_or_default();
+        s.present = self.is_present();
+        s.package_label = self.package.label.to_string();
+        s.package_mb = self.package.bytes / (1024 * 1024);
+        s
+    }
+
+    /// Starts the installation unless it is already installed or running.
+    pub fn ensure_installed(&self) -> Result<(), String> {
+        if self.is_present() {
+            return Ok(());
+        }
+        {
+            let mut g = self
+                .status
+                .lock()
+                .map_err(|_| "Motor kurulum kilidi alınamadı".to_string())?;
+            if g.installing {
+                return Ok(());
+            }
+            *g = RuntimeStatus {
+                installing: true,
+                stage: "İndiriliyor".to_string(),
+                ..RuntimeStatus::default()
+            };
+        }
+        self.cancel.store(false, Ordering::Release);
+
+        let package = self.package;
+        let server_path = self.server_path.clone();
+        let status = Arc::clone(&self.status);
+        let cancel = Arc::clone(&self.cancel);
+        let spawned = thread::Builder::new()
+            .name("trflow-runtime-install".to_string())
+            .spawn(move || {
+                let res = install(&package, &server_path, &status, &cancel);
+                if let Ok(mut g) = status.lock() {
+                    g.installing = false;
+                    match res {
+                        Ok(()) => {
+                            info!(variant = package.variant, "Local AI runtime installed");
+                            g.stage = "Hazır".to_string();
+                            g.progress_pct = 100.0;
+                            g.error = None;
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "Local AI runtime installation failed");
+                            g.stage.clear();
+                            g.error = Some(e);
+                        }
+                    }
+                }
+            });
+        if let Err(e) = spawned {
+            if let Ok(mut g) = self.status.lock() {
+                g.installing = false;
+            }
+            return Err(format!("Motor kurulumu başlatılamadı: {e}"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RuntimeManager {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+fn set_stage(status: &Mutex<RuntimeStatus>, stage: &str, pct: f32) {
+    if let Ok(mut g) = status.lock() {
+        if g.stage != stage {
+            g.stage = stage.to_string();
+        }
+        g.progress_pct = pct;
+    }
+}
+
+fn install(
+    package: &RuntimePackage,
+    server_path: &Path,
+    status: &Mutex<RuntimeStatus>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let target_dir = server_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "Motor klasörü belirlenemedi".to_string())?;
+    let work_root = target_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(target_dir);
+    fs::create_dir_all(work_root).map_err(|e| format!("Motor klasörü oluşturulamadı: {e}"))?;
+
+    let zip_name = format!("llama-runtime-{}.zip.part", package.variant);
+    let zip_path = work_root.join(&zip_name);
+    download(package, work_root, &zip_name, status, cancel)?;
+
+    set_stage(status, "Doğrulanıyor", 92.0);
+    let actual = sha256_file(&zip_path)?;
+    if !actual.eq_ignore_ascii_case(package.sha256) {
+        let _ = fs::remove_file(&zip_path);
+        return Err("İndirilen motor dosyası doğrulanamadı (SHA-256 uyuşmuyor). Tekrar dene.".into());
+    }
+
+    set_stage(status, "Kuruluyor", 95.0);
+    let staging_name = format!("llama-runtime-staging-{}", std::process::id());
+    let staging = work_root.join(&staging_name);
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| format!("Geçici klasör oluşturulamadı: {e}"))?;
+    let published = extract_zip(work_root, &zip_name, &staging_name)
+        .and_then(|()| publish(&staging, target_dir));
+    let _ = fs::remove_dir_all(&staging);
+    published?;
+    let _ = fs::remove_file(&zip_path);
+
+    if server_path.is_file() {
+        Ok(())
+    } else {
+        Err("Paket açıldı ama llama-server.exe bulunamadı".into())
+    }
+}
+
+fn download(
+    package: &RuntimePackage,
+    work_root: &Path,
+    zip_name: &str,
+    status: &Mutex<RuntimeStatus>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let zip_path = work_root.join(zip_name);
+    let len = |p: &Path| fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    if len(&zip_path) == package.bytes {
+        return Ok(());
+    }
+    if len(&zip_path) > package.bytes {
+        let _ = fs::remove_file(&zip_path);
+    }
+
+    // Relative output path + working directory keeps non-ASCII user folders out of the arguments.
+    let mut cmd = Command::new("curl.exe");
+    cmd.current_dir(work_root)
+        .args(["-L", "--fail", "--silent", "--show-error"])
+        .args(["--proto", "=https", "--proto-redir", "=https"])
+        .args(["--retry", "3", "--connect-timeout", "15"])
+        .args(["--continue-at", "-", "-o", zip_name, "--", package.url]);
+    let mut child = spawn_hidden(&mut cmd).map_err(|e| format!("curl.exe başlatılamadı: {e}"))?;
+
+    let exit = loop {
+        if cancel.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Kurulum iptal edildi".into());
+        }
+        let pct = (len(&zip_path) as f64 / package.bytes as f64 * 90.0).clamp(0.0, 90.0) as f32;
+        set_stage(status, "İndiriliyor", pct);
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => thread::sleep(Duration::from_millis(200)),
+            Err(e) => return Err(format!("İndirme izlenemedi: {e}")),
+        }
+    };
+    if !exit.success() {
+        return Err(format!(
+            "Motor indirilemedi (kod {:?}). İnternet bağlantını kontrol edip tekrar dene.",
+            exit.code()
+        ));
+    }
+    if len(&zip_path) != package.bytes {
+        let _ = fs::remove_file(&zip_path);
+        return Err("İndirilen motor dosyasının boyutu beklenenle uyuşmuyor. Tekrar dene.".into());
+    }
+    Ok(())
+}
+
+fn extract_zip(work_root: &Path, zip_name: &str, staging_name: &str) -> Result<(), String> {
+    // Full path: a `tar` from Git or MSYS earlier on PATH cannot read zip files.
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let tar = PathBuf::from(system_root).join("System32").join("tar.exe");
+    let mut cmd = Command::new(tar);
+    cmd.current_dir(work_root)
+        .args(["-xf", zip_name, "-C", staging_name]);
+    let mut child = spawn_hidden(&mut cmd).map_err(|e| format!("tar.exe başlatılamadı: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(s)) => return Err(format!("Motor paketi açılamadı (kod {:?})", s.code())),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Motor paketi zamanında açılamadı".into());
+            }
+            Err(e) => return Err(format!("Motor paketi açılamadı: {e}")),
+        }
+    }
+}
+
+/// Moves the needed files into `target_dir`, `llama-server.exe` last so the runtime only
+/// counts as installed once every library is in place.
+fn publish(staging: &Path, target_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(target_dir).map_err(|e| format!("Motor klasörü oluşturulamadı: {e}"))?;
+    let mut names: Vec<String> = fs::read_dir(staging)
+        .map_err(|e| format!("Açılan paket okunamadı: {e}"))?
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| is_needed_runtime_file(n))
+        .collect();
+    names.sort_by_key(|n| n.eq_ignore_ascii_case("llama-server.exe"));
+    for name in names {
+        let dest = target_dir.join(&name);
+        let _ = fs::remove_file(&dest);
+        fs::rename(staging.join(&name), &dest)
+            .map_err(|e| format!("{name} yerleştirilemedi: {e}"))?;
+    }
+    Ok(())
+}
+
+fn is_needed_runtime_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "llama-server.exe" || lower.ends_with(".dll") || lower.starts_with("license")
+}
+
+fn spawn_hidden(cmd: &mut Command) -> std::io::Result<Child> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()
+}
+
+/// Computes the lowercase hex SHA-256 of a file.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("Dosya açılamadı: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("Dosya okunamadı: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn package_follows_dedicated_vram() {
+        assert_eq!(package_for_vram(6_141).variant, "vulkan");
+        assert_eq!(package_for_vram(128).variant, "cpu");
+        for p in [VULKAN_PACKAGE, CPU_PACKAGE] {
+            assert!(p.url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
+            assert_eq!(p.sha256.len(), 64);
+        }
+    }
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.bin");
+        fs::write(&f, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&f).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn publish_keeps_only_runtime_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("s");
+        let target = dir.path().join("llama");
+        fs::create_dir_all(&staging).unwrap();
+        for n in ["llama-server.exe", "ggml-vulkan.dll", "llama-cli.exe", "LICENSE-X"] {
+            fs::write(staging.join(n), n).unwrap();
+        }
+        assert!(!runtime_uses_gpu(&target.join("llama-server.exe")));
+        publish(&staging, &target).unwrap();
+        assert!(target.join("llama-server.exe").is_file());
+        assert!(target.join("LICENSE-X").is_file());
+        assert!(!target.join("llama-cli.exe").exists());
+        assert!(runtime_uses_gpu(&target.join("llama-server.exe")));
+    }
+
+    #[test]
+    fn wrong_checksum_is_rejected_and_nothing_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("llm").join("llama").join("llama-server.exe");
+        let pkg = RuntimePackage {
+            bytes: 3,
+            ..CPU_PACKAGE
+        };
+        fs::create_dir_all(dir.path().join("llm")).unwrap();
+        let part = dir.path().join("llm").join("llama-runtime-cpu.zip.part");
+        fs::write(&part, b"bad").unwrap();
+        let status = Mutex::new(RuntimeStatus::default());
+        let err = install(&pkg, &server, &status, &AtomicBool::new(false)).unwrap_err();
+        assert!(err.contains("SHA-256"));
+        assert!(!part.exists());
+        assert!(!server.exists());
+    }
+
+    /// Downloads the real CPU package. Run with `cargo test -p daemon -- --ignored`.
+    #[test]
+    #[ignore = "needs network"]
+    fn installs_real_cpu_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = dir.path().join("Kasım ş").join("llama").join("llama-server.exe");
+        let mgr = RuntimeManager::new(server.clone(), 0);
+        mgr.ensure_installed().unwrap();
+        while mgr.status().installing {
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(mgr.status().error, None);
+        assert!(mgr.status().present);
+        let out = Command::new(&server).arg("--version").output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("12600"));
+    }
+}

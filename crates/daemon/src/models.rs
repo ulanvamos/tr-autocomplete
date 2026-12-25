@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::runtime::{sha256_file, RuntimeManager, RuntimeStatus};
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -59,6 +61,9 @@ pub struct ModelCatalogSpec {
     #[serde(default)]
     pub alias_filename: Option<String>,
     pub expected_bytes: u64,
+    /// Lowercase hex SHA-256 of the file; verified after download when present.
+    #[serde(default)]
+    pub sha256: Option<String>,
     pub vram_hint: String,
     pub license_note: String,
     pub url: String,
@@ -110,6 +115,7 @@ pub struct ModelItemStatus {
 pub struct ModelsSnapshot {
     pub llm_dir: String,
     pub llama_server_present: bool,
+    pub runtime: RuntimeStatus,
     pub catalog_source: String,
     pub catalog_updated_at: String,
     pub active_llm_file: String,
@@ -142,7 +148,7 @@ struct LoadedCatalog {
 /// disk presence, and background Hugging Face downloads.
 pub struct ModelManager {
     llm_dir: PathBuf,
-    llama_server_path: PathBuf,
+    runtime: RuntimeManager,
     catalog_cache_path: PathBuf,
     catalog: Arc<RwLock<LoadedCatalog>>,
     active_llm_file: Arc<Mutex<String>>,
@@ -172,7 +178,10 @@ impl ModelManager {
 
         let mgr = Self {
             llm_dir,
-            llama_server_path,
+            runtime: RuntimeManager::new(
+                llama_server_path,
+                crate::hardware::scan_system_and_recommend().profile.vram_mb,
+            ),
             catalog_cache_path,
             catalog: Arc::new(RwLock::new(loaded)),
             active_llm_file: Arc::new(Mutex::new(active_llm)),
@@ -199,7 +208,7 @@ impl ModelManager {
         let parsed = parse_catalog_json(EMBEDDED_CATALOG_JSON).expect("embedded catalog valid");
         Self {
             llm_dir: llm_dir.clone(),
-            llama_server_path,
+            runtime: RuntimeManager::new(llama_server_path, 0),
             catalog_cache_path: llm_dir.join("models_catalog.json"),
             catalog: Arc::new(RwLock::new(LoadedCatalog {
                 source: "embedded".to_string(),
@@ -239,6 +248,33 @@ impl ModelManager {
             *guard = updated;
         }
         Ok(count)
+    }
+
+    /// Returns the `llama-server.exe` installer.
+    #[must_use]
+    pub fn runtime(&self) -> &RuntimeManager {
+        &self.runtime
+    }
+
+    /// Returns `true` while any model or the runtime is being downloaded.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        self.runtime.status().installing
+            || self
+                .downloads
+                .lock()
+                .is_ok_and(|d| d.values().any(|st| st.active))
+    }
+
+    /// Marks the pending selections as running after a live reload.
+    pub fn mark_reloaded(&self, llm: &Path, rag: &Path) {
+        self.set_active_llm_file(llm.to_string_lossy().into_owned());
+        self.set_active_rag_file(rag.to_string_lossy().into_owned());
+        for pending in [&self.pending_llm_file, &self.pending_rag_file] {
+            if let Ok(mut g) = pending.lock() {
+                *g = None;
+            }
+        }
     }
 
     /// Looks up a catalog spec by `id` in the live catalog.
@@ -537,7 +573,8 @@ impl ModelManager {
 
         ModelsSnapshot {
             llm_dir: self.llm_dir.display().to_string(),
-            llama_server_present: self.llama_server_path.is_file(),
+            llama_server_present: self.runtime.is_present(),
+            runtime: self.runtime.status(),
             catalog_source: cat.source,
             catalog_updated_at: cat.updated_at,
             active_llm_file: active_llm_name,
@@ -605,6 +642,7 @@ impl ModelManager {
         let url = spec.url.clone();
         let model_id = spec.id.clone();
         let expected_bytes = spec.expected_bytes;
+        let expected_sha256 = spec.sha256.clone();
         let downloads = Arc::clone(&self.downloads);
         let worker_artifact_lock = Arc::clone(&artifact_lock);
 
@@ -694,6 +732,14 @@ impl ModelManager {
                                 }
                                 match fs::metadata(&part_path) {
                                     Ok(meta) if canonical_size_valid(meta.len(), expected_bytes) => {
+                                        if let Err(msg) =
+                                            verify_model_checksum(&part_path, expected_sha256.as_deref())
+                                        {
+                                            warn!(model = %model_id, "{msg}");
+                                            let _ = fs::remove_file(&part_path);
+                                            set_dl_error(&downloads, &model_id, msg);
+                                            return;
+                                        }
                                         if let Err(e) = remove_file_ignoring_not_found(&final_path) {
                                             set_dl_error(
                                                 &downloads,
@@ -951,6 +997,18 @@ fn alias_size_valid(actual_bytes: u64, expected_bytes: u64) -> bool {
         actual_bytes >= min_bytes
     } else {
         actual_bytes > 100 * 1024 * 1024
+    }
+}
+
+/// Verifies a finished download against the catalog checksum (skipped when the catalog has none).
+fn verify_model_checksum(path: &Path, expected: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    if sha256_file(path)?.eq_ignore_ascii_case(expected.trim()) {
+        Ok(())
+    } else {
+        Err("İndirilen model doğrulanamadı (SHA-256 uyuşmuyor). Dosya silindi, tekrar dene.".to_string())
     }
 }
 

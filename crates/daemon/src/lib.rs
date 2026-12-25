@@ -8,8 +8,12 @@ pub mod hardware;
 pub mod metrics;
 pub mod models;
 pub mod notes;
+pub mod runtime;
+pub mod secure_file;
 pub mod settings;
 pub mod tray;
+pub mod update;
+pub mod usage;
 
 pub use config::{
     DaemonConfig, DEFAULT_GEMINI_PAUSE_DELAY_MS, DEFAULT_SEMANTIC_PAUSE_DELAY_MS,
@@ -27,6 +31,7 @@ pub use hardware::{
     build_recommendations, scan_system_and_recommend, HardwareProfile, HardwareScanReport,
     PresetCard,
 };
+pub use runtime::{RuntimeManager, RuntimeStatus};
 pub use metrics::{MetricsSnapshot, RecentCompletion, SessionMetrics};
 pub use models::{
     pick_local_gguf_dialog, ModelCatalogSpec, ModelItemStatus, ModelManager, ModelRole,
