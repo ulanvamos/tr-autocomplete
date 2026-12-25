@@ -89,7 +89,7 @@ Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek 
 | Kumru-Mini-15L `IQ4_XS` · yalnızca CPU | 190 ms | 215 ms | – | ~1.1 GB |
 
 - **TRFlow.exe boştayken:** ~73 MB RAM, ~%1 tek çekirdek CPU.
-- **Tuş tasarrufu** (eğitimde kullanılmamış 160 web/haber/sohbet cümlesi): Tier-1 %14.0, Tier-1 + Kumru-2B %15.4. Kalıp ifadelerin sık geçtiği mesaj ve e-postalarda oran belirgin biçimde yükselir (24 cümlelik senaryo setinde %38).
+- **Tuş tasarrufu** (eğitimde kullanılmamış 300 web/haber/sohbet cümlesi): Tier-1 %14.5, Tier-1 + Kumru-Mini-15L %17.2, Tier-1 + Kumru-2B %17.9. Kalıp ifadelerin sık geçtiği mesaj ve e-postalarda oran belirgin biçimde yükselir (24 cümlelik senaryo setinde yaklaşık %34-38).
 - Vulkan motorunun bir bilgisayardaki **ilk** açılışı bir dakikayı bulabilir; sonrakiler birkaç saniyedir.
 
 Kendi sisteminizde ölçmek için: `cargo run --release -p semantic-llm --bin kumru-bench -- --llm-model <model.gguf>` ve `cargo run --release -p replay_eval -- --llm-model <model.gguf>`.
