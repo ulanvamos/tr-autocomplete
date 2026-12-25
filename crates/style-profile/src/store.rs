@@ -262,6 +262,17 @@ struct PromotedData {
 }
 
 impl PromotedData {
+    /// Drops entries an earlier, laxer filter let in. Returns `true` if there were any.
+    fn drop_sensitive(&mut self) -> bool {
+        let clean = |word: &str| !pii::is_sensitive_or_pii(word);
+        let before = (self.unigrams.len(), self.bigrams.len(), self.trigrams.len());
+        self.unigrams.retain(|k, _| clean(&k.0 .1));
+        self.bigrams.retain(|k, _| clean(&k.0 .1) && clean(&k.0 .2));
+        self.trigrams
+            .retain(|k, _| clean(&k.0 .1) && clean(&k.0 .2) && clean(&k.0 .3));
+        before != (self.unigrams.len(), self.bigrams.len(), self.trigrams.len())
+    }
+
     fn clear(&mut self) {
         self.unigrams.clear();
         self.bigrams.clear();
@@ -357,8 +368,10 @@ impl LocalStyleProfile {
             .map_err(|e| StyleProfileError::Database(format!("open redb failed: {e}")))?;
 
         let loaded = load_persisted_blob(&db)?;
+        let mut dropped = false;
         let (current_session, promoted) = match loaded {
-            Some(persisted) => {
+            Some(mut persisted) => {
+                dropped = persisted.promoted.drop_sensitive();
                 debug!(
                     unigrams = persisted.promoted.unigrams.len(),
                     bigrams = persisted.promoted.bigrams.len(),
@@ -393,7 +406,7 @@ impl LocalStyleProfile {
             current_session,
             staging: VolatileStaging::default(),
             promoted,
-            dirty: AtomicBool::new(false),
+            dirty: AtomicBool::new(dropped),
         })
     }
 
@@ -1409,5 +1422,31 @@ mod tests {
             "1000 score_boost calls took {:?} (expected <100ms)",
             elapsed
         );
+    }
+
+    #[test]
+    fn opening_drops_words_the_filter_no_longer_lets_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("style.redb");
+        let app = AppCategory::General;
+        let key = |w: &str| UnigramKey((app, w.to_string()));
+        let mut old = LocalStyleProfile::open(&path).unwrap();
+        for word in ["12345678901'in", "toplantı"] {
+            old.promoted.unigrams.insert(key(word), PromotedEntry::default());
+        }
+        old.promoted.bigrams.insert(
+            BigramKey((app, "12345678901'in".into(), "kaydı".into())),
+            PromotedEntry::default(),
+        );
+        old.flush().unwrap();
+        drop(old);
+
+        for _ in 0..2 {
+            let profile = LocalStyleProfile::open(&path).unwrap();
+            assert_eq!(profile.promoted_counts(), (1, 0, 0));
+            assert!(profile.is_persisted_word(app, "toplantı"));
+            profile.flush_if_dirty().unwrap();
+            assert!(!profile.dirty.load(Ordering::Relaxed));
+        }
     }
 }
