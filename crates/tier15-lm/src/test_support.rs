@@ -34,7 +34,10 @@ pub fn tiny_model() -> PathBuf {
             if std::fs::read(&path).ok().as_ref() != Some(&bytes) {
                 let own = path.with_extension(format!("{}.tmp", std::process::id()));
                 std::fs::write(&own, &bytes).expect("temporary folder is writable");
-                std::fs::rename(&own, &path).expect("temporary folder is writable");
+                if std::fs::rename(&own, &path).is_err() {
+                    // Another test program was faster and has the same file open.
+                    let _ = std::fs::remove_file(&own);
+                }
             }
             path
         })

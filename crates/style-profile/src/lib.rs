@@ -7,10 +7,12 @@
 //!   encrypted `redb` persistence.
 
 pub mod dpapi;
+pub mod learnable;
 pub mod pii;
 pub mod store;
 
 pub use dpapi::{protect, unprotect};
+pub use learnable::{context_of_chunk, learnable_words, LearnableWord};
 pub use pii::{
     is_sensitive_chunk, is_sensitive_or_pii, is_valid_luhn_card, is_valid_tckn, is_valid_tr_iban,
     names_a_password, shannon_entropy,

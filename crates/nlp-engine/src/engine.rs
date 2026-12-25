@@ -142,6 +142,26 @@ pub(crate) fn resolve_context_word_id(reader: &ModelBundleReader, word_lower: &s
     None
 }
 
+/// The last words of the current sentence that may be remembered for this session. Parts of an
+/// address or a password are not among them, see [`style_profile::learnable`].
+fn finished_words_lower(state: &InputState) -> Vec<String> {
+    let text = state.whole_text();
+    let finished = &text[..text.rfind(char::is_whitespace).map_or(0, |at| at + 1)];
+    let start = finished
+        .char_indices()
+        .rev()
+        .find(|&(at, c)| {
+            matches!(c, '\n' | '\r')
+                || (c.is_whitespace() && finished[..at].ends_with(['.', '!', '?']))
+        })
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    style_profile::context_of_chunk(&finished[start..])
+        .unwrap_or_default()
+        .iter()
+        .map(|w| tr_to_lowercase(w))
+        .collect()
+}
+
 /// Session recency cache tracking words and bigrams recently typed by the user.
 #[derive(Debug, Default)]
 struct SessionRecencyCache {
@@ -878,7 +898,7 @@ impl TurkishNlpEngine {
         let prev_lower = state.previous_words_in_sentence_lower(3);
         let mut cache_guard = self.session_cache.lock().ok();
         if let Some(cache) = cache_guard.as_deref_mut() {
-            cache.observe_context(&prev_lower);
+            cache.observe_context(&finished_words_lower(state));
         }
         let cache_ref = cache_guard.as_deref();
         let last_word_str = prev_lower.last().map(String::as_str).unwrap_or("");
@@ -1675,7 +1695,7 @@ impl TurkishNlpEngine {
         }
         let mut cache_guard = self.session_cache.lock().ok();
         if let Some(cache) = cache_guard.as_deref_mut() {
-            cache.observe_context(&prev_lower);
+            cache.observe_context(&finished_words_lower(state));
         }
         let cache_ref = cache_guard.as_deref();
 
@@ -3107,6 +3127,16 @@ mod tests {
         assert_eq!(word_end("sonra mitr").as_deref(), Some("asko"));
         engine.clear_session_cache();
         assert_eq!(next("zargon velibor "), None);
+    }
+
+    #[test]
+    fn the_session_remembers_no_part_of_an_address() {
+        let seen = |text: &str| finished_words_lower(&InputState::from_text(text));
+        assert_eq!(seen("bana Kerem'i sor"), ["bana", "kerem'i"]);
+        assert_eq!(seen("Tamam. sonra geldim, "), ["sonra", "geldim"]);
+        assert_eq!(seen("bana ayse.yil"), ["bana"]);
+        assert!(seen("bana ayse.yilmaz@ornek.com ").is_empty());
+        assert_eq!(seen("bana ayse.yilmaz@ornek.com yaz "), ["yaz"]);
     }
 
     #[test]
