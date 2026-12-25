@@ -3013,6 +3013,19 @@ mod tests {
         assert!(ctrl.active_suggestion().is_none());
     }
 
+    /// Ticks at `now_ms` until the background provider's suggestion is shown. How long that takes
+    /// depends on how busy the computer is.
+    fn tick_until_semantic(ctrl: &mut TestController, now_ms: u64) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let shown = |c: &TestController| {
+            c.active_suggestion().is_some_and(|s| s.source() == SuggestionSource::Semantic)
+        };
+        while !shown(ctrl) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            ctrl.tick(now_ms);
+        }
+    }
+
     /// Ticks at `now_ms` long enough for a background provider to deliver its result.
     fn tick_until_delivered(ctrl: &mut TestController, now_ms: u64) {
         for _ in 0..40 {
@@ -3028,7 +3041,7 @@ mod tests {
         type_text(&mut ctrl, "teş", 100);
         ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
             .unwrap();
-        tick_until_delivered(&mut ctrl, 900);
+        tick_until_semantic(&mut ctrl, 900);
         assert_eq!(ctrl.active_suggestion().unwrap().display_text(), " ederim");
         assert_eq!(ctrl.suggestion_shown_at_ms(), Some(900));
     }
@@ -3060,6 +3073,10 @@ mod tests {
         type_text(&mut ctrl, "teş", 100);
         ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
             .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while provider.0.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         tick_until_delivered(&mut ctrl, 900);
         assert!(provider.0.load(Ordering::Acquire) > 0);
         assert_eq!(ctrl.active_suggestion().unwrap().display_text(), " ler");
@@ -3523,8 +3540,7 @@ mod tests {
             timestamp_ms: 2020,
         })
         .unwrap();
-        thread::sleep(Duration::from_millis(25));
-        ctrl.tick(2060);
+        tick_until_semantic(&mut ctrl, 2060);
         assert_eq!(sem_calls.load(Ordering::Acquire), 1);
         assert_eq!(
             ctrl.active_suggestion(),
@@ -3543,10 +3559,9 @@ mod tests {
 
     #[test]
     fn the_small_model_steps_in_while_the_large_one_is_off() {
-        // The model file is not part of the repository; without it there is nothing to test.
-        let file = "artifacts/tier15/trflow-30m-q8_0.gguf";
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let Some(path) = root.ancestors().map(|d| d.join(file)).find(|p| p.is_file()) else {
+        let test = "the_small_model_steps_in_while_the_large_one_is_off";
+        let Some(path) = semantic_llm::test_support::real_model(env!("CARGO_MANIFEST_DIR"), test)
+        else {
             return;
         };
         let small = BuiltinProvider::open(&path, semantic_llm::BUILTIN_RULES).unwrap();
@@ -3617,8 +3632,7 @@ mod tests {
 
         // Once the user pauses for 350 ms (t=1350), ONE clean Gemini request fires!
         ctrl.tick(1350);
-        thread::sleep(Duration::from_millis(25));
-        ctrl.tick(1380);
+        tick_until_semantic(&mut ctrl, 1380);
         assert_eq!(sem_calls.load(Ordering::Acquire), 1);
         assert_eq!(
             ctrl.active_suggestion(),
@@ -3632,13 +3646,7 @@ mod tests {
 
     #[test]
     fn tier15_memory_respects_privacy_gates_retraction_forget_and_reset() {
-        let file = "artifacts/tier15/trflow-30m-q8_0.gguf";
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let Some(path) = root.ancestors().map(|d| d.join(file)).find(|p| p.is_file()) else {
-            return;
-        };
-        let builtin =
-            Arc::new(BuiltinProvider::open(&path, semantic_llm::BUILTIN_RULES).expect("model loads"));
+        let builtin = tiny_model();
         let mut ctrl = make_controller().with_builtin_model(Arc::clone(&builtin));
 
         let type_word = |c: &mut TestController, word: &str, t: u64| {
@@ -3722,11 +3730,15 @@ mod tests {
     type LearningController =
         DaemonController<MockPlatform, StubEngine, style_profile::LocalStyleProfile, MockRenderer>;
 
-    /// A controller with the real stores. The model in it is a tiny one that is always at hand.
-    fn learning_controller() -> (LearningController, Arc<BuiltinProvider>) {
+    /// A model that is always at hand, for what does not depend on its predictions.
+    fn tiny_model() -> Arc<BuiltinProvider> {
         let path = semantic_llm::test_support::tiny_model();
-        let model =
-            Arc::new(BuiltinProvider::open(&path, semantic_llm::BUILTIN_RULES).unwrap());
+        Arc::new(BuiltinProvider::open(&path, semantic_llm::BUILTIN_RULES).unwrap())
+    }
+
+    /// A controller with the real stores and the tiny model.
+    fn learning_controller() -> (LearningController, Arc<BuiltinProvider>) {
+        let model = tiny_model();
         let ctrl = DaemonController::new(
             MockPlatform::new_verified(),
             StubEngine,
@@ -3766,6 +3778,8 @@ mod tests {
 
     #[test]
     fn no_part_of_an_address_or_a_password_reaches_any_store() {
+        let (mut ctrl, model) = learning_controller();
+        let untouched = stored(&ctrl, &model);
         for secret in [
             "ayseyilmazoglu84@gmail.com",
             "ayseyilmazoglu84@gmail.com,",
@@ -3775,8 +3789,6 @@ mod tests {
             "şifrem:zumrut2026",
             "Kerem.Zumrut@kale.com.tr.",
         ] {
-            let (mut ctrl, model) = learning_controller();
-            let untouched = stored(&ctrl, &model);
             for _ in 0..4 {
                 for end in [" ", "\n", "\t"] {
                     press(&mut ctrl, &format!("{secret}{end}"));
@@ -3897,9 +3909,9 @@ mod tests {
 
     #[test]
     fn every_spelling_of_the_apostrophe_is_the_same_word() {
+        let (mut ctrl, model) = learning_controller();
         for typed in ["Kerem'in", "Kerem\u{2019}in", "'Kerem'in", "\u{2018}Kerem\u{2019}in\u{2019}"] {
             for forgotten in ["Kerem'in", "kerem\u{2019}in", "'kerem'in", "Kerem'in'"] {
-                let (mut ctrl, model) = learning_controller();
                 ctrl.style.record_word(AppCategory::General, &[], typed);
                 model.record_word("", None, typed, AppCategory::General);
                 let before = model.memory_snapshot();
@@ -3938,13 +3950,7 @@ mod tests {
 
     #[test]
     fn a_failed_style_reset_still_clears_the_word_memory() {
-        let model = Arc::new(
-            BuiltinProvider::open(
-                &semantic_llm::test_support::tiny_model(),
-                semantic_llm::BUILTIN_RULES,
-            )
-            .unwrap(),
-        );
+        let model = tiny_model();
         let mut ctrl = make_controller().with_builtin_model(Arc::clone(&model));
         model.pin_word("VadiDB", AppCategory::General).unwrap();
         ctrl.style.fail_reset = true;

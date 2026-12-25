@@ -42,7 +42,7 @@ impl WordMemoryFile {
     #[must_use]
     pub fn open(path: impl Into<PathBuf>, model: &BuiltinProvider) -> Self {
         let path = path.into();
-        let problem = match read_patiently(&path) {
+        let problem = match read_patiently(&path, || thread::sleep(ATTEMPT_PAUSE)) {
             Ok(None) => None,
             Ok(Some(Stored::Encrypted(bytes))) => model.load_memory_bytes(&bytes).err().map(|err| {
                 warn!(error = %err, "Word memory file has unknown contents");
@@ -143,13 +143,13 @@ impl WordMemoryFile {
     }
 }
 
-fn read_patiently(path: &Path) -> Result<Option<Stored>, ReadError> {
+fn read_patiently(path: &Path, mut pause: impl FnMut()) -> Result<Option<Stored>, ReadError> {
     let mut result = secure_file::read(path);
     for _ in 1..OPEN_ATTEMPTS {
         if !matches!(result, Err(ReadError::Unreadable(_))) {
             break;
         }
-        thread::sleep(ATTEMPT_PAUSE);
+        pause();
         result = secure_file::read(path);
     }
     result
@@ -265,13 +265,9 @@ mod tests {
         assert_eq!(words(&third), ["PoyrazAPI"]);
 
         // A lock that is gone in a moment is not worth a word.
-        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        let release = thread::spawn(move || {
-            thread::sleep(ATTEMPT_PAUSE / 2);
-            drop(lock);
-        });
-        assert_eq!(WordMemoryFile::open(&path, &model()).problem(), None);
-        release.join().unwrap();
+        let mut lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).ok();
+        assert!(lock.is_some());
+        assert!(read_patiently(&path, || lock = None).is_ok());
     }
 
     #[test]

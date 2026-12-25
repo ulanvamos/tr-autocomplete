@@ -7,14 +7,16 @@ use std::sync::OnceLock;
 
 use crate::tokenizer::build_gpt2_byte_tables;
 
-/// Finds the real model from `manifest_dir`, also from a git worktree below the repository.
+/// Finds the real model from `manifest_dir`, also from a git worktree below the repository. The
+/// variable `TRFLOW_TEST_MODEL` can name one that is somewhere else.
 /// Without it says on the screen that `test` is skipped; a passing test's own output is hidden.
 #[must_use]
 pub fn real_model(manifest_dir: &str, test: &str) -> Option<PathBuf> {
     let file = "artifacts/tier15/trflow-30m-q8_0.gguf";
-    let found = Path::new(manifest_dir)
-        .ancestors()
-        .map(|dir| dir.join(file))
+    let named = std::env::var_os("TRFLOW_TEST_MODEL").map(PathBuf::from);
+    let found = named
+        .into_iter()
+        .chain(Path::new(manifest_dir).ancestors().map(|dir| dir.join(file)))
         .find(|path| path.is_file());
     if found.is_none() {
         let _ = writeln!(std::io::stderr(), "ATLANDI (model dosyası yok): {test}");

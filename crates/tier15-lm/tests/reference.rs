@@ -1,22 +1,18 @@
 //! Compares the engine with llama.cpp. The model file is not part of the repository; without it
-//! (as on the build server) these tests have nothing to check and pass.
+//! (as on the build server) these tests have nothing to check and say so.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use tier15_lm::Tier15Model;
 
-fn model() -> Option<Arc<Tier15Model>> {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let file = "artifacts/tier15/trflow-30m-q8_0.gguf";
-    // Also found from a git worktree below the repository.
-    let path = root.ancestors().map(|d| d.join(file)).find(|p| p.is_file())?;
+fn model(test: &str) -> Option<Arc<Tier15Model>> {
+    let path = tier15_lm::test_support::real_model(env!("CARGO_MANIFEST_DIR"), test)?;
     Some(Tier15Model::open(path, 2).expect("the model loads"))
 }
 
 #[test]
 fn tokens_and_probabilities_match_llama_cpp() {
-    let Some(model) = model() else { return };
+    let Some(model) = model("tokens_and_probabilities_match_llama_cpp") else { return };
     // Token ids and the three likeliest next tokens from llama-server b12600 on the same file.
     type Case = (&'static str, &'static [u32], [(usize, f32); 3]);
     let cases: [Case; 3] = [
@@ -43,7 +39,7 @@ fn tokens_and_probabilities_match_llama_cpp() {
 
 #[test]
 fn typed_letters_narrow_the_answer_down() {
-    let Some(model) = model() else { return };
+    let Some(model) = model("typed_letters_narrow_the_answer_down") else { return };
     let mut state = model.new_state();
     let next = model.next_words(&mut state, "Çok teşekkür", 3);
     let all = model.pieces(&next, "", 20);

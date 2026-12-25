@@ -513,19 +513,17 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use tier15_lm::test_support;
 
     /// `None` without the model file, which is not part of the repository.
-    fn provider() -> Option<BuiltinProvider> {
-        let file = "artifacts/tier15/trflow-30m-q8_0.gguf";
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let path = root.ancestors().map(|d| d.join(file)).find(|p| p.is_file())?;
+    fn provider(test: &str) -> Option<BuiltinProvider> {
+        let path = test_support::real_model(env!("CARGO_MANIFEST_DIR"), test)?;
         Some(BuiltinProvider::open(&path, BUILTIN_RULES).expect("the model loads"))
     }
 
     #[test]
     fn one_answer_serves_the_whole_word() {
-        let Some(p) = provider() else { return };
+        let Some(p) = provider("one_answer_serves_the_whole_word") else { return };
         let result = p.predict_sync(&InputState::from_text("Çok teşekkür ")).expect("an answer");
         assert!(!result.shortlist.is_empty());
         let asked = p.current_generation_id();
@@ -541,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_note_answers_its_own_topic_only() {
-        let Some(p) = provider() else { return };
+        let Some(p) = provider("a_note_answers_its_own_topic_only") else { return };
         let likeliest = |text: &str| {
             let r = p.predict_sync(&InputState::from_text(text)).expect("an answer");
             r.shortlist[0].word.clone()
@@ -557,7 +555,7 @@ mod tests {
 
     #[test]
     fn contextual_memory_learns_oov_word_with_zero_extra_forward_pass_and_filters_pii() {
-        let Some(p) = provider() else { return };
+        let p = BuiltinProvider::open(&test_support::tiny_model(), BUILTIN_RULES).unwrap();
 
         // PII must be rejected cleanly
         p.record_word("Şifrem", Some("Şifrem"), "test@example.com", AppCategory::General);
