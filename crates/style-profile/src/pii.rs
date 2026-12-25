@@ -422,8 +422,14 @@ fn is_secret_or_password_like(s: &str) -> bool {
     false
 }
 
-/// `3.katta!`, `%50'sinden`: a small number with a Turkish ending, maybe at the end of a question.
+/// `3.katta!`, `%50'sinden`, `2026'daki?`: a small number or a year with a Turkish ending, maybe
+/// at the end of a question.
 fn is_number_with_ending(s: &str) -> bool {
+    if let Some((year, ending)) = s.split_once(is_apostrophe) {
+        if is_year(year) && is_ending(ending) && ending.chars().count() <= LONGEST_ENDING + 1 {
+            return true;
+        }
+    }
     let s = s.trim_start_matches('%').trim_end_matches(['!', '?', '.']);
     let Some(at) = s.find(|c: char| c == '.' || is_apostrophe(c)) else {
         return false;
@@ -501,9 +507,22 @@ pub fn is_sensitive_or_pii(token: &str) -> bool {
         || trimmed
             .trim_start_matches(is_apostrophe)
             .split_once(is_apostrophe)
-            .is_some_and(|(stem, _)| {
-                !is_year(stem) && !is_date(stem) && !is_price(stem) && is_sensitive_part(stem)
+            .is_some_and(|(stem, ending)| {
+                let everyday = is_year(stem) || is_date(stem) || is_price(stem);
+                if is_ending(ending) {
+                    !everyday && is_sensitive_part(stem)
+                } else {
+                    let digits = trimmed.bytes().filter(u8::is_ascii_digit).count();
+                    digits >= CODE_DIGITS || is_sensitive_part(stem)
+                }
             })
+}
+
+/// What Turkish puts behind an apostrophe: letters, maybe with the end of the sentence.
+fn is_ending(s: &str) -> bool {
+    s.trim_end_matches(['!', '?', '.', ',', '\u{2026}'])
+        .chars()
+        .all(|c| c.is_alphabetic() || is_apostrophe(c))
 }
 
 /// Everything [`is_sensitive_or_pii`] checks except short plain numbers.
@@ -538,7 +557,8 @@ pub fn is_sensitive_chunk(chunk: &str) -> bool {
             quote(c) || matches!(c, ')' | ']' | '}' | '>' | ',' | ';' | ':' | '.' | '\u{2026}')
         });
     // The comma would split it into two numbers.
-    if is_price(bare.split(is_apostrophe).next().unwrap_or(bare)) {
+    let (stem, ending) = bare.split_once(is_apostrophe).unwrap_or((bare, ""));
+    if is_price(stem) && is_ending(ending) {
         return false;
     }
     let core = bare.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | ':' | '/'));
@@ -561,20 +581,47 @@ pub fn names_a_password(text: &str) -> bool {
         let plain = ascii_fold_tr(&tr_to_lowercase(word));
         ["sifre", "parola", "password"].iter().any(|w| plain.contains(w))
     };
-    let may_be_one = |word: &str| {
-        let word = word.trim_end_matches(['.', ',', ';', '!', '?', '\u{2026}', '"', ')', '\u{201D}']);
-        let capital_inside = word
-            .chars()
-            .zip(word.chars().skip(1))
-            .any(|(a, b)| a.is_lowercase() && b.is_uppercase());
-        capital_inside
-            || word.bytes().any(|b| b.is_ascii_digit())
-            || word.contains(|c| PASSWORD_MARKS.contains(c))
-    };
-    names_one(text)
-        && text
-            .split(|c: char| c.is_whitespace() || matches!(c, ':' | '='))
-            .any(may_be_one)
+    if !names_one(text) {
+        return false;
+    }
+    // In a text of capitals alone they say nothing.
+    let shouted = !text.chars().any(char::is_lowercase);
+    let mut starts_sentence = true;
+    text.split(|c: char| c.is_whitespace() || matches!(c, ':' | '='))
+        .filter(|word| !word.is_empty())
+        .any(|word| {
+            let first = std::mem::replace(
+                &mut starts_sentence,
+                word.ends_with(['.', '!', '?', '\u{2026}']),
+            );
+            looks_like_a_password(word)
+                || (!first && !shouted && !names_one(word) && is_oddly_capitalised(word))
+        })
+}
+
+/// A digit, a mark or a capital inside the word.
+fn looks_like_a_password(word: &str) -> bool {
+    let word =
+        word.trim_end_matches(['.', ',', ';', '!', '?', '\u{2026}', '"', ')', '\u{201D}']);
+    let capital_inside = word
+        .chars()
+        .zip(word.chars().skip(1))
+        .any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+    capital_inside
+        || word.bytes().any(|b| b.is_ascii_digit())
+        || word.contains(|c| PASSWORD_MARKS.contains(c))
+}
+
+/// `Kirazagaci!`, `KIRAZAGACI`, `Kiraz-Agaci`. Names look like this too, abbreviations and `Wi-Fi`
+/// do not.
+fn is_oddly_capitalised(word: &str) -> bool {
+    let plain = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let starts_big = plain.starts_with(char::is_uppercase);
+    let all_big = plain.chars().count() >= 5 && plain.chars().all(char::is_uppercase);
+    let joined = plain
+        .split_once('-')
+        .is_some_and(|(a, b)| a.chars().count() >= 3 && b.chars().count() >= 3);
+    starts_big && (word.contains('!') || all_big || joined)
 }
 
 #[cfg(test)]
@@ -825,6 +872,50 @@ mod tests {
             "Ahmet e-posta şifresini yine unutmuş!",
             "\"Şifre\" sözcüğünü İzmir'de duydum...",
             "ZumrutKale adında bir yer",
+        ] {
+            assert!(!names_a_password(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn a_year_or_a_price_excuses_only_a_turkish_ending() {
+        for sensitive in [
+            "12,50'ayse@ornek.com",
+            "12,50'TR330006100519786457841326",
+            "12,50'4543590012345674",
+            "1987'4321",
+            "25.12.2026'4321",
+            "1987\u{2019}4321!",
+        ] {
+            assert!(is_sensitive_chunk(sensitive), "{sensitive}");
+        }
+        assert!(is_sensitive_or_pii("1987'4321"));
+        for allowed in ["12,50'ye", "1453'te", "2026'daki?", "2025'ten!", "2026'da,", "25.12.2026'da!"] {
+            assert!(!is_sensitive_chunk(allowed), "{allowed}");
+        }
+        assert!(is_sensitive_chunk("2026.zumrut!"));
+    }
+
+    #[test]
+    fn beside_the_word_password_a_capital_is_enough_to_doubt() {
+        for sensitive in [
+            "Yeni şifrem Kirazagaci! oldu",
+            "Yeni şifrem Kirazagaci!",
+            "şifrem:Kirazagaci!",
+            "Yeni şifrem KIRAZAGACI oldu",
+            "Yeni şifrem Kiraz-Agaci oldu",
+        ] {
+            assert!(names_a_password(sensitive), "{sensitive}");
+        }
+        for allowed in [
+            "Yeni şifrem oldu!",
+            "Tamam! Şifremi değiştirdim",
+            "Şifre değişti. Tamam!",
+            "Yeni Şifrem!",
+            "Wi-Fi şifresi ne?",
+            "e-Devlet şifremi unuttum",
+            "Ahmet TC ile SMS şifresi istedi",
+            "ŞİFREMİ UNUTTUM YARDIM EDİN",
         ] {
             assert!(!names_a_password(allowed), "{allowed}");
         }
