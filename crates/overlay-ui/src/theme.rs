@@ -3,10 +3,6 @@
 
 use std::time::{Duration, Instant};
 
-use windows::core::w;
-use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-
 /// Default interval between registry re-reads of `AppsUseLightTheme`.
 pub const DEFAULT_THEME_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -139,8 +135,13 @@ impl ThemeColors {
 /// Returns `Some(true)` if Windows apps use dark theme (`AppsUseLightTheme == 0`),
 /// `Some(false)` if apps use light theme (`AppsUseLightTheme != 0`), or `None` if
 /// the registry value cannot be queried.
+#[cfg(windows)]
 #[must_use]
 pub fn read_system_apps_dark_theme() -> Option<bool> {
+    use windows::core::w;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+
     let mut value: u32 = 1;
     let mut size = std::mem::size_of::<u32>() as u32;
 
@@ -163,6 +164,15 @@ pub fn read_system_apps_dark_theme() -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Whether macOS shows its dark appearance.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn read_system_apps_dark_theme() -> Option<bool> {
+    use objc2_foundation::{ns_string, NSUserDefaults};
+    let style = NSUserDefaults::standardUserDefaults().stringForKey(ns_string!("AppleInterfaceStyle"));
+    Some(style.is_some_and(|s| s.to_string() == "Dark"))
 }
 
 /// Cached theme resolver that respects per-caret theme overrides and refreshes the

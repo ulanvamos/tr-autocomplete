@@ -211,7 +211,7 @@ fn release_api() -> String {
 }
 
 fn curl() -> Command {
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = Command::new(crate::platform::CURL);
     let protocols = if cfg!(debug_assertions) { "=https,http" } else { "=https" };
     cmd.args(["-fsSL", "--proto", protocols, "--proto-redir", protocols])
         .args(["-A", "TRFlow"]);
@@ -234,6 +234,12 @@ fn fetch_latest_release() -> Option<ReleaseResponse> {
 
 fn newer_release(found: &ReleaseResponse, current: &str) -> Option<Release> {
     let version = newer_version(&found.tag_name, current)?;
+    // A release without a Mac version is none for a Mac. There the button opens the page.
+    let for_mac = format!("TRFlow-v{version}-mac.dmg");
+    if cfg!(target_os = "macos") {
+        found.assets.iter().find(|a| a.name == for_mac)?;
+        return Some(Release { version, package: None });
+    }
     let wanted = format!("TRFlow-v{version}-win64.zip");
     let package = found.assets.iter().find(|a| a.name == wanted).and_then(|a| {
         let sha256 = a.digest.as_deref()?.strip_prefix("sha256:")?;

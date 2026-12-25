@@ -22,6 +22,7 @@ use crate::hardware::scan_system_and_recommend;
 use crate::metrics::MetricsSnapshot;
 use crate::models::{pick_local_gguf_dialog, ModelCatalogSpec, ModelManager, ModelRole};
 use crate::notes::PersonalNotesStore;
+use crate::platform::monotonic_now_ms;
 use crate::update::UpdateStatus;
 use crate::apps::AppInfo;
 use crate::snippets::SnippetStore;
@@ -30,11 +31,30 @@ use semantic_llm::CLOUD_SERVICES;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const FAVICON_PNG_256: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trflow_brand_256.png"));
+#[cfg(windows)]
 const FAVICON_PNG_32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trflow_tray.png"));
 const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="3" y="3" width="58" height="58" rx="14" fill="#17211b"/><rect x="17" y="16" width="8.5" height="32" rx="2" fill="#fff"/><rect x="17" y="16" width="31" height="8" rx="2" fill="#fff"/><rect x="29.5" y="29" width="15.5" height="6.8" rx="2" fill="#b9ee1f"/><circle cx="43.5" cy="43.5" r="5.2" fill="#b9ee1f"/></svg>"##;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const SESSION_TOKEN_PLACEHOLDER: &str = "__TRFLOW_TOKEN__";
+
+/// Words of the page that are different on a Mac.
+const MAC_WORDS: [(&str, &str); 9] = [
+    ("Ctrl + Alt + P her yerde çalışır", "⌃⌥P her yerde çalışır"),
+    ("Ctrl + Boşluk", "⌃ Boşluk"),
+    ("Windows açılınca", "Mac açılınca"),
+    ("Windows ile başlatma açıldı", "Mac açılınca kendiliğinden başlar"),
+    ("senin Windows oturumunla", "senin Mac hesabınla"),
+    (r"%LOCALAPPDATA%\TrAutocomplete\", "~/Library/Application Support/TRFlow/"),
+    ("Windows DPAPI ile", "Anahtar Zinciri'ndeki bir anahtarla"),
+    ("Harf ve rakamlar Ctrl ile.", "Harf ve rakamlar ⌃ ile."),
+    ("F8 ya da Ctrl + B.", "F8 ya da ⌃B."),
+];
+
+fn page_for_this_system() -> String {
+    let words = if cfg!(target_os = "macos") { &MAC_WORDS[..] } else { &[] };
+    words.iter().fold(DASHBOARD_HTML.to_string(), |page, (from, to)| page.replace(from, to))
+}
 
 /// Generates a 32-hex-character per-session CSRF/auth token using OS-seeded `RandomState`
 /// mixed with process ID, wall-clock nanoseconds, and a monotonic counter.
@@ -107,6 +127,8 @@ pub struct DashboardStateSnapshot {
     pub recent_apps: Vec<AppInfo>,
     /// Programs the user switched TR Flow off for.
     pub disabled_apps: Vec<AppInfo>,
+    /// macOS has not been told yet that TR Flow may read and type text.
+    pub needs_permission: bool,
 }
 
 /// The user's own cloud API as chosen in the settings (never contains a key).
@@ -164,6 +186,7 @@ impl Default for DashboardStateSnapshot {
             cloud: CloudStatus::default(),
             recent_apps: Vec::new(),
             disabled_apps: Vec::new(),
+            needs_permission: false,
         }
     }
 }
@@ -358,7 +381,7 @@ impl DashboardServer {
 
         let (cmd_tx, cmd_rx) = unbounded::<DashboardCommand>();
         let session_token = Arc::new(generate_session_token());
-        let rendered_html = Arc::new(DASHBOARD_HTML.replace(
+        let rendered_html = Arc::new(page_for_this_system().replace(
             SESSION_TOKEN_PLACEHOLDER,
             session_token.as_str(),
         ));
@@ -472,13 +495,26 @@ pub fn open_dashboard_window(url: &str) {
             move || open_browser_window(&browser_url),
         );
     }
-    #[cfg(not(windows))]
-    open_browser_window(url);
+    #[cfg(target_os = "macos")]
+    {
+        let settings =
+            crate::settings::UserSettings::load_or_default(&crate::settings::UserSettings::default_path());
+        crate::panel_window::open(url, settings.theme == "dark", FAVICON_PNG_256);
+    }
+}
+
+/// Opens the dashboard in the user's browser.
+#[cfg(not(windows))]
+pub fn open_browser_window(url: &str) {
+    if let Err(err) = Command::new("/usr/bin/open").arg(url).spawn() {
+        warn!(error = %err, "Failed to open dashboard window");
+    }
 }
 
 /// Launches the dashboard URL in a centered Edge/Chrome `--app` desktop window with a clean
 /// ~16:10 aspect ratio, dedicated profile dir (so window geometry & favicon stick), and a
 /// post-launch Win32 centering + custom icon polisher.
+#[cfg(windows)]
 pub fn open_browser_window(url: &str) {
     let (w_dip, h_dip, x_dip, y_dip, w_px, h_px, x_px, y_px) = compute_centered_window_geometry();
     let app_arg = format!("--app={url}");
@@ -519,7 +555,6 @@ pub fn open_browser_window(url: &str) {
     }
 
     if launched {
-        #[cfg(windows)]
         spawn_window_center_and_icon_polisher(x_px, y_px, w_px, h_px);
         return;
     }
@@ -531,8 +566,8 @@ pub fn open_browser_window(url: &str) {
 }
 
 /// Computes centered desktop app geometry (both DIPs for Chromium flags and physical pixels for Win32).
+#[cfg(windows)]
 fn compute_centered_window_geometry() -> (i32, i32, i32, i32, i32, i32, i32, i32) {
-    #[cfg(windows)]
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::UI::HiDpi::GetDpiForSystem;
@@ -575,11 +610,6 @@ fn compute_centered_window_geometry() -> (i32, i32, i32, i32, i32, i32, i32, i32
         let y_dip = ((y_px as f32) / scale).round() as i32;
 
         (w_dip, h_dip, x_dip, y_dip, w_px, h_px, x_px, y_px)
-    }
-
-    #[cfg(not(windows))]
-    {
-        (1180, 730, 140, 90, 1180, 730, 140, 90)
     }
 }
 
@@ -847,7 +877,7 @@ fn handle_connection(
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            last_client_ms.store(win_platform::monotonic_now_ms(), Ordering::Relaxed);
+            last_client_ms.store(monotonic_now_ms(), Ordering::Relaxed);
             write_response(&mut stream, "200 OK", "text/html; charset=utf-8", rendered_html)
         }
         ("GET", "/favicon.svg") => write_response(
@@ -865,7 +895,7 @@ fn handle_connection(
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
         }
         ("GET", "/api/state") => {
-            last_client_ms.store(win_platform::monotonic_now_ms(), Ordering::Relaxed);
+            last_client_ms.store(monotonic_now_ms(), Ordering::Relaxed);
             let snap = shared_state
                 .lock()
                 .map(|g| g.clone())
@@ -1432,6 +1462,15 @@ fn handle_connection(
             let _ = cmd_tx.send(DashboardCommand::ResetAllData { reply: tx });
             write_result(&mut stream, wait_reply(&rx))
         }
+        ("POST", "/api/permission") => {
+            crate::platform::open_permission_settings();
+            write_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                r#"{"ok":true}"#,
+            )
+        }
         ("POST", "/api/update/install") => {
             let (tx, rx) = bounded(1);
             let _ = cmd_tx.send(DashboardCommand::InstallUpdate { reply: tx });
@@ -1659,6 +1698,19 @@ mod tests {
         let mut resp = String::new();
         stream.read_to_string(&mut resp).unwrap();
         resp
+    }
+
+    #[test]
+    fn every_word_for_the_mac_replaces_something() {
+        for (from, _) in MAC_WORDS {
+            assert!(DASHBOARD_HTML.contains(from), "{from}");
+        }
+        let page = MAC_WORDS.iter().fold(DASHBOARD_HTML.to_string(), |p, (a, b)| p.replace(a, b));
+        let shown = page.split("<body>").nth(1).unwrap();
+        for word in ["Windows", "Ctrl + "] {
+            let line = shown.lines().find(|l| l.contains(word) && !l.trim_start().starts_with("//"));
+            assert_eq!(line, None, "{word}");
+        }
     }
 
     #[test]

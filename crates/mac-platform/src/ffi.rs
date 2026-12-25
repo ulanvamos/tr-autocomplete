@@ -47,6 +47,7 @@ extern "C" {
 
     fn CFRelease(value: CFTypeRef);
     fn CFRetain(value: CFTypeRef) -> CFTypeRef;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     pub fn CFGetTypeID(value: CFTypeRef) -> usize;
     pub fn CFStringGetTypeID() -> usize;
     pub fn CFBooleanGetTypeID() -> usize;
@@ -273,6 +274,12 @@ impl Cf {
     #[must_use]
     pub fn raw(&self) -> CFTypeRef {
         self.0.as_ptr()
+    }
+
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        // SAFETY: Both objects are alive.
+        unsafe { CFEqual(self.raw(), other.raw()) != 0 }
     }
 
     fn is(&self, kind: usize) -> bool {

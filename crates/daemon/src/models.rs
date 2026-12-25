@@ -697,7 +697,7 @@ impl ModelManager {
                 }
 
                 info!(model = %model_id, url = %url, "Starting background GGUF download");
-                let mut cmd = Command::new("curl.exe");
+                let mut cmd = Command::new(crate::platform::CURL);
                 cmd.args([
                     "-L",
                     "--fail",
@@ -729,7 +729,7 @@ impl ModelManager {
                         set_dl_error(
                             &downloads,
                             &model_id,
-                            format!("curl.exe başlatılamadı: {e}"),
+                            format!("İndirme başlatılamadı: {e}"),
                         );
                         return;
                     }
@@ -1204,7 +1204,7 @@ fn load_initial_catalog(cache_path: &Path) -> LoadedCatalog {
 }
 
 fn fetch_and_cache_remote_catalog(cache_path: &Path) -> Result<LoadedCatalog, String> {
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = Command::new(crate::platform::CURL);
     cmd.args([
         "-fsSL",
         "--max-time",
@@ -1349,11 +1349,8 @@ pub fn pick_local_gguf_dialog(title: &str) -> Option<PathBuf> {
     }
 }
 
-#[cfg(not(windows))]
-#[must_use]
-pub fn pick_local_gguf_dialog(_title: &str) -> Option<PathBuf> {
-    None
-}
+#[cfg(target_os = "macos")]
+pub use crate::mac::pick_gguf as pick_local_gguf_dialog;
 
 fn set_dl_error(downloads: &Arc<Mutex<HashMap<String, DownloadState>>>, id: &str, msg: String) {
     if let Ok(mut g) = downloads.lock() {

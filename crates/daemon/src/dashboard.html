@@ -84,6 +84,13 @@
     #window-buttons { position: fixed; top: 24px; right: 16px; z-index: 115; display: none; gap: 2px; }
     .own-window #window-buttons { display: flex; }
     .own-window header { padding-right: 112px; }
+    /* A Mac window brings its own three buttons, on the left. */
+    .mac-window #window-buttons { display: none; }
+    .mac-window header { padding: 24px 52px 0 104px; }
+    #permission { align-items: center; justify-content: space-between; gap: 28px; flex-shrink: 0; margin: 22px 52px 0; padding: 18px 20px 18px 24px; border-radius: 16px; background: var(--ink); color: var(--on-ink); animation: rise 0.36s var(--out); }
+    #permission strong { display: block; font: 700 23px/1.25 var(--display); letter-spacing: -0.5px; }
+    #permission span { font-size: 16px; opacity: 0.86; }
+    #permission button { flex-shrink: 0; padding: 11px 18px; border-radius: 11px; background: #b9ee1f; color: #17211b; font-weight: 700; font-size: 16px; }
     #window-buttons button { display: grid; place-items: center; width: 38px; height: 40px; border-radius: 10px; transition: background-color 0.16s, color 0.16s; }
     #window-buttons button:hover { background: var(--fill); }
     #window-buttons #btn-window-close:hover { background: var(--ink); color: var(--on-ink); }
@@ -396,6 +403,10 @@
       </button>
     </div>
   </header>
+  <div id="permission" role="alert" style="display:none;">
+    <div><strong>Yazabilmem için bir iznin gerekiyor.</strong><span>Açılan listede TR Flow'u aç. Tuşları, imlecin yerini ve öneriyi yazmayı bu izin kapsar; verdiğin an çalışmaya başlarım.</span></div>
+    <button id="btn-permission">Listeyi aç</button>
+  </div>
 
   <main>
     <!-- Write -->
@@ -736,6 +747,10 @@
         if (e.button === 0 && top) ownWindow.postMessage("drag");
       });
     }
+
+    document.getElementById("btn-permission").addEventListener("click", () => {
+      postJson("/api/permission").catch((err) => toast("Ayarlar açılamadı: " + errorText(err)));
+    });
 
     // ==================== MARKER ====================
     const MARKERS = { flow: "#b9ee1f", notes: "#ff7cc4", snippets: "#ff9a6b", models: "#34dbe6", style: "#ffb71c", privacy: "#959dff" };
@@ -1365,7 +1380,7 @@
       const ribbon = document.getElementById("hw-ribbon");
       const facts = [
         p.gpu_name,
-        p.vram_mb >= 1024 ? (p.vram_mb / 1024).toFixed(1).replace(".", ",") + " GB ekran belleği" : "paylaşımlı ekran belleği",
+        p.gpu_vendor === "Apple" ? "ortak bellek" : p.vram_mb >= 1024 ? (p.vram_mb / 1024).toFixed(1).replace(".", ",") + " GB ekran belleği" : "paylaşımlı ekran belleği",
         (p.total_ram_mb / 1024).toFixed(0) + " GB RAM",
         p.cpu_cores + " çekirdek"
       ];
@@ -2526,6 +2541,7 @@
       renderUpdate(upd);
       setTextIfChanged(document.getElementById("app-version"), upd.current_version ? "Sürüm " + upd.current_version + "." : "");
       renderCloud(s);
+      setDisplayIfChanged(document.getElementById("permission"), s.needs_permission ? "flex" : "none");
       renderApps(s);
       document.getElementById("sw-chain").checked = !!s.chain_suggestions;
       document.getElementById("sw-alternatives").checked = !!s.show_alternatives;

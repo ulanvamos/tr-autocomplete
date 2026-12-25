@@ -213,8 +213,7 @@ impl UsageStore {
     }
 }
 
-/// Local calendar day as days since 1970-01-01. The app only runs on Windows; other targets, which
-/// exist so the crate compiles there, use the UTC day.
+/// Local calendar day as days since 1970-01-01.
 #[must_use]
 pub fn local_day() -> i64 {
     #[cfg(windows)]
@@ -223,16 +222,21 @@ pub fn local_day() -> i64 {
         let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         days_from_civil(i64::from(t.wYear), i64::from(t.wMonth), i64::from(t.wDay))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| (d.as_secs() / 86_400) as i64)
+        // SAFETY: `localtime_r` fills `t` for a time the first call returned, or returns null and
+        // leaves the zeros, which are a valid value too.
+        let t = unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut t: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&now, &mut t);
+            t
+        };
+        days_from_civil(i64::from(t.tm_year) + 1900, i64::from(t.tm_mon) + 1, i64::from(t.tm_mday))
     }
 }
 
 /// Howard Hinnant's `days_from_civil`.
-#[cfg_attr(not(windows), allow(dead_code))]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);

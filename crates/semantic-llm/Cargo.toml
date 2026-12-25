@@ -25,5 +25,10 @@ unicode-segmentation.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Networking_WinHttp", "Win32_Security", "Win32_System_JobObjects"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

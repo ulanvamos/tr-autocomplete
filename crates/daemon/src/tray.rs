@@ -2,11 +2,10 @@
 //! context menu, and `PerMonitorV2` DPI awareness initialization.
 
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 
 use core_types::CoreError;
-use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
-use tracing::{debug, info, warn};
+use crossbeam_channel::{unbounded, Receiver};
 
 /// Commands emitted by the system tray context menu or global `Ctrl+Alt+P` hotkey.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,18 +34,19 @@ pub enum TrayCommand {
 
 /// Shared state synchronized between the daemon loop and the tray UI thread.
 #[derive(Debug, Default)]
-struct TraySharedState {
-    paused: bool,
-    dock_visible: bool,
-    deasciify_enabled: bool,
-    semantic_enabled: bool,
-    semantic_backend_label: String,
-    accept_key_label: String,
+pub(crate) struct TraySharedState {
+    pub(crate) paused: bool,
+    pub(crate) dock_visible: bool,
+    pub(crate) deasciify_enabled: bool,
+    pub(crate) semantic_enabled: bool,
+    pub(crate) semantic_backend_label: String,
+    pub(crate) accept_key_label: String,
     /// Name of the program used last and whether suggestions are on there.
-    last_app: Option<(String, bool)>,
+    pub(crate) last_app: Option<(String, bool)>,
     /// Title, text and whether it is a warning.
-    pending_balloon: Option<(String, String, bool)>,
-    pending_status_dialog: Option<String>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // Shown at once there.
+    pub(crate) pending_balloon: Option<(String, String, bool)>,
+    pub(crate) pending_status_dialog: Option<String>,
 }
 
 /// Enables `PerMonitorV2` DPI awareness unconditionally at process startup.
@@ -56,6 +56,7 @@ struct TraySharedState {
 pub fn enable_per_monitor_v2_dpi_awareness() {
     #[cfg(windows)]
     {
+        use tracing::{debug, info};
         use windows::Win32::UI::HiDpi::{
             SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         };
@@ -94,6 +95,8 @@ pub fn write_wide_fixed<const N: usize>(dst: &mut [u16; N], text: &str) {
 pub struct TrayService {
     #[cfg(windows)]
     hwnd_raw: isize,
+    #[cfg(target_os = "macos")]
+    menu_bar: crate::mac::MenuBar,
     shared: Arc<Mutex<TraySharedState>>,
     join_handle: Option<JoinHandle<()>>,
 }
@@ -102,6 +105,10 @@ pub struct TrayService {
 mod win_impl {
     use super::*;
     use std::ffi::c_void;
+    use std::thread;
+
+    use crossbeam_channel::{bounded, Sender};
+    use tracing::{debug, info, warn};
     use std::mem::size_of;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -650,20 +657,22 @@ impl TrayService {
         }
         #[cfg(not(windows))]
         {
-            let (_tx, rx) = unbounded();
+            #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+            let (tx, rx) = unbounded();
+            let shared = Arc::new(Mutex::new(TraySharedState {
+                paused: initial_paused,
+                dock_visible: true,
+                deasciify_enabled: initial_deasciify,
+                semantic_enabled: true,
+                semantic_backend_label: "Kumru".to_string(),
+                accept_key_label: initial_accept_key_label.to_string(),
+                ..TraySharedState::default()
+            }));
             Ok((
                 Self {
-                    shared: Arc::new(Mutex::new(TraySharedState {
-                        paused: initial_paused,
-                        dock_visible: true,
-                        deasciify_enabled: initial_deasciify,
-                        semantic_enabled: true,
-                        semantic_backend_label: "Kumru".to_string(),
-                        accept_key_label: initial_accept_key_label.to_string(),
-                        last_app: None,
-                        pending_balloon: None,
-                        pending_status_dialog: None,
-                    })),
+                    #[cfg(target_os = "macos")]
+                    menu_bar: crate::mac::MenuBar::create(tx, Arc::clone(&shared)),
+                    shared,
                     join_handle: None,
                 },
                 rx,
@@ -735,6 +744,12 @@ impl TrayService {
         self.show_balloon(title, body, false);
     }
 
+    #[cfg(target_os = "macos")]
+    fn show_balloon(&self, title: &str, body: &str, _warning: bool) {
+        self.menu_bar.show_note(title, body);
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn show_balloon(&self, title: &str, body: &str, warning: bool) {
         if let Ok(mut guard) = self.shared.lock() {
             guard.pending_balloon = Some((title.to_string(), body.to_string(), warning));
@@ -745,6 +760,11 @@ impl TrayService {
 
     /// Displays the active application & style profile status dialog on the tray UI thread.
     pub fn show_status_dialog(&self, status_text: &str) {
+        #[cfg(target_os = "macos")]
+        {
+            let text = status_text.to_string();
+            std::thread::spawn(move || crate::mac::show_message("TR Flow", &text, false));
+        }
         if let Ok(mut guard) = self.shared.lock() {
             guard.pending_status_dialog = Some(status_text.to_string());
         }
@@ -761,6 +781,8 @@ impl TrayService {
                 self.hwnd_raw = 0;
             }
         }
+        #[cfg(target_os = "macos")]
+        self.menu_bar.remove();
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }

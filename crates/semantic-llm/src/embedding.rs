@@ -21,7 +21,9 @@ use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use crate::server::{allocate_free_local_port, CREATE_NO_WINDOW_FLAG, DEFAULT_LLAMA_SERVER_PATH};
+#[cfg(windows)]
+use crate::server::CREATE_NO_WINDOW_FLAG;
+use crate::server::{allocate_free_local_port, DEFAULT_LLAMA_SERVER_PATH};
 
 /// Default fallback path to a local Bilge GGUF model.
 pub const DEFAULT_EMBEDDING_MODEL_PATH: &str = "./artifacts/llm/trflow-bilge-mini-13l-rag-Q4_K_M.gguf";
@@ -157,6 +159,10 @@ pub struct EmbeddingServerConfig {
 
 impl Default for EmbeddingServerConfig {
     fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        let vector_cache_path = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join("Library/Application Support/TRFlow/bilge_note_vectors.dat");
+        #[cfg(not(target_os = "macos"))]
         let vector_cache_path = if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let mut p = PathBuf::from(local);
             p.push("TrAutocomplete");

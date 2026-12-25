@@ -1,7 +1,7 @@
 //! Programs TR Flow was recently used in, so the user can switch it off for one of them.
 
+use core_types::policy::{is_process_denylisted, normalize_process_basename};
 use serde::{Deserialize, Serialize};
-use win_platform::policy::{is_process_denylisted, normalize_process_basename};
 
 const MAX_RECENT: usize = 8;
 
@@ -88,7 +88,12 @@ fn display_name(id: &str) -> String {
     if !known.is_empty() {
         return known.to_string();
     }
-    let stem = id.strip_suffix(".exe").unwrap_or(id);
+    #[cfg(target_os = "macos")]
+    if let Some(title) = mac_platform::program_title(id) {
+        return title;
+    }
+    // Of a bundle identifier the last part says most.
+    let stem = id.strip_suffix(".exe").unwrap_or_else(|| id.rsplit('.').next().unwrap_or(id));
     let mut chars = stem.chars();
     chars.next().map_or_else(String::new, |c| {
         c.to_uppercase().collect::<String>() + chars.as_str()
@@ -110,5 +115,6 @@ mod tests {
         let names: Vec<_> = r.list().into_iter().map(|a| a.name).collect();
         assert_eq!(names, ["Word", "Chrome"]);
         assert_eq!(AppInfo::new("discord.exe").name, "Discord");
+        assert_eq!(AppInfo::new("com.example.Notlar").name, "Notlar");
     }
 }

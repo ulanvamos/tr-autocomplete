@@ -65,9 +65,24 @@ pub const CPU_PACKAGE: RuntimePackage = RuntimePackage {
     sha256: "e4d2fa1446471d3abc1de468a91744075b8ad0be3e180469526b57afde387777",
 };
 
+/// Metal build for Apple Silicon, the only one there is for Macs.
+pub const MAC_PACKAGE: RuntimePackage = RuntimePackage {
+    variant: "metal",
+    label: "GPU (Metal)",
+    url: "https://github.com/ggml-org/llama.cpp/releases/download/b13263/llama-b13263-bin-macos-arm64.tar.gz",
+    bytes: 17_537_202,
+    sha256: "e75a86a80bed55dc6b0e3cc21b9a49a6afebe5d44c05b80e6484750d85f121db",
+};
+
+/// Name of the program in the package.
+const SERVER_NAME: &str = if cfg!(windows) { "llama-server.exe" } else { "llama-server" };
+
 /// Picks the right build for the detected dedicated VRAM.
 #[must_use]
 pub fn package_for_vram(vram_mb: u64) -> RuntimePackage {
+    if cfg!(target_os = "macos") {
+        return MAC_PACKAGE;
+    }
     if vram_mb >= MIN_VULKAN_VRAM_MB {
         VULKAN_PACKAGE
     } else {
@@ -81,7 +96,7 @@ pub fn runtime_uses_gpu(server_path: &Path) -> bool {
     let Some(dir) = server_path.parent() else {
         return false;
     };
-    ["ggml-vulkan.dll", "ggml-cuda.dll", "ggml-hip.dll", "ggml-sycl.dll"]
+    ["ggml-vulkan.dll", "ggml-cuda.dll", "ggml-hip.dll", "ggml-sycl.dll", "libggml-metal.dylib"]
         .iter()
         .any(|dll| dir.join(dll).is_file())
 }
@@ -328,7 +343,7 @@ fn install(
     if server_path.is_file() {
         Ok(())
     } else {
-        Err("Paket açıldı ama llama-server.exe bulunamadı".into())
+        Err(format!("Paket açıldı ama {SERVER_NAME} bulunamadı"))
     }
 }
 
@@ -361,13 +376,13 @@ fn download(
     }
 
     // Relative output path + working directory keeps non-ASCII user folders out of the arguments.
-    let mut cmd = Command::new("curl.exe");
+    let mut cmd = Command::new(crate::platform::CURL);
     cmd.current_dir(work_root)
         .args(["-L", "--fail", "--silent", "--show-error"])
         .args(["--proto", "=https", "--proto-redir", "=https"])
         .args(["--retry", "3", "--connect-timeout", "15"])
         .args(["--continue-at", "-", "-o", zip_name, "--", package.url]);
-    let mut child = spawn_hidden(&mut cmd).map_err(|e| format!("curl.exe başlatılamadı: {e}"))?;
+    let mut child = spawn_hidden(&mut cmd).map_err(|e| format!("İndirme başlatılamadı: {e}"))?;
 
     let exit = loop {
         if cancel.load(Ordering::Acquire) {
@@ -396,14 +411,22 @@ fn download(
     Ok(())
 }
 
-pub(crate) fn extract_zip(work_root: &Path, zip_name: &str, staging_name: &str) -> Result<(), String> {
+fn tar_program() -> PathBuf {
+    if !cfg!(windows) {
+        return "/usr/bin/tar".into();
+    }
     // Full path: a `tar` from Git or MSYS earlier on PATH cannot read zip files.
     let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let tar = PathBuf::from(system_root).join("System32").join("tar.exe");
-    let mut cmd = Command::new(tar);
-    cmd.current_dir(work_root)
-        .args(["-xf", zip_name, "-C", staging_name]);
-    let mut child = spawn_hidden(&mut cmd).map_err(|e| format!("tar.exe başlatılamadı: {e}"))?;
+    PathBuf::from(system_root).join("System32").join("tar.exe")
+}
+
+pub(crate) fn extract_zip(work_root: &Path, zip_name: &str, staging_name: &str) -> Result<(), String> {
+    let mut cmd = Command::new(tar_program());
+    cmd.current_dir(work_root).args(["-xf", zip_name, "-C", staging_name]);
+    // The Mac package has everything in one folder.
+    #[cfg(target_os = "macos")]
+    cmd.args(["--strip-components", "1"]);
+    let mut child = spawn_hidden(&mut cmd).map_err(|e| format!("Paket açma aracı başlatılamadı: {e}"))?;
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         match child.try_wait() {
@@ -433,7 +456,7 @@ fn publish(staging: &Path, target_dir: &Path) -> Result<(), String> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| is_needed_runtime_file(n))
         .collect();
-    names.sort_by_key(|n| n.eq_ignore_ascii_case("llama-server.exe"));
+    names.sort_by_key(|n| n.eq_ignore_ascii_case(SERVER_NAME));
     let old: Vec<String> = fs::read_dir(target_dir)
         .map_err(|e| format!("Motor klasörü okunamadı: {e}"))?
         .flatten()
@@ -474,12 +497,17 @@ fn publish(staging: &Path, target_dir: &Path) -> Result<(), String> {
 
 fn is_runtime_library(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
+    if cfg!(target_os = "macos") {
+        return lower.ends_with(".dylib")
+            && ["libggml", "libllama", "libmtmd"].iter().any(|p| lower.starts_with(p));
+    }
     lower.ends_with(".dll") && (lower.starts_with("ggml") || lower.starts_with("llama"))
 }
 
 fn is_needed_runtime_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "llama-server.exe" || lower.ends_with(".dll") || lower.starts_with("license")
+    let library = if cfg!(target_os = "macos") { ".dylib" } else { ".dll" };
+    lower == SERVER_NAME || lower.ends_with(library) || lower.starts_with("license")
 }
 
 pub(crate) fn spawn_hidden(cmd: &mut Command) -> std::io::Result<Child> {
@@ -522,11 +550,16 @@ pub fn sha256_file_cancellable(path: &Path, cancel: &AtomicBool) -> Result<Optio
 mod tests {
     use super::*;
 
+    const MAC: bool = cfg!(target_os = "macos");
+    const LIB: &str = if MAC { "libggml.1.dylib" } else { "ggml.dll" };
+    const CPU_LIB: &str = if MAC { "libggml-cpu.dylib" } else { "ggml-cpu.dll" };
+    const GPU_LIB: &str = if MAC { "libggml-metal.dylib" } else { "ggml-vulkan.dll" };
+
     #[test]
     fn package_follows_dedicated_vram() {
-        assert_eq!(package_for_vram(6_141).variant, "vulkan");
-        assert_eq!(package_for_vram(128).variant, "cpu");
-        for p in [VULKAN_PACKAGE, CPU_PACKAGE] {
+        let expected = if cfg!(target_os = "macos") { ["metal"; 2] } else { ["vulkan", "cpu"] };
+        assert_eq!([6_141, 128].map(|mb| package_for_vram(mb).variant), expected);
+        for p in [VULKAN_PACKAGE, CPU_PACKAGE, MAC_PACKAGE] {
             assert!(p.url.starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
             assert_eq!(p.sha256.len(), 64);
         }
@@ -541,7 +574,7 @@ mod tests {
             Some(12_600)
         );
         assert_eq!(parse_build_number("garbage"), None);
-        for p in [VULKAN_PACKAGE, CPU_PACKAGE] {
+        for p in [VULKAN_PACKAGE, CPU_PACKAGE, MAC_PACKAGE] {
             let pinned = parse_build_number(p.url.replace("/b", "build ").as_str());
             assert!(
                 pinned.is_some_and(|b| b >= MIN_SUPPORTED_BUILD),
@@ -550,6 +583,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn hand_placed_vendor_build_is_never_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -565,7 +599,7 @@ mod tests {
     #[test]
     fn unreadable_version_keeps_the_runtime() {
         let dir = tempfile::tempdir().unwrap();
-        let server = dir.path().join("llama-server.exe");
+        let server = dir.path().join(SERVER_NAME);
         fs::write(&server, b"not a real exe").unwrap();
         assert!(!runtime_needs_update(&server));
         assert!(!runtime_needs_update(&dir.path().join("missing.exe")));
@@ -588,15 +622,15 @@ mod tests {
         let staging = dir.path().join("s");
         let target = dir.path().join("llama");
         fs::create_dir_all(&staging).unwrap();
-        for n in ["llama-server.exe", "ggml-vulkan.dll", "llama-cli.exe", "LICENSE-X"] {
+        for n in [SERVER_NAME, GPU_LIB, "llama-cli", "LICENSE-X"] {
             fs::write(staging.join(n), n).unwrap();
         }
-        assert!(!runtime_uses_gpu(&target.join("llama-server.exe")));
+        assert!(!runtime_uses_gpu(&target.join(SERVER_NAME)));
         publish(&staging, &target).unwrap();
-        assert!(target.join("llama-server.exe").is_file());
+        assert!(target.join(SERVER_NAME).is_file());
         assert!(target.join("LICENSE-X").is_file());
-        assert!(!target.join("llama-cli.exe").exists());
-        assert!(runtime_uses_gpu(&target.join("llama-server.exe")));
+        assert!(!target.join("llama-cli").exists());
+        assert!(runtime_uses_gpu(&target.join(SERVER_NAME)));
     }
 
     #[test]
@@ -605,15 +639,15 @@ mod tests {
         let (staging, target) = (dir.path().join("s"), dir.path().join("llama"));
         fs::create_dir_all(&staging).unwrap();
         fs::create_dir_all(&target).unwrap();
-        for n in ["ggml-vulkan.dll", "ggml.dll", "notlar.txt"] {
+        for n in [GPU_LIB, LIB, "notlar.txt"] {
             fs::write(target.join(n), "old").unwrap();
         }
-        for n in ["ggml.dll", "llama-server.exe"] {
+        for n in [LIB, SERVER_NAME] {
             fs::write(staging.join(n), "new").unwrap();
         }
         publish(&staging, &target).unwrap();
-        assert!(!runtime_uses_gpu(&target.join("llama-server.exe")));
-        assert_eq!(fs::read_to_string(target.join("ggml.dll")).unwrap(), "new");
+        assert!(!runtime_uses_gpu(&target.join(SERVER_NAME)));
+        assert_eq!(fs::read_to_string(target.join(LIB)).unwrap(), "new");
         assert!(target.join("notlar.txt").is_file());
     }
 
@@ -629,7 +663,7 @@ mod tests {
             let backup = staging.join(BACKUP_DIR);
             fs::create_dir_all(&backup).unwrap();
             if file_left {
-                fs::write(backup.join("ggml.dll"), "old").unwrap();
+                fs::write(backup.join(LIB), "old").unwrap();
             }
             clean_up_staging(&staging, installed);
             assert_eq!(staging.exists(), kept);
@@ -642,23 +676,23 @@ mod tests {
         let (staging, target) = (dir.path().join("s"), dir.path().join("llama"));
         fs::create_dir_all(&staging).unwrap();
         // A directory with the server's name makes the last move fail.
-        fs::create_dir_all(target.join("llama-server.exe").join("x")).unwrap();
-        for n in ["ggml-vulkan.dll", "ggml.dll"] {
+        fs::create_dir_all(target.join(SERVER_NAME).join("x")).unwrap();
+        for n in [GPU_LIB, LIB] {
             fs::write(target.join(n), "old").unwrap();
         }
-        for n in ["ggml.dll", "ggml-cpu.dll", "llama-server.exe"] {
+        for n in [LIB, CPU_LIB, SERVER_NAME] {
             fs::write(staging.join(n), "new").unwrap();
         }
         assert!(publish(&staging, &target).is_err());
-        assert_eq!(fs::read_to_string(target.join("ggml.dll")).unwrap(), "old");
-        assert!(target.join("ggml-vulkan.dll").is_file());
-        assert!(!target.join("ggml-cpu.dll").exists());
+        assert_eq!(fs::read_to_string(target.join(LIB)).unwrap(), "old");
+        assert!(target.join(GPU_LIB).is_file());
+        assert!(!target.join(CPU_LIB).exists());
     }
 
     #[test]
     fn wrong_checksum_is_rejected_and_nothing_is_installed() {
         let dir = tempfile::tempdir().unwrap();
-        let server = dir.path().join("llm").join("llama").join("llama-server.exe");
+        let server = dir.path().join("llm").join("llama").join(SERVER_NAME);
         let pkg = RuntimePackage {
             bytes: 3,
             ..CPU_PACKAGE
@@ -673,12 +707,12 @@ mod tests {
         assert!(!server.exists());
     }
 
-    /// Downloads the real CPU package. Run with `cargo test -p daemon -- --ignored`.
+    /// Downloads the real package. Run with `cargo test -p daemon -- --ignored`.
     #[test]
     #[ignore = "needs network"]
-    fn installs_real_cpu_package() {
+    fn installs_the_real_package() {
         let dir = tempfile::tempdir().unwrap();
-        let server = dir.path().join("Kasım ş").join("llama").join("llama-server.exe");
+        let server = dir.path().join("Kasım ş").join("llama").join(SERVER_NAME);
         let mgr = RuntimeManager::new(server.clone(), 0);
         mgr.ensure_installed().unwrap();
         while mgr.status().installing {
@@ -690,6 +724,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stderr).contains("13263"));
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore = "needs network"]
     fn replaces_an_outdated_cpu_runtime() {

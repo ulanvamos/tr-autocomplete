@@ -227,6 +227,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
     ]
 }
 
+#[cfg(any(windows, test))]
 fn classify_tier_label(vram_mb: u64, total_ram_mb: u64, has_cuda: bool) -> String {
     let vram_gb = (vram_mb as f32 / 1024.0).round() as u64;
     let ram_gb = (total_ram_mb as f32 / 1024.0).round() as u64;
@@ -297,7 +298,28 @@ fn probe_hardware() -> HardwareProfile {
     }
 }
 
-#[cfg(not(windows))]
+/// On Apple Silicon the graphics part of the chip works in the main memory. Half of it is what a model
+/// can take without pushing other programs out.
+#[cfg(target_os = "macos")]
+fn probe_hardware() -> HardwareProfile {
+    let cpu_cores =
+        std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(8);
+    let chip = crate::mac::processor_name().unwrap_or_else(|| "Apple".to_string());
+    let (total_ram_mb, avail_ram_mb) = crate::mac::memory_mb().unwrap_or((8_192, 4_096));
+    HardwareProfile {
+        cpu_name: chip.clone(),
+        cpu_cores,
+        total_ram_mb,
+        avail_ram_mb,
+        gpu_name: chip.clone(),
+        gpu_vendor: "Apple".to_string(),
+        vram_mb: total_ram_mb / 2,
+        has_cuda_gpu: false,
+        tier_label: format!("{chip} ({} GB ortak bellek)", total_ram_mb / 1_024),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn probe_hardware() -> HardwareProfile {
     let cpu_cores = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
@@ -508,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn live_windows_probe_returns_valid_memory_and_three_cards() {
+    fn live_probe_returns_valid_memory_and_three_cards() {
         let report = scan_system_and_recommend();
         assert!(report.profile.cpu_cores >= 1);
         assert!(report.profile.total_ram_mb >= 1_024);

@@ -40,7 +40,7 @@ fn key(code: u16, text: Option<char>) -> Option<[Cf; 2]> {
 }
 
 /// Deletes `backspaces` characters and types `replacement`. Stops with an error once `target` gives
-/// another answer than at the start: the rest was not meant for that application.
+/// another answer than at the start: the rest was not meant for what has the focus then.
 pub fn inject_replace(
     backspaces: usize,
     replacement: &str,
@@ -52,7 +52,7 @@ pub fn inject_replace(
     let mut presses = presses.peekable();
     while let Some(text) = presses.next() {
         if target() != start {
-            return Err(CoreError::Platform("another program came to the front while typing".into()));
+            return Err(CoreError::Platform("the focus moved while typing".into()));
         }
         let code = if text.is_none() { CODE_BACKSPACE } else { 0 };
         let events = key(code, text)
@@ -88,7 +88,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_more_is_typed_once_another_program_is_in_front() {
+    fn nothing_more_is_typed_once_the_focus_has_moved() {
         let calls = std::cell::Cell::new(0);
         let target = || {
             calls.set(calls.get() + 1);

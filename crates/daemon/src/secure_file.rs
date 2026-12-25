@@ -1,4 +1,4 @@
-//! Small DPAPI-encrypted files under `%LOCALAPPDATA%\TrAutocomplete`.
+//! Small encrypted files in the folder for the user's data.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -67,8 +67,12 @@ fn temp_path(path: &Path) -> PathBuf {
 
 const SET_ASIDE_TAG: &str = "bozuk-";
 
-/// Moves an unreadable file out of the way so the next save cannot destroy it.
+/// Moves an unreadable file out of the way so the next save cannot destroy it. Without the key it
+/// stays where it is: nothing can be saved over it, and it is readable again with the key.
 pub fn set_aside(path: &Path) -> std::io::Result<()> {
+    if style_profile::key_unavailable() {
+        return Err(std::io::Error::other("the key is not available"));
+    }
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

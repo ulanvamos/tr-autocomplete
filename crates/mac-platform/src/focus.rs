@@ -6,7 +6,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -39,8 +39,11 @@ use crate::tap::{KeyFilter, RawEvent};
 
 /// Longest wait for one answer. A program that hangs must not hold up TR Flow for long.
 const ANSWER_LIMIT_SECS: f32 = 0.1;
-/// How long an unclear answer counts. Browsers need a moment until they describe their pages.
-const UNCLEAR_FOR: Duration = Duration::from_millis(250);
+/// How long an answer counts that nothing would correct: an unclear one, since browsers need a moment
+/// until they describe their pages, and any answer from a program that does not report its changes.
+const UNWATCHED_FOR: Duration = Duration::from_millis(250);
+/// How long a clear answer counts in a program that reports its changes. Some forget one.
+const WATCHED_FOR: Duration = Duration::from_secs(1);
 
 /// The program in front, as the main thread reports it.
 #[derive(Debug, Default)]
@@ -48,15 +51,31 @@ pub struct Front {
     pid: AtomicI32,
     /// Counts focus changes. Anything learned under an earlier number is void.
     generation: AtomicU64,
+    /// Counts changes of window titles, which can turn an ordinary page into a login page.
+    titles: AtomicU64,
+    /// The program whose changes are being reported, 0 if there is none.
+    watched: AtomicI32,
+    /// Counts the times the focus turned out to be elsewhere without a report.
+    unreported: AtomicU32,
     name: Mutex<(i32, String)>,
     menu_open: AtomicBool,
 }
 
 impl Front {
-    /// The program in front as a number, 0 if there is none.
+    /// The program in front as a number, 0 if there is none. It is another number after a change of
+    /// the focus that was not reported, so that what was typed before is not taken for the beginning.
     #[must_use]
     pub fn window(&self) -> isize {
-        self.pid.load(Ordering::Acquire) as isize
+        match self.pid.load(Ordering::Acquire) {
+            pid if pid <= 0 => 0,
+            pid => (self.unreported.load(Ordering::Acquire) as isize) << 32 | pid as isize,
+        }
+    }
+
+    /// Another number whenever text would now go somewhere else.
+    #[must_use]
+    pub fn target(&self) -> isize {
+        self.generation.load(Ordering::Acquire) as isize
     }
 
     #[must_use]
@@ -184,6 +203,7 @@ fn follow_programs(
 const FOCUS_CHANGED: [&str; 2] = ["AXFocusedUIElementChanged", "AXFocusedWindowChanged"];
 const MENU_OPENED: &str = "AXMenuOpened";
 const MENU_CLOSED: &str = "AXMenuClosed";
+const TITLE_CHANGED: &str = "AXTitleChanged";
 
 extern "C" fn on_notification(
     _observer: CFTypeRef,
@@ -200,6 +220,10 @@ extern "C" fn on_notification(
                 reporter.front.menu_open.store(true, Ordering::Release);
             }
             Some(MENU_CLOSED) => reporter.front.menu_open.store(false, Ordering::Release),
+            // Not a change of the focus: a document gets a new title with its first letter.
+            Some(TITLE_CHANGED) => {
+                reporter.front.titles.fetch_add(1, Ordering::AcqRel);
+            }
             _ => reporter.focus_changed(),
         }
     }
@@ -209,9 +233,11 @@ extern "C" fn on_notification(
 fn observe_loop(reporter: &Arc<Reporter>, rx: &Receiver<i32>, stop: &AtomicBool) {
     let mut watched: Option<(i32, Cf)> = None;
     while !stop.load(Ordering::Acquire) {
-        let front = rx.try_iter().last().unwrap_or_else(|| reporter.front.window() as i32);
+        let front =
+            rx.try_iter().last().unwrap_or_else(|| reporter.front.pid.load(Ordering::Acquire));
         // A program that has just started may not answer yet; then this is tried again in a second.
         if watched.as_ref().map(|w| w.0) != Some(front) && crate::accessibility_granted() {
+            reporter.front.watched.store(0, Ordering::Release);
             if let Some((_, observer)) = watched.take() {
                 // SAFETY: Takes the observer off this thread's run loop before it is released.
                 unsafe {
@@ -224,6 +250,9 @@ fn observe_loop(reporter: &Arc<Reporter>, rx: &Receiver<i32>, stop: &AtomicBool)
             }
             if !is_process_denylisted(&reporter.front.name_of(front)) {
                 watched = observe(front, reporter).map(|observer| (front, observer));
+                if watched.is_some() {
+                    reporter.front.watched.store(front, Ordering::Release);
+                }
             }
         }
         // SAFETY: Runs this thread's own loop. Returns early if `wake` is called.
@@ -249,13 +278,16 @@ fn observe(pid: i32, reporter: &Arc<Reporter>) -> Option<Cf> {
         }
         let observer = Cf::owned(raw)?;
         let user = Arc::as_ptr(reporter).cast_mut().cast::<c_void>();
-        let mut any = false;
-        for name in FOCUS_CHANGED.into_iter().chain([MENU_OPENED, MENU_CLOSED]) {
+        let add = |name: &str| {
             let name = Cf::string(name);
-            any |= AXObserverAddNotification(observer.raw(), app.0.raw(), name.raw(), user) == 0;
-        }
-        if !any {
+            AXObserverAddNotification(observer.raw(), app.0.raw(), name.raw(), user) == 0
+        };
+        // Only a program that reports both kinds of focus changes can be relied on.
+        if !FOCUS_CHANGED.into_iter().all(add) {
             return None;
+        }
+        for name in [MENU_OPENED, MENU_CLOSED, TITLE_CHANGED] {
+            add(name);
         }
         CFRunLoopAddSource(
             CFRunLoopGetCurrent(),
@@ -455,12 +487,24 @@ fn lies_in(caret: &Rect, field: &Rect) -> bool {
         && caret.bottom() <= field.bottom() + SLACK
 }
 
-struct Known {
+/// What an answer was true for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Moment {
     pid: i32,
     generation: u64,
+    titles: u64,
+}
+
+struct Known {
+    moment: Moment,
     at: Instant,
     state: FocusState,
     element: Option<Element>,
+}
+
+/// Whether an answer of this `age` still counts.
+fn still_counts(then: Moment, now: Moment, verified: bool, watched: bool, age: Duration) -> bool {
+    then == now && age < if verified && watched { WATCHED_FOR } else { UNWATCHED_FOR }
 }
 
 /// Answers the daemon's questions, remembering what is known until the focus changes.
@@ -476,8 +520,13 @@ impl FocusReader {
 
     /// The state of the focus and the element that has it, if TR Flow may work there.
     fn look(&self) -> (FocusState, Option<Element>) {
-        let pid = self.front.pid.load(Ordering::Acquire);
-        let generation = self.front.generation.load(Ordering::Acquire);
+        let now = Moment {
+            pid: self.front.pid.load(Ordering::Acquire),
+            generation: self.front.generation.load(Ordering::Acquire),
+            titles: self.front.titles.load(Ordering::Acquire),
+        };
+        let pid = now.pid;
+        let watched = self.front.watched.load(Ordering::Acquire) == pid;
         // The system hides the keys while a password is typed anywhere.
         // SAFETY: Takes nothing and returns a flag.
         let secure = unsafe { IsSecureEventInputEnabled() } != 0;
@@ -496,15 +545,13 @@ impl FocusReader {
             return (FocusState::default(), None);
         };
         if let Some(k) = known.as_ref() {
-            let fresh = k.state.focus_verified || k.at.elapsed() < UNCLEAR_FOR;
-            if k.pid == pid && k.generation == generation && fresh {
+            if still_counts(k.moment, now, k.state.focus_verified, watched, k.at.elapsed()) {
                 return (live(k.state.clone()), k.element.clone());
             }
         }
 
         let process_name = self.front.name_of(pid);
-        let mut probe =
-            UiaFocusProbe { hwnd: pid as isize, process_name, ..UiaFocusProbe::default() };
+        let mut probe = UiaFocusProbe { process_name, ..UiaFocusProbe::default() };
         let mut element = None;
         if !is_process_denylisted(&probe.process_name) && !secure {
             if let Some(app) = Element::of_program(pid) {
@@ -518,11 +565,19 @@ impl FocusReader {
                 }
             }
         }
+        let before = known.as_ref().filter(|k| (k.moment.pid, k.moment.generation) == (pid, now.generation));
+        if let (Some(Element(old)), Some(Element(new))) =
+            (before.and_then(|k| k.element.as_ref()), element.as_ref())
+        {
+            if !old.is_same(new) {
+                self.front.unreported.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        probe.hwnd = self.front.window();
         let state = evaluate_focus_gate(&probe);
         let element = element.filter(|_| state.focus_verified);
         *known = Some(Known {
-            pid,
-            generation,
+            moment: now,
             at: Instant::now(),
             state: state.clone(),
             element: element.clone(),
@@ -578,6 +633,40 @@ mod tests {
         assert_eq!(to_rect(r), None);
         r.origin.x = 1.6;
         assert_eq!(to_rect(r), Some(Rect::new(2, 0, 0, 0)));
+    }
+
+    #[test]
+    fn an_answer_lasts_only_as_long_as_something_would_correct_it() {
+        let then = Moment { pid: 7, generation: 3, titles: 1 };
+        let ms = Duration::from_millis;
+        assert!(still_counts(then, then, true, true, ms(900)));
+        assert!(!still_counts(then, then, true, true, ms(1_100)));
+        // The program does not report its changes: the field may be a password by now.
+        assert!(still_counts(then, then, true, false, ms(100)));
+        assert!(!still_counts(then, then, true, false, ms(300)));
+        assert!(!still_counts(then, then, false, true, ms(300)));
+        // The tab shows a login page now, or another program is in front.
+        for now in [
+            Moment { titles: 2, ..then },
+            Moment { generation: 4, ..then },
+            Moment { pid: 8, ..then },
+        ] {
+            assert!(!still_counts(then, now, true, true, ms(0)));
+        }
+    }
+
+    #[test]
+    fn a_change_nobody_reported_is_another_window() {
+        let front = Front::default();
+        assert_eq!(front.window(), 0);
+        front.pid.store(42, Ordering::Release);
+        let before = front.window();
+        front.unreported.fetch_add(1, Ordering::AcqRel);
+        assert_ne!(front.window(), before);
+        assert_ne!(front.window(), 0);
+        let target = front.target();
+        front.generation.fetch_add(1, Ordering::AcqRel);
+        assert_ne!(front.target(), target);
     }
 
     #[test]

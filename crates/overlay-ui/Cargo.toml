@@ -7,9 +7,15 @@ license.workspace = true
 [dependencies]
 core-types.workspace = true
 crossbeam-channel.workspace = true
-thiserror.workspace = true
-tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tracing.workspace = true
 windows = { workspace = true, features = ["Foundation_Numerics"] }
 windows-core.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true

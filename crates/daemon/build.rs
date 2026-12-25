@@ -22,6 +22,13 @@ pub fn main() {
     fs::write(out_dir.join("trflow_tray.png"), &png_32).expect("write trflow_tray.png");
     fs::write(out_dir.join("trflow_brand_256.png"), &png_256).expect("write trflow_brand_256.png");
 
+    // For the menu bar of a Mac: only the strokes, which macOS paints in its own colour.
+    fs::write(out_dir.join("trflow_menu_bar.png"), render_menu_bar_png(36))
+        .expect("write trflow_menu_bar.png");
+    // For the program itself on a Mac; `iconutil` makes the icon file from it.
+    fs::write(out_dir.join("trflow_app_1024.png"), render_trflow_brand_icon_png(1024))
+        .expect("write trflow_app_1024.png");
+
     // Also emit standalone trflow.ico for optional shortcuts / distribution.
     let ico_bytes = build_ico(&[(32, &png_32), (256, &png_256)]);
     fs::write(out_dir.join("trflow.ico"), &ico_bytes).expect("write trflow.ico");
@@ -167,6 +174,30 @@ fn render_trflow_brand_icon_png(size: u32) -> Vec<u8> {
         }
     }
 
+    encode_rgba_png(size, size, &rgba)
+}
+
+/// The strokes of the emblem without their ground, black on transparent.
+fn render_menu_bar_png(size: u32) -> Vec<u8> {
+    let s = size as f32;
+    // The part of the emblem the strokes are in, with a little air around them.
+    let (left, top, side) = (0.225, 0.225, 0.57);
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let u = left + side * (x as f32 + 0.5) / s;
+            let v = top + side * (y as f32 + 0.5) / s;
+            let strokes = [
+                sd_rounded_box(u, v, 0.335, 0.510, 0.062, 0.245, 0.044),
+                sd_rounded_box(u, v, 0.512, 0.322, 0.238, 0.058, 0.044),
+                sd_rounded_box(u, v, 0.578, 0.510, 0.118, 0.052, 0.044),
+                (u - 0.672).hypot(v - 0.682) - 0.078,
+            ];
+            let nearest = strokes.into_iter().fold(f32::MAX, f32::min);
+            let covered = (0.5 - nearest * s / side).clamp(0.0, 1.0);
+            rgba[((y * size + x) * 4 + 3) as usize] = (covered * 255.0).round() as u8;
+        }
+    }
     encode_rgba_png(size, size, &rgba)
 }
 

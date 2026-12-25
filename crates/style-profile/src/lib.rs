@@ -10,7 +10,7 @@ pub mod dpapi;
 pub mod pii;
 pub mod store;
 
-pub use dpapi::{protect, unprotect};
+pub use dpapi::{key_unavailable, protect, unprotect};
 pub use pii::{
     is_sensitive_or_pii, is_valid_luhn_card, is_valid_tckn, is_valid_tr_iban, shannon_entropy,
 };

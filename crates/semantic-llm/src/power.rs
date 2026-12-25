@@ -168,7 +168,27 @@ pub fn query_os_ac_power() -> bool {
         // BatteryFlag == 128 means "No system battery" (desktop PC).
         (status.BatteryFlag & 128) != 0
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::rc::Retained;
+        use objc2_foundation::{NSObject, NSString};
+
+        #[link(name = "IOKit", kind = "framework")]
+        extern "C" {
+            fn IOPSCopyPowerSourcesInfo() -> *mut NSObject;
+            fn IOPSGetProvidingPowerSourceType(info: *const NSObject) -> *const NSString;
+        }
+        // SAFETY: The first call returns an object this function owns, or null. The second returns a
+        // constant string; strings of Core Foundation are strings of Foundation.
+        unsafe {
+            Retained::from_raw(IOPSCopyPowerSourcesInfo()).is_none_or(|info| {
+                IOPSGetProvidingPowerSourceType(Retained::as_ptr(&info))
+                    .as_ref()
+                    .is_none_or(|kind| kind.to_string() != "Battery Power")
+            })
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         true
     }

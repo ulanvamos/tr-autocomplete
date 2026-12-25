@@ -17,8 +17,11 @@ use crate::client::LlamaHttpClient;
 /// Win32 process creation flag suppressing console window allocation (`CREATE_NO_WINDOW`).
 pub const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 
-/// Default relative path to the prebuilt CUDA `llama-server.exe` binary.
+/// Default relative path to the `llama-server` program.
+#[cfg(windows)]
 pub const DEFAULT_LLAMA_SERVER_PATH: &str = "./artifacts/llm/llama/llama-server.exe";
+#[cfg(not(windows))]
+pub const DEFAULT_LLAMA_SERVER_PATH: &str = "./artifacts/llm/llama/llama-server";
 
 /// Default relative path to the fine-tuned TRFlow-Kumru-2B Turkish autocomplete Q8_0 GGUF model file.
 pub const DEFAULT_KUMRU_MODEL_PATH: &str = "./artifacts/llm/trflow-kumru-2b-wsp-Q8_0.gguf";
@@ -278,7 +281,7 @@ impl LlamaServerProcess {
                 cmd.current_dir(parent_dir);
                 if let Some(existing_path) = std::env::var_os("PATH") {
                     let mut combined = std::ffi::OsString::from(parent_dir.as_os_str());
-                    combined.push(";");
+                    combined.push(if cfg!(windows) { ";" } else { ":" });
                     combined.push(existing_path);
                     cmd.env("PATH", combined);
                 }

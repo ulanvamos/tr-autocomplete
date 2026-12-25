@@ -5,9 +5,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
 
 use tracing::warn;
 
@@ -140,6 +137,7 @@ fn last_dir_file() -> PathBuf {
 
 /// Hard-links downloaded models from the folder used before. The old folder keeps its files, and
 /// nothing is copied, so this takes no time and no space.
+#[cfg(windows)]
 fn take_over_models(to: &Path) {
     let Some(from) = fs::read_to_string(last_dir_file())
         .ok()
@@ -172,7 +170,9 @@ pub use win::*;
 mod win {
     use super::*;
     use std::process::Command;
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use windows::core::{w, Interface, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, WAIT_OBJECT_0};

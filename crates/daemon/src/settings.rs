@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::warn;
 
 /// Default directory name under `%LOCALAPPDATA%` for TR Flow user data.
 pub const APP_DATA_SUBDIR: &str = "TrAutocomplete";
@@ -136,6 +136,10 @@ impl UserSettings {
 /// Returns `%LOCALAPPDATA%\TrAutocomplete` (or `./artifacts` fallback).
 #[must_use]
 pub fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return PathBuf::from(home).join("Library/Application Support/TRFlow");
+    }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
             return PathBuf::from(local).join(APP_DATA_SUBDIR);
@@ -156,6 +160,14 @@ pub fn resolve_app_path(relative: &str) -> PathBuf {
 
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
+            // 0. TRFlow.app/Contents/MacOS/TRFlow -> TRFlow.app/Contents/Resources/artifacts/...
+            #[cfg(target_os = "macos")]
+            {
+                let p0 = exe_dir.join("../Resources").join(rel);
+                if p0.exists() {
+                    return p0;
+                }
+            }
             // 1. Sibling of TRFlow.exe (portable dist/TRFlow/artifacts/...)
             let p1 = exe_dir.join(rel);
             if p1.exists() {
@@ -174,6 +186,12 @@ pub fn resolve_app_path(relative: &str) -> PathBuf {
     // 3. Fallback inside %LOCALAPPDATA%\TrAutocomplete
     let app_p = app_data_dir().join(rel);
     if app_p.exists() {
+        return app_p;
+    }
+
+    // Nothing is ever added to TRFlow.app, whose signature covers everything in it.
+    #[cfg(target_os = "macos")]
+    if rel.starts_with("artifacts") {
         return app_p;
     }
 
@@ -250,7 +268,11 @@ pub fn is_windows_autostart_enabled() -> bool {
         };
         status == ERROR_SUCCESS && size > 2
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::starts_at_login()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }
@@ -270,6 +292,7 @@ pub fn set_autostart_for(exe: &Path) -> Result<(), String> {
 fn write_autostart(exe: Option<&Path>) -> Result<(), String> {
     #[cfg(windows)]
     {
+        use tracing::info;
         use windows::core::w;
         use windows::Win32::Foundation::ERROR_SUCCESS;
         use windows::Win32::System::Registry::{
@@ -321,7 +344,11 @@ fn write_autostart(exe: Option<&Path>) -> Result<(), String> {
         }
         result
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::mac::set_starts_at_login(exe)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = exe;
         Ok(())
@@ -349,10 +376,13 @@ pub fn clear_active_dashboard_url() {
     let _ = fs::remove_file(active_dashboard_url_file());
 }
 
-/// Guard holding a Windows named mutex preventing duplicate keyboard-hook instances.
+/// Guard holding a Windows named mutex, elsewhere a locked file, preventing duplicate keyboard-hook
+/// instances.
 pub struct SingleInstanceGuard {
     #[cfg(windows)]
     handle: windows::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    _file: fs::File,
 }
 
 impl SingleInstanceGuard {
@@ -380,14 +410,29 @@ impl SingleInstanceGuard {
         }
         #[cfg(not(windows))]
         {
-            Ok(Some(Self {}))
+            let dir = app_data_dir();
+            fs::create_dir_all(&dir).map_err(|e| format!("Veri klasörü oluşturulamadı: {e}"))?;
+            Self::lock(&dir.join("trflow.lock"))
         }
     }
 }
 
+#[cfg(not(windows))]
+impl SingleInstanceGuard {
+    /// The system lets go of the lock when the process ends, however that happens.
+    fn lock(path: &Path) -> Result<Option<Self>, String> {
+        let file = fs::File::create(path).map_err(|e| format!("Kilit dosyası açılamadı: {e}"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(format!("Kilit alınamadı: {e}")),
+        }
+    }
+}
+
+#[cfg(windows)]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
-        #[cfg(windows)]
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(self.handle);
         }
@@ -426,7 +471,7 @@ fn wait_for_dashboard_url_file(
 
 /// Shows the window of the running instance; versions before 1.2.1 only have the page to open.
 fn open_running_instance(url: &str) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if crate::panel_window::request_open() {
         return;
     }
@@ -463,6 +508,18 @@ pub fn wait_for_existing_instance_dashboard(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn only_one_copy_runs_at_a_time() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("trflow.lock");
+        let first = SingleInstanceGuard::lock(&path).unwrap();
+        assert!(first.is_some());
+        assert!(SingleInstanceGuard::lock(&path).unwrap().is_none());
+        drop(first);
+        assert!(SingleInstanceGuard::lock(&path).unwrap().is_some());
+    }
 
     #[test]
     fn local_ai_is_off_for_new_users_only() {

@@ -14,7 +14,7 @@ use core_types::{
 };
 use nlp_engine::TurkishNlpEngine;
 use overlay_ui::{
-    app_category_short_tr, Direct2DOverlayRenderer, DockEvent, DockState, FloatingDockWindow,
+    app_category_short_tr, DockEvent, DockState, FloatingDockWindow, NativeOverlayRenderer,
 };
 use semantic_llm::{
     BuiltinProvider, BUILTIN_RULES,
@@ -30,7 +30,6 @@ use semantic_llm::{
 use style_profile::LocalStyleProfile;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
-use win_platform::{AcceptKey, ListOpenKey, WinPlatformAdapter};
 
 use crate::apps::{AppInfo, RecentApps};
 use crate::snippets::SnippetStore;
@@ -44,6 +43,7 @@ use crate::dashboard::{
 use crate::metrics::SessionMetrics;
 use crate::models::ModelManager;
 use crate::notes::PersonalNotesStore;
+use crate::platform::{monotonic_now_ms, needs_permission, AcceptKey, ListOpenKey, NativePlatform};
 use crate::runtime::runtime_uses_gpu;
 use crate::secure_file::{api_key_unreadable, load_api_key, save_api_key};
 use crate::settings::{
@@ -237,7 +237,7 @@ pub struct CliArgs {
 }
 
 /// Goes back to `↑` for the list of alternatives if its key was just chosen for accepting.
-fn free_accept_key(platform: &WinPlatformAdapter, settings: &mut UserSettings, accept: AcceptKey) {
+fn free_accept_key(platform: &NativePlatform, settings: &mut UserSettings, accept: AcceptKey) {
     if ListOpenKey::from_id(&settings.list_key).is_some_and(|k| k.clashes_with(accept)) {
         settings.list_key = ListOpenKey::Up.id();
         platform.set_list_open_key(ListOpenKey::Up);
@@ -617,6 +617,23 @@ fn show_error_dialog_if_gui(gui_mode: bool, msg: &str) {
             );
         }
     }
+    #[cfg(target_os = "macos")]
+    crate::mac::show_message("TR Flow açılamadı", msg, true);
+}
+
+/// Says what the user can do so that TR Flow gets at their notes and at what it has learned.
+fn tell_key_is_missing() {
+    #[cfg(target_os = "macos")]
+    std::thread::spawn(|| {
+        crate::mac::show_message(
+            "Kayıtlarını açamadım",
+            "Mac, Anahtar Zinciri'ndeki TR Flow anahtarını vermedi. Öneriler çalışır, ama notların, \
+             kısayolların ve öğrendiklerim bu oturumda kapalı kalır ve yeni öğrendiklerimi \
+             kaydedemem. Eski kayıtların silinmedi.\n\nAçmak için TR Flow'dan çık, yeniden aç ve \
+             sorulduğunda Her Zaman İzin Ver'i seç.",
+            false,
+        );
+    });
 }
 
 fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
@@ -659,7 +676,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let engine = TurkishNlpEngine::open(&model_dir).map_err(|e| {
         format!(
             "Tier-1 Türkçe model paketi '{}' konumundan yüklenemedi: {e}\n\n\
-             Lütfen 'artifacts/model' klasörünün TRFlow.exe yanında olduğundan emin olun.",
+             Lütfen 'artifacts/model' klasörünün programın yanında olduğundan emin olun.",
             model_dir.display()
         )
     })?;
@@ -675,8 +692,14 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             })?;
         }
     }
-    let mut style = LocalStyleProfile::open(&profile_path)
-        .map_err(|e| format!("Stil profili açılamadı: {e}"))?;
+    let mut style = if style_profile::key_unavailable() {
+        warn!("The key for the user's data was refused; nothing is stored until the next start");
+        tell_key_is_missing();
+        LocalStyleProfile::in_memory()
+    } else {
+        LocalStyleProfile::open(&profile_path)
+    }
+    .map_err(|e| format!("Stil profili açılamadı: {e}"))?;
     style.start_new_session();
 
     let mut active_accept_key: AcceptKey = args
@@ -709,8 +732,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         user_settings.auto_rag_enabled
     };
 
-    let platform = WinPlatformAdapter::new()
-        .map_err(|e| format!("Win32 platform adaptörü başlatılamadı: {e}"))?;
+    let platform = NativePlatform::new()
+        .map_err(|e| format!("Klavye bağlantısı başlatılamadı: {e}"))?;
     platform.set_accept_key(active_accept_key);
     let list_key = ListOpenKey::from_id(&user_settings.list_key)
         .filter(|k| !k.clashes_with(active_accept_key))
@@ -720,8 +743,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let tab_swallow_flag = platform.tab_swallow_flag();
     let list_keys_flag = platform.list_keys_flag();
 
-    let mut renderer = Direct2DOverlayRenderer::new()
-        .map_err(|e| format!("Direct2D overlay başlatılamadı: {e}"))?;
+    let mut renderer = NativeOverlayRenderer::new()
+        .map_err(|e| format!("Öneri katmanı başlatılamadı: {e}"))?;
     renderer.set_badge_label(&active_accept_key.badge_label());
 
     let semantic_pause_delay_ms = if semantic_mode == SemanticMode::Gemini {
@@ -991,6 +1014,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             cloud: extras.cloud.clone(),
             recent_apps: extras.recent_apps.clone(),
             disabled_apps: settings.disabled_apps.iter().map(|a| AppInfo::new(a)).collect(),
+            needs_permission: needs_permission(),
         }
     };
 
@@ -1080,6 +1104,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         #[cfg(windows)]
         if quit_requested.load(std::sync::atomic::Ordering::Acquire) {
             info!("Exit requested by an installation");
+            break 'event_loop;
+        }
+        #[cfg(target_os = "macos")]
+        if crate::mac::quit_requested() {
+            info!("Exit requested by macOS");
             break 'event_loop;
         }
         if let Some(exe) = updater.take_ready() {
@@ -1598,7 +1627,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             }
         }
 
-        let now_ms = win_platform::monotonic_now_ms();
+        let now_ms = monotonic_now_ms();
         controller.tick(now_ms);
         if controller.take_async_suggestion_shown() {
             metrics.record_shown_async();
@@ -1682,7 +1711,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         tray.set_dock_visible(false);
                         tray.show_note(
                             "Durum kapsülü gizlendi",
-                            "Geri getirmek için bu simgeye sağ tıklayıp Durum Kapsülü'nü seç ya da Ayarlar'dan aç.",
+                            if cfg!(target_os = "macos") {
+                                "Geri getirmek için bu simgeye tıklayıp Durum Kapsülü'nü seç ya da Ayarlar'dan aç."
+                            } else {
+                                "Geri getirmek için bu simgeye sağ tıklayıp Durum Kapsülü'nü seç ya da Ayarlar'dan aç."
+                            },
                         );
                         ui_dirty = true;
                     }
@@ -1772,16 +1805,24 @@ pub fn run_app(gui_mode: bool) -> ExitCode {
             crate::install::wait_for_exit(pid);
         }
     }
-    match run_daemon(args, gui_mode) {
-        Ok(()) => ExitCode::SUCCESS,
+    let run = move || match run_daemon(args, gui_mode) {
+        Ok(()) => true,
         Err(msg) => {
             error!("{}", msg);
             if !gui_mode {
                 eprintln!("Hata: {msg}");
             }
             show_error_dialog_if_gui(gui_mode, &msg);
-            ExitCode::FAILURE
+            false
         }
+    };
+    #[cfg(target_os = "macos")]
+    return crate::mac::run_with_event_loop(run);
+    #[cfg(not(target_os = "macos"))]
+    if run() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

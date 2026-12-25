@@ -13,6 +13,8 @@ pub mod embedding;
 pub mod cloud;
 pub mod gemini;
 pub mod gguf;
+#[cfg(target_os = "macos")]
+mod mac_http;
 pub mod power;
 pub mod provider;
 pub mod server;
@@ -679,7 +681,11 @@ mod tests {
         });
 
         let cfg = LlamaServerConfig {
-            server_path: std::path::PathBuf::from(r"C:\Windows\System32\cmd.exe"),
+            server_path: std::path::PathBuf::from(if cfg!(windows) {
+                r"C:\Windows\System32\cmd.exe"
+            } else {
+                "/bin/sleep"
+            }),
             model_path: std::path::PathBuf::new(),
             host: "127.0.0.1".into(),
             port: health_server.port,
@@ -692,7 +698,11 @@ mod tests {
             max_restarts: 3,
             use_standard_llama_args: false,
             // Wait until killed without requiring network/ICMP sockets
-            extra_args: vec!["/K".into(), " rem keepalive".into()],
+            extra_args: if cfg!(windows) {
+                vec!["/K".into(), " rem keepalive".into()]
+            } else {
+                vec!["60".into()]
+            },
         };
 
         let mut proc = LlamaServerProcess::new(cfg);

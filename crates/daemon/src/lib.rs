@@ -1,4 +1,4 @@
-//! System-wide Turkish autocomplete daemon orchestration, configuration, and Windows tray service.
+//! System-wide Turkish autocomplete daemon orchestration, configuration, and tray service.
 
 pub mod app;
 pub mod apps;
@@ -7,11 +7,16 @@ pub mod controller;
 pub mod dashboard;
 pub mod hardware;
 pub mod install;
+#[cfg(target_os = "macos")]
+pub mod mac;
 pub mod metrics;
 pub mod models;
 pub mod notes;
+#[cfg(target_os = "macos")]
+pub use mac::panel_window;
 #[cfg(windows)]
 pub mod panel_window;
+mod platform;
 pub mod runtime;
 pub mod secure_file;
 pub mod settings;

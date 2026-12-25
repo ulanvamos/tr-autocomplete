@@ -23,8 +23,27 @@ pub(crate) fn end_with_this_process(child: &Child) {
     }
 }
 
-#[cfg(not(windows))]
-pub(crate) fn end_with_this_process(_child: &Child) {}
+/// Leaves a small shell behind that ends `child` once this process is gone.
+#[cfg(unix)]
+pub(crate) fn end_with_this_process(child: &Child) {
+    use std::process::{Command, Stdio};
+
+    const WATCH: &str = "while kill -0 $1 && kill -0 $2; do sleep 2; done; kill -0 $1 || kill $2";
+    let started = Command::new("/bin/sh")
+        .args(["-c", WATCH, "trflow-watch"])
+        .args([std::process::id().to_string(), child.id().to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match started {
+        // Its end has to be collected, or it stays in the list of processes.
+        Ok(mut watch) => {
+            std::thread::spawn(move || watch.wait());
+        }
+        Err(err) => tracing::warn!(error = %err, "Could not tie llama-server to this process"),
+    }
+}
 
 /// Returns the job shared by all children. It is deliberately never closed: Windows closes it when
 /// this process ends, and that is what ends the children.

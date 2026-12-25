@@ -250,7 +250,7 @@ impl PlatformAdapter for MacPlatformAdapter {
         replacement: &str,
         _is_electron: bool,
     ) -> Result<(), CoreError> {
-        inject::inject_replace(backspaces, replacement, || self.watcher.front.window())
+        inject::inject_replace(backspaces, replacement, || self.watcher.front.target())
     }
 
     fn is_hwkb_text_prediction_enabled(&self) -> bool {

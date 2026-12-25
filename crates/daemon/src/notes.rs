@@ -50,13 +50,7 @@ impl PersonalNotesStore {
     /// Returns the default `%LOCALAPPDATA%\TrAutocomplete\personal_notes.dat` path.
     #[must_use]
     pub fn default_path() -> PathBuf {
-        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-            let mut path = PathBuf::from(local_app_data);
-            path.push("TrAutocomplete");
-            path.push("personal_notes.dat");
-            return path;
-        }
-        PathBuf::from("./artifacts/personal_notes.dat")
+        crate::settings::app_data_dir().join("personal_notes.dat")
     }
 
     /// Loads an existing notes file or initializes an empty store at `path`.

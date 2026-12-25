@@ -826,6 +826,8 @@ pub(crate) struct HttpTransport {
     endpoint: ParsedEndpoint,
     #[cfg(windows)]
     winhttp: Option<winhttp_transport::PersistentWinHttpClient>,
+    #[cfg(target_os = "macos")]
+    session: Option<crate::mac_http::HttpsSession>,
 }
 
 impl HttpTransport {
@@ -835,6 +837,8 @@ impl HttpTransport {
             endpoint,
             #[cfg(windows)]
             winhttp: None,
+            #[cfg(target_os = "macos")]
+            session: None,
         })
     }
 
@@ -864,12 +868,19 @@ impl HttpTransport {
                 }
                 return res;
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            {
+                let ParsedEndpoint { host, port, path, .. } = &self.endpoint;
+                let url = format!("https://{host}:{port}{path}");
+                return self
+                    .session
+                    .get_or_insert_with(crate::mac_http::HttpsSession::new)
+                    .send(&url, matches!(method, Method::Post), headers, body, timeout);
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = (method, headers, body, timeout);
-                return Err(CoreError::Platform(
-                    "HTTPS WinHTTP transport is only supported on Windows".into(),
-                ));
+                return Err(CoreError::Platform("HTTPS is not supported on this system".into()));
             }
         }
 
