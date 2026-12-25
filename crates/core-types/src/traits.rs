@@ -68,6 +68,9 @@ pub trait StyleProfileStore: Send {
     fn record_rejected(&mut self, app: AppCategory, prev_words: &[String], word: &str);
     fn score_boost(&self, app: AppCategory, prev_words: &[String], candidate: &str) -> f32;
     fn start_new_session(&mut self);
+    fn forget_word(&mut self, _word: &str) -> bool {
+        false
+    }
     fn reset(&mut self) -> Result<(), CoreError>;
     fn export_json(&self) -> Result<String, CoreError>;
 }

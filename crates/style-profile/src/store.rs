@@ -7,15 +7,19 @@
 //!   ([`crate::dpapi`]), and persisted into `redb` so zero plaintext user words exist on disk.
 
 use std::borrow::Cow;
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_types::{
     normalize_apostrophes_cow, tr_to_lowercase_cow, AppCategory, CoreError, StyleProfileStore,
 };
 use redb::{Database, TableDefinition, TableError};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -24,7 +28,9 @@ use crate::{dpapi, pii};
 /// Minimum number of distinct sessions a token or n-gram must appear in before promotion.
 pub const MIN_SESSIONS_FOR_PROMOTION: usize = 3;
 
-const PROFILE_SCHEMA_VERSION: u32 = 1;
+const LEGACY_PROFILE_SCHEMA_VERSION: u32 = 1;
+const PROFILE_SCHEMA_VERSION: u32 = 2;
+const MAX_STAGING_HASHES: usize = 4_096;
 const PROFILE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("style_profile_v1");
 const KEY_PROFILE_BLOB: &str = "encrypted_profile_blob";
 
@@ -69,7 +75,7 @@ pub struct StagingEntry {
 }
 
 /// Compact zero-heap-allocation staging counter (only ever tracks up to `MIN_SESSIONS_FOR_PROMOTION` sessions).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CompactStagingEntry {
     sessions: [u64; MIN_SESSIONS_FOR_PROMOTION],
     seen_len: u8,
@@ -80,12 +86,18 @@ impl CompactStagingEntry {
     #[inline]
     fn record(&mut self, session: u64) -> bool {
         self.count = self.count.saturating_add(1);
-        let len = self.seen_len as usize;
+        let len = (self.seen_len as usize).min(MIN_SESSIONS_FOR_PROMOTION);
         if !self.sessions[..len].contains(&session) && len < MIN_SESSIONS_FOR_PROMOTION {
             self.sessions[len] = session;
-            self.seen_len += 1;
+            self.seen_len = (len + 1) as u8;
         }
         (self.seen_len as usize) >= MIN_SESSIONS_FOR_PROMOTION
+    }
+
+    #[inline]
+    fn latest_session(&self) -> u64 {
+        let len = (self.seen_len as usize).min(MIN_SESSIONS_FOR_PROMOTION);
+        self.sessions[..len].iter().copied().max().unwrap_or(0)
     }
 }
 
@@ -269,12 +281,26 @@ impl PromotedData {
     }
 }
 
+/// Legacy v1 binary payload (read-only migration support).
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedProfileV1 {
+    schema_version: u32,
+    current_session: u64,
+    promoted: PromotedData,
+}
+
 /// Binary payload encrypted with DPAPI before writing to `redb`.
+///
+/// Unpromoted words are NEVER persisted in plaintext: only a salted 128-bit hash of the key
+/// and its session counter live in `staging_hashes` (and both `staging_salt` and `staging_hashes`
+/// stay inside the DPAPI ciphertext).
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedProfile {
     schema_version: u32,
     current_session: u64,
+    staging_salt: [u8; 16],
     promoted: PromotedData,
+    staging_hashes: HashMap<[u8; 16], CompactStagingEntry>,
 }
 
 /// Zero-clone borrowed serialization view matching `PersistedProfile` byte-for-byte in bincode.
@@ -282,7 +308,9 @@ struct PersistedProfile {
 struct PersistedProfileRef<'a> {
     schema_version: u32,
     current_session: u64,
+    staging_salt: [u8; 16],
     promoted: &'a PromotedData,
+    staging_hashes: &'a HashMap<[u8; 16], CompactStagingEntry>,
 }
 
 /// Human-readable JSON export structure (promoted entries only; sorted deterministically).
@@ -335,7 +363,9 @@ struct ExportedTrigram {
 pub struct LocalStyleProfile {
     db: Option<Database>,
     current_session: u64,
+    staging_salt: [u8; 16],
     staging: VolatileStaging,
+    staging_hashes: HashMap<[u8; 16], CompactStagingEntry>,
     promoted: PromotedData,
     dirty: AtomicBool,
 }
@@ -357,18 +387,21 @@ impl LocalStyleProfile {
             .map_err(|e| StyleProfileError::Database(format!("open redb failed: {e}")))?;
 
         let loaded = load_persisted_blob(&db)?;
-        let (current_session, promoted) = match loaded {
+        let (current_session, staging_salt, promoted, staging_hashes) = match loaded {
             Some(persisted) => {
                 debug!(
                     unigrams = persisted.promoted.unigrams.len(),
                     bigrams = persisted.promoted.bigrams.len(),
                     trigrams = persisted.promoted.trigrams.len(),
+                    staging_hashes = persisted.staging_hashes.len(),
                     session = persisted.current_session,
                     "loaded encrypted style profile"
                 );
                 (
                     persisted.current_session.saturating_add(1).max(1),
+                    persisted.staging_salt,
                     persisted.promoted,
+                    persisted.staging_hashes,
                 )
             }
             None => {
@@ -384,14 +417,16 @@ impl LocalStyleProfile {
                 write_txn
                     .commit()
                     .map_err(|e| StyleProfileError::Database(format!("commit init failed: {e}")))?;
-                (1, PromotedData::default())
+                (1, generate_staging_salt(), PromotedData::default(), HashMap::new())
             }
         };
 
         Ok(Self {
             db: Some(db),
             current_session,
+            staging_salt,
             staging: VolatileStaging::default(),
+            staging_hashes,
             promoted,
             dirty: AtomicBool::new(false),
         })
@@ -402,14 +437,16 @@ impl LocalStyleProfile {
         Ok(Self {
             db: None,
             current_session: 1,
+            staging_salt: generate_staging_salt(),
             staging: VolatileStaging::default(),
+            staging_hashes: HashMap::new(),
             promoted: PromotedData::default(),
             dirty: AtomicBool::new(false),
         })
     }
 
-    /// Serializes promoted entries (zero clones), encrypts them with DPAPI, and commits the
-    /// ciphertext blob to `redb`. No-op for [`Self::in_memory`] profiles.
+    /// Serializes promoted entries + salted staging hashes (zero clones), encrypts them with DPAPI,
+    /// and commits the ciphertext blob to `redb`. No-op for [`Self::in_memory`] profiles.
     pub fn flush(&self) -> Result<(), CoreError> {
         let Some(db) = self.db.as_ref() else {
             self.dirty.store(false, Ordering::Relaxed);
@@ -419,7 +456,9 @@ impl LocalStyleProfile {
         let persisted = PersistedProfileRef {
             schema_version: PROFILE_SCHEMA_VERSION,
             current_session: self.current_session,
+            staging_salt: self.staging_salt,
             promoted: &self.promoted,
+            staging_hashes: &self.staging_hashes,
         };
 
         let serialized = bincode::serialize(&persisted)
@@ -552,13 +591,16 @@ impl LocalStyleProfile {
         )
     }
 
-    /// Observes a single key against promoted/staging maps, enforcing the 3-session gate.
-    /// Returns a mutable reference to the `PromotedEntry` if the key is now promoted.
+    /// Observes a single key against promoted/staging maps + salted cross-session hash counters,
+    /// enforcing the 3-session gate even across process restarts without writing unpromoted plaintext.
+    #[allow(clippy::too_many_arguments)]
     fn observe_key<'a, K>(
         promoted: &'a mut HashMap<K, PromotedEntry>,
         staging: &mut HashMap<K, CompactStagingEntry>,
+        staging_hashes: &mut HashMap<[u8; 16], CompactStagingEntry>,
         unpromoted_rejects: &mut HashMap<K, u32>,
         key: K,
+        hash_key: [u8; 16],
         current_session: u64,
         dirty: &AtomicBool,
     ) -> Option<&'a mut PromotedEntry>
@@ -573,31 +615,30 @@ impl LocalStyleProfile {
             return Some(entry);
         }
 
-        let should_promote = if let Some(staged) = staging.get_mut(&key) {
-            staged.record(current_session)
-        } else {
-            let mut fresh = CompactStagingEntry::default();
-            let ready = fresh.record(current_session);
-            staging.insert(key, fresh);
-            // Newly inserted entry can only have 1 session < MIN_SESSIONS_FOR_PROMOTION (3).
-            debug_assert!(!ready);
-            return None;
-        };
+        let mut tracker = staging_hashes
+            .get(&hash_key)
+            .copied()
+            .or_else(|| staging.get(&key).copied())
+            .unwrap_or_default();
+        let should_promote = tracker.record(current_session);
+        dirty.store(true, Ordering::Relaxed);
 
         if should_promote {
-            if let Some((owned_key, staged)) = staging.remove_entry(&key) {
-                let prior_rejects = unpromoted_rejects.remove(&owned_key).unwrap_or(0);
-                let entry = promoted.entry(owned_key).or_insert(PromotedEntry {
-                    count: staged.count,
-                    accepted: 0,
-                    rejected: prior_rejects,
-                    last_session: current_session,
-                });
-                dirty.store(true, Ordering::Relaxed);
-                return Some(entry);
-            }
+            staging_hashes.remove(&hash_key);
+            staging.remove(&key);
+            let prior_rejects = unpromoted_rejects.remove(&key).unwrap_or(0);
+            let entry = promoted.entry(key).or_insert(PromotedEntry {
+                count: tracker.count,
+                accepted: 0,
+                rejected: prior_rejects,
+                last_session: current_session,
+            });
+            return Some(entry);
         }
 
+        staging_hashes.insert(hash_key, tracker);
+        prune_staging_hashes(staging_hashes);
+        staging.insert(key, tracker);
         None
     }
 }
@@ -619,13 +660,17 @@ impl StyleProfileStore for LocalStyleProfile {
         };
 
         let session = self.current_session;
+        let salt = self.staging_salt;
 
         // 1. Unigram
+        let uni_hash = hash_unigram(&salt, app, &norm_word);
         Self::observe_key(
             &mut self.promoted.unigrams,
             &mut self.staging.unigrams,
+            &mut self.staging_hashes,
             &mut self.staging.unpromoted_unigram_rejects,
             UnigramKey((app, norm_word.clone())),
+            uni_hash,
             session,
             &self.dirty,
         );
@@ -638,11 +683,14 @@ impl StyleProfileStore for LocalStyleProfile {
             return;
         };
 
+        let bi_hash = hash_bigram(&salt, app, &prev1, &norm_word);
         Self::observe_key(
             &mut self.promoted.bigrams,
             &mut self.staging.bigrams,
+            &mut self.staging_hashes,
             &mut self.staging.unpromoted_bigram_rejects,
             BigramKey((app, prev1.clone(), norm_word.clone())),
+            bi_hash,
             session,
             &self.dirty,
         );
@@ -650,11 +698,14 @@ impl StyleProfileStore for LocalStyleProfile {
         if prev_words.len() >= 2 {
             let prev2_raw = &prev_words[prev_words.len() - 2];
             if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
+                let tri_hash = hash_trigram(&salt, app, &prev2, &prev1, &norm_word);
                 Self::observe_key(
                     &mut self.promoted.trigrams,
                     &mut self.staging.trigrams,
+                    &mut self.staging_hashes,
                     &mut self.staging.unpromoted_trigram_rejects,
                     TrigramKey((app, prev2, prev1, norm_word)),
+                    tri_hash,
                     session,
                     &self.dirty,
                 );
@@ -668,13 +719,17 @@ impl StyleProfileStore for LocalStyleProfile {
         };
 
         let session = self.current_session;
+        let salt = self.staging_salt;
 
         // Unigram: enforce 3-session promotion gate; boost accepted counter directly on hit.
+        let uni_hash = hash_unigram(&salt, app, &norm_word);
         if let Some(entry) = Self::observe_key(
             &mut self.promoted.unigrams,
             &mut self.staging.unigrams,
+            &mut self.staging_hashes,
             &mut self.staging.unpromoted_unigram_rejects,
             UnigramKey((app, norm_word.clone())),
+            uni_hash,
             session,
             &self.dirty,
         ) {
@@ -691,11 +746,14 @@ impl StyleProfileStore for LocalStyleProfile {
             return;
         };
 
+        let bi_hash = hash_bigram(&salt, app, &prev1, &norm_word);
         if let Some(entry) = Self::observe_key(
             &mut self.promoted.bigrams,
             &mut self.staging.bigrams,
+            &mut self.staging_hashes,
             &mut self.staging.unpromoted_bigram_rejects,
             BigramKey((app, prev1.clone(), norm_word.clone())),
+            bi_hash,
             session,
             &self.dirty,
         ) {
@@ -707,11 +765,14 @@ impl StyleProfileStore for LocalStyleProfile {
         if prev_words.len() >= 2 {
             let prev2_raw = &prev_words[prev_words.len() - 2];
             if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
+                let tri_hash = hash_trigram(&salt, app, &prev2, &prev1, &norm_word);
                 if let Some(entry) = Self::observe_key(
                     &mut self.promoted.trigrams,
                     &mut self.staging.trigrams,
+                    &mut self.staging_hashes,
                     &mut self.staging.unpromoted_trigram_rejects,
                     TrigramKey((app, prev2, prev1, norm_word)),
+                    tri_hash,
                     session,
                     &self.dirty,
                 ) {
@@ -905,8 +966,99 @@ impl StyleProfileStore for LocalStyleProfile {
         self.current_session = self.current_session.saturating_add(1);
     }
 
+    fn forget_word(&mut self, word: &str) -> bool {
+        let trimmed = word.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let norm = normalize_token_cow(trimmed);
+        if norm.is_empty() {
+            return false;
+        }
+        let target = norm.as_ref();
+        let salt = self.staging_salt;
+
+        let mut removed = false;
+
+        let before = self.promoted.unigrams.len();
+        self.promoted.unigrams.retain(|UnigramKey((_, w)), _| w != target);
+        removed |= self.promoted.unigrams.len() < before;
+
+        let before = self.promoted.bigrams.len();
+        self.promoted
+            .bigrams
+            .retain(|BigramKey((_, p, w)), _| p != target && w != target);
+        removed |= self.promoted.bigrams.len() < before;
+
+        let before = self.promoted.trigrams.len();
+        self.promoted
+            .trigrams
+            .retain(|TrigramKey((_, p2, p1, w)), _| p2 != target && p1 != target && w != target);
+        removed |= self.promoted.trigrams.len() < before;
+
+        // Clear matching RAM staging entries AND their persisted staging hashes.
+        let mut drop_hashes: Vec<[u8; 16]> = Vec::new();
+        for app in ALL_APPS {
+            drop_hashes.push(hash_unigram(&salt, app, target));
+        }
+        let before = self.staging.unigrams.len();
+        self.staging.unigrams.retain(|UnigramKey((_, w)), _| w != target);
+        removed |= self.staging.unigrams.len() < before;
+
+        let before = self.staging.bigrams.len();
+        self.staging.bigrams.retain(|BigramKey((app, p, w)), _| {
+            if p == target || w == target {
+                drop_hashes.push(hash_bigram(&salt, *app, p, w));
+                false
+            } else {
+                true
+            }
+        });
+        removed |= self.staging.bigrams.len() < before;
+
+        let before = self.staging.trigrams.len();
+        self.staging.trigrams.retain(|TrigramKey((app, p2, p1, w)), _| {
+            if p2 == target || p1 == target || w == target {
+                drop_hashes.push(hash_trigram(&salt, *app, p2, p1, w));
+                false
+            } else {
+                true
+            }
+        });
+        removed |= self.staging.trigrams.len() < before;
+
+        for h in drop_hashes {
+            removed |= self.staging_hashes.remove(&h).is_some();
+        }
+
+        let before = self.staging.unpromoted_unigram_rejects.len();
+        self.staging
+            .unpromoted_unigram_rejects
+            .retain(|UnigramKey((_, w)), _| w != target);
+        removed |= self.staging.unpromoted_unigram_rejects.len() < before;
+
+        let before = self.staging.unpromoted_bigram_rejects.len();
+        self.staging
+            .unpromoted_bigram_rejects
+            .retain(|BigramKey((_, p, w)), _| p != target && w != target);
+        removed |= self.staging.unpromoted_bigram_rejects.len() < before;
+
+        let before = self.staging.unpromoted_trigram_rejects.len();
+        self.staging
+            .unpromoted_trigram_rejects
+            .retain(|TrigramKey((_, p2, p1, w)), _| p2 != target && p1 != target && w != target);
+        removed |= self.staging.unpromoted_trigram_rejects.len() < before;
+
+        if removed {
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+        removed
+    }
+
     fn reset(&mut self) -> Result<(), CoreError> {
         self.staging.clear();
+        self.staging_hashes.clear();
+        self.staging_salt = generate_staging_salt();
         self.promoted.clear();
         self.current_session = 1;
 
@@ -1070,6 +1222,83 @@ fn app_sort_key(app: AppCategory) -> u8 {
     }
 }
 
+const ALL_APPS: [AppCategory; 5] = [
+    AppCategory::General,
+    AppCategory::Chat,
+    AppCategory::Email,
+    AppCategory::Docs,
+    AppCategory::Tech,
+];
+
+fn generate_staging_salt() -> [u8; 16] {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u128(nanos);
+    let r1 = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u32(pid);
+    let r2 = h2.finish();
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"trflow-style-staging-salt-v2:");
+    hasher.update(r1.to_le_bytes());
+    hasher.update(r2.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+fn hash_parts(salt: &[u8; 16], tag: u8, app: AppCategory, parts: &[&str]) -> [u8; 16] {
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update([tag, app_sort_key(app)]);
+    for p in parts {
+        hasher.update((p.len() as u32).to_le_bytes());
+        hasher.update(p.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+#[inline]
+fn hash_unigram(salt: &[u8; 16], app: AppCategory, word: &str) -> [u8; 16] {
+    hash_parts(salt, 1, app, &[word])
+}
+
+#[inline]
+fn hash_bigram(salt: &[u8; 16], app: AppCategory, prev: &str, word: &str) -> [u8; 16] {
+    hash_parts(salt, 2, app, &[prev, word])
+}
+
+#[inline]
+fn hash_trigram(salt: &[u8; 16], app: AppCategory, prev2: &str, prev1: &str, word: &str) -> [u8; 16] {
+    hash_parts(salt, 3, app, &[prev2, prev1, word])
+}
+
+fn prune_staging_hashes(map: &mut HashMap<[u8; 16], CompactStagingEntry>) {
+    if map.len() <= MAX_STAGING_HASHES {
+        return;
+    }
+    let mut victims: Vec<([u8; 16], (u64, u8, u32))> = map
+        .iter()
+        .map(|(&k, v)| (k, (v.latest_session(), v.seen_len, v.count)))
+        .collect();
+    victims.sort_by_key(|(_, rank)| *rank);
+    let drop_count = map.len() - MAX_STAGING_HASHES;
+    for (k, _) in victims.into_iter().take(drop_count) {
+        map.remove(&k);
+    }
+}
+
 fn load_persisted_blob(db: &Database) -> Result<Option<PersistedProfile>, CoreError> {
     let read_txn = db
         .begin_read()
@@ -1090,18 +1319,33 @@ fn load_persisted_blob(db: &Database) -> Result<Option<PersistedProfile>, CoreEr
     };
 
     let decrypted = dpapi::unprotect(guard.value())?;
-    let persisted: PersistedProfile = bincode::deserialize(&decrypted).map_err(|e| {
-        StyleProfileError::Serialization(format!("bincode deserialize failed: {e}"))
-    })?;
-
-    if persisted.schema_version != PROFILE_SCHEMA_VERSION {
-        return Err(CoreError::InvalidFormat(format!(
-            "unsupported style profile schema version: {}",
-            persisted.schema_version
-        )));
+    if decrypted.len() < 4 {
+        return Err(StyleProfileError::Serialization("profile blob too short".into()).into());
     }
-
-    Ok(Some(persisted))
+    let version = u32::from_le_bytes([decrypted[0], decrypted[1], decrypted[2], decrypted[3]]);
+    match version {
+        PROFILE_SCHEMA_VERSION => {
+            let persisted: PersistedProfile = bincode::deserialize(&decrypted).map_err(|e| {
+                StyleProfileError::Serialization(format!("bincode v2 deserialize failed: {e}"))
+            })?;
+            Ok(Some(persisted))
+        }
+        LEGACY_PROFILE_SCHEMA_VERSION => {
+            let v1: PersistedProfileV1 = bincode::deserialize(&decrypted).map_err(|e| {
+                StyleProfileError::Serialization(format!("bincode v1 deserialize failed: {e}"))
+            })?;
+            Ok(Some(PersistedProfile {
+                schema_version: PROFILE_SCHEMA_VERSION,
+                current_session: v1.current_session,
+                staging_salt: generate_staging_salt(),
+                promoted: v1.promoted,
+                staging_hashes: HashMap::new(),
+            }))
+        }
+        other => Err(CoreError::InvalidFormat(format!(
+            "unsupported style profile schema version: {other}"
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -1409,5 +1653,134 @@ mod tests {
             "1000 score_boost calls took {:?} (expected <100ms)",
             elapsed
         );
+    }
+
+    #[test]
+    fn word_promotes_across_three_process_restarts_without_plaintext_staging() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("restarts.redb");
+        let prev = vec!["yarın".to_string(), "ofiste".to_string()];
+
+        // Process run 1
+        {
+            let mut p = LocalStyleProfile::open(&db_path).expect("run 1");
+            p.record_word(AppCategory::Email, &prev, "buluşalım");
+            assert!(!p.is_persisted_word(AppCategory::Email, "buluşalım"));
+        }
+        // Raw redb bytes after run 1 must not contain plaintext unpromoted word
+        let raw1 = std::fs::read(&db_path).expect("read raw1");
+        assert!(
+            !raw1.windows("buluşalım".len()).any(|w| w == "buluşalım".as_bytes()),
+            "unpromoted word leaked in plaintext after run 1"
+        );
+
+        // Process run 2
+        {
+            let mut p = LocalStyleProfile::open(&db_path).expect("run 2");
+            assert!(!p.is_persisted_word(AppCategory::Email, "buluşalım"));
+            p.record_word(AppCategory::Email, &prev, "buluşalım");
+            assert!(!p.is_persisted_word(AppCategory::Email, "buluşalım"));
+        }
+        let raw2 = std::fs::read(&db_path).expect("read raw2");
+        assert!(
+            !raw2.windows("buluşalım".len()).any(|w| w == "buluşalım".as_bytes()),
+            "unpromoted word leaked in plaintext after run 2"
+        );
+
+        // Process run 3 -> must promote!
+        {
+            let mut p = LocalStyleProfile::open(&db_path).expect("run 3");
+            p.record_word(AppCategory::Email, &prev, "buluşalım");
+            assert!(
+                p.is_persisted_word(AppCategory::Email, "buluşalım"),
+                "word observed across 3 separate process runs must promote"
+            );
+            assert!(p.is_persisted_bigram(AppCategory::Email, "ofiste", "buluşalım"));
+            assert!(p.is_persisted_trigram(AppCategory::Email, "yarın", "ofiste", "buluşalım"));
+        }
+
+        // Process run 4 -> promoted entries survive reload
+        let p4 = LocalStyleProfile::open(&db_path).expect("run 4");
+        assert!(p4.is_persisted_word(AppCategory::Email, "buluşalım"));
+        assert!(p4.is_persisted_bigram(AppCategory::Email, "ofiste", "buluşalım"));
+        assert!(p4.is_persisted_trigram(AppCategory::Email, "yarın", "ofiste", "buluşalım"));
+    }
+
+    #[test]
+    fn forget_word_clears_promoted_staged_ngrams_and_hashes() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("forget.redb");
+        let prev = vec!["yarın".to_string(), "sabah".to_string()];
+
+        {
+            let mut p = LocalStyleProfile::open(&db_path).expect("open");
+            promote_word(&mut p, AppCategory::Chat, &prev, "görüşürüz");
+            // Stage another word in run 1 & run 2
+            p.record_word(AppCategory::Chat, &[], "bekleyen");
+            p.start_new_session();
+            p.record_word(AppCategory::Chat, &[], "bekleyen");
+
+            assert!(p.is_persisted_word(AppCategory::Chat, "görüşürüz"));
+            assert!(p.is_persisted_bigram(AppCategory::Chat, "sabah", "görüşürüz"));
+            assert!(p.is_persisted_trigram(AppCategory::Chat, "yarın", "sabah", "görüşürüz"));
+
+            assert!(p.forget_word("GÖRÜŞÜRÜZ"));
+            assert!(!p.is_persisted_word(AppCategory::Chat, "görüşürüz"));
+            assert!(!p.is_persisted_bigram(AppCategory::Chat, "sabah", "görüşürüz"));
+            assert!(!p.is_persisted_trigram(AppCategory::Chat, "yarın", "sabah", "görüşürüz"));
+
+            // Forget staged word -> must also wipe its cross-session staging hash
+            assert!(p.forget_word("bekleyen"));
+            assert!(!p.is_staged_word(AppCategory::Chat, "bekleyen"));
+            p.flush().expect("flush");
+        }
+
+        // Reopen: "bekleyen" seen once more must NOT promote because its prior hashes were wiped!
+        let mut p2 = LocalStyleProfile::open(&db_path).expect("reopen");
+        assert!(!p2.is_persisted_word(AppCategory::Chat, "görüşürüz"));
+        p2.record_word(AppCategory::Chat, &[], "bekleyen");
+        assert!(
+            !p2.is_persisted_word(AppCategory::Chat, "bekleyen"),
+            "forgotten staged word should not promote from cleared hashes"
+        );
+    }
+
+    #[test]
+    fn legacy_v1_profile_loads_cleanly() {
+        let dir = TempDir::new().expect("tempdir");
+        let db_path = dir.path().join("legacy_v1.redb");
+
+        // Write a genuine v1 DPAPI blob directly into redb
+        {
+            let db = Database::create(&db_path).expect("create db");
+            let mut promoted = PromotedData::default();
+            promoted.unigrams.insert(
+                UnigramKey((AppCategory::General, "merhaba".into())),
+                PromotedEntry {
+                    count: 5,
+                    accepted: 2,
+                    rejected: 0,
+                    last_session: 4,
+                },
+            );
+            let v1 = PersistedProfileV1 {
+                schema_version: LEGACY_PROFILE_SCHEMA_VERSION,
+                current_session: 4,
+                promoted,
+            };
+            let bytes = bincode::serialize(&v1).expect("serialize v1");
+            let enc = dpapi::protect(&bytes).expect("protect v1");
+            let wt = db.begin_write().expect("begin write");
+            {
+                let mut t = wt.open_table(PROFILE_TABLE).expect("open table");
+                t.insert(KEY_PROFILE_BLOB, enc.as_slice()).expect("insert");
+            }
+            wt.commit().expect("commit");
+        }
+
+        let loaded = LocalStyleProfile::open(&db_path).expect("open legacy v1");
+        assert_eq!(loaded.current_session(), 5);
+        assert!(loaded.is_persisted_word(AppCategory::General, "merhaba"));
+        assert!(loaded.score_boost(AppCategory::General, &[], "merhaba") > 0.0);
     }
 }
