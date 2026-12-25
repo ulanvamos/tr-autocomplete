@@ -688,12 +688,12 @@
         <div>
           <h3>1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</h3>
           Yerel modlarda (hafif motor, yerel yapay zekâ ve hafıza modeli) TR Flow %100 cihaz içi çalışır; geliştiriciye veya üçüncü taraf sunuculara hiçbir metin, tuş vuruşu, not, analitik veya telemetri gönderilmez.
-          Yazma stiliniz, notlarınız ve otomatik yakalanan cümleleriniz (en fazla 500) yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır; kullanım istatistikleri yalnızca sayı içerir;
+          Yazma stiliniz, notlarınız, metin kısayollarınız, otomatik yakalanan cümleleriniz (en fazla 500), bunların vektörleri ve varsa API anahtarlarınız yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır; kullanım istatistikleri yalnızca sayı içerir;
           parola alanları, IDE/terminaller, TCKN, TR IBAN, kart ve OTP otomatik olarak engellenir. Yalnızca kendi API anahtarınızla bir yapay zekâ servisini (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığınız adres) özellikle seçerseniz tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
         </div>
         <div>
           <h3>2. Ağ Bağlantıları</h3>
-          Uygulama çevrimdışı çalışır. Ağ erişimi yalnızca (a) model indirirken Hugging Face'e, (b) yerel AI motoru (llama.cpp) kurulurken GitHub'a, (c) açılışta model listesi ve yeni sürüm kontrolü için GitHub'a ve (d) kendi API anahtarınızı eklerseniz seçtiğiniz servise yapılır.
+          Uygulama çevrimdışı çalışır. Ağ erişimi yalnızca (a) model indirirken Hugging Face'e, (b) yerel AI motoru (llama.cpp) kurulurken GitHub'a, (c) açılışta model listesi ve yeni sürüm kontrolü için GitHub'a, (d) siz güncellemeyi başlattığınızda yeni sürümü indirmek için GitHub'a (indirilen dosya SHA-256 ile doğrulanır) ve (e) kendi API anahtarınızı eklerseniz seçtiğiniz servise yapılır.
         </div>
         <div>
           <h3>3. Kullanım Koşulları ve Sorumluluk Reddi</h3>
@@ -2824,7 +2824,7 @@
         }
         const nodes = [
           ...wordBlock("Kalıcı kelimeler", learned.words, query, { forgettable: true }),
-          ...wordBlock("Bu oturumda gördükleri", learned.session, query, {
+          ...wordBlock("Bu oturumda yazdıkların", learned.session, query, {
             session: true,
             forgettable: true,
             hint: "Üç ayrı oturumda geçince kalıcı olur; şimdilik yalnızca bu oturumda tutulur."

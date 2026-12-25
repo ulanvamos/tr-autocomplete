@@ -2053,4 +2053,17 @@ mod tests {
         assert!(forget_resp.contains("\"removed\":true"));
         worker.join().unwrap();
     }
+
+    #[test]
+    fn the_privacy_text_names_shortcuts_and_updates() {
+        let page = include_str!("dashboard.html");
+        for part in [
+            "metin kısayollarınız, otomatik yakalanan cümleleriniz",
+            "güncellemeyi başlattığınızda yeni sürümü indirmek için GitHub'a",
+            "SHA-256 ile doğrulanır",
+            "Bu oturumda yazdıkların",
+        ] {
+            assert!(page.contains(part), "{part}");
+        }
+    }
 }
