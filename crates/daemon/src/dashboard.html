@@ -3,2035 +3,589 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#dcf8b0" />
   <meta name="trflow-token" content="__TRFLOW_TOKEN__" />
   <title>TR Flow</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="icon" type="image/png" href="/favicon.png" />
   <style>
+    /*
+      The interface is a page and a highlighter. Everything TR Flow writes for the user is marked,
+      and so is whatever is switched on. Each section has its own marker; --mark, --page and
+      --stroke are set by applyMarker() in the script, the values here only cover the first paint.
+      No network fonts: Segoe UI Variable ships with Windows 11, Segoe UI with Windows 10.
+    */
     :root {
-      /* Warm Editorial Desktop Palette (Light default) */
-      --bg-canvas: #f7f6f2;
-      --bg-sidebar: #f0efe9;
-      --bg-surface: #ffffff;
-      --bg-subtle: #f2f1ec;
-      --bg-hover: rgba(20, 20, 19, 0.045);
-      --bg-active: rgba(20, 20, 19, 0.08);
-
-      --ink: #161615;
-      --ink-secondary: #5a5955;
-      --ink-tertiary: #8a8983;
-
-      --hairline: rgba(22, 22, 21, 0.085);
-      --hairline-strong: rgba(22, 22, 21, 0.15);
-      --ring: rgba(22, 22, 21, 0.22);
-
-      --accent: #161615;
-      --accent-fg: #ffffff;
-      --ember: #d95032;
-      --ember-soft: rgba(217, 80, 50, 0.10);
-      --live: #15803d;
-      --live-soft: rgba(21, 128, 61, 0.10);
-      --pause: #b45309;
-      --pause-soft: rgba(180, 83, 9, 0.10);
-      --danger: #be123c;
-      --danger-soft: rgba(190, 18, 60, 0.09);
-
-      --shadow-xs: 0 1px 2px rgba(22, 22, 21, 0.04);
-      --shadow-sm: 0 2px 10px rgba(22, 22, 21, 0.045), 0 1px 2px rgba(22, 22, 21, 0.03);
-      --shadow-card: 0 10px 30px rgba(22, 22, 21, 0.09), 0 2px 6px rgba(22, 22, 21, 0.04);
-      --shadow-modal: 0 24px 64px rgba(15, 15, 14, 0.22), 0 4px 14px rgba(15, 15, 14, 0.08);
-      --shadow-toast: 0 12px 30px rgba(22, 22, 21, 0.16);
-
-      --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --ink: #17211b;
+      --soft: #3b473f;
+      --card: #ffffff;
+      --mark: #b9ee1f;
+      --page: color-mix(in oklab, var(--mark) 46%, #fff);
+      --stroke: linear-gradient(var(--mark), var(--mark));
+      --line: color-mix(in oklab, var(--ink) 18%, transparent);
+      --fill: color-mix(in oklab, var(--ink) 9%, transparent);
+      --on-ink: #ffffff;
+      --danger: #a3123a;
+      --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+      --text: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --out: cubic-bezier(0.2, 0.9, 0.25, 1);
+      --sweep: cubic-bezier(0.5, 0, 0.15, 1);
     }
-
     html[data-theme="dark"] {
-      --bg-canvas: #111110;
-      --bg-sidebar: #161615;
-      --bg-surface: #1b1b1a;
-      --bg-subtle: #232321;
-      --bg-hover: rgba(255, 255, 255, 0.055);
-      --bg-active: rgba(255, 255, 255, 0.10);
-
-      --ink: #f4f3ef;
-      --ink-secondary: #a2a19b;
-      --ink-tertiary: #706f6a;
-
-      --hairline: rgba(255, 255, 255, 0.085);
-      --hairline-strong: rgba(255, 255, 255, 0.16);
-      --ring: rgba(244, 243, 239, 0.26);
-
-      --accent: #f4f3ef;
-      --accent-fg: #111110;
-      --ember: #f06a4a;
-      --ember-soft: rgba(240, 106, 74, 0.14);
-      --live: #34d399;
-      --live-soft: rgba(52, 211, 153, 0.12);
-      --pause: #fbbf24;
-      --pause-soft: rgba(251, 191, 36, 0.12);
-      --danger: #fb7185;
-      --danger-soft: rgba(251, 113, 133, 0.13);
-
-      --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
-      --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.30);
-      --shadow-card: 0 14px 36px rgba(0, 0, 0, 0.42);
-      --shadow-modal: 0 28px 72px rgba(0, 0, 0, 0.62);
-      --shadow-toast: 0 14px 36px rgba(0, 0, 0, 0.48);
+      --ink: #f1f6ee;
+      --soft: #b9c4bb;
+      --card: color-mix(in oklab, var(--mark) 9%, #232724);
+      --page: color-mix(in oklab, var(--mark) 13%, #0d120f);
+      --on-ink: #131a15;
+      --danger: #ff9db4;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
-
-    html, body {
-      height: 100%;
-      width: 100%;
-      overflow: hidden; /* True desktop app: zero outer webpage scrolling */
-    }
-
+    html, body { height: 100%; overflow: hidden; }
     body {
-      font: 13.5px/1.48 "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
-      background: var(--bg-canvas);
-      color: var(--ink);
-      display: flex;
-      -webkit-font-smoothing: antialiased;
-      text-rendering: optimizeLegibility;
-      transition: background-color 200ms var(--ease-out), color 200ms var(--ease-out);
-    }
-
-    button, input, select, textarea {
-      font-family: inherit;
-      color: inherit;
-    }
-
-    button:focus-visible,
-    input:focus-visible,
-    select:focus-visible,
-    textarea:focus-visible,
-    a:focus-visible {
-      outline: none;
-      box-shadow: 0 0 0 2px var(--ring);
-    }
-    .sandbox-input:focus-visible { box-shadow: none; }
-
-    /* Sleek thin desktop scrollbars (used ONLY inside bounded inner lists) */
-    .scroll-pane {
-      overflow-y: auto;
-      scrollbar-width: thin;
-      scrollbar-color: var(--hairline-strong) transparent;
-    }
-    .scroll-pane::-webkit-scrollbar { width: 6px; }
-    .scroll-pane::-webkit-scrollbar-track { background: transparent; }
-    .scroll-pane::-webkit-scrollbar-thumb {
-      background: var(--hairline-strong);
-      border-radius: 999px;
-    }
-
-    /* ==================== SIDEBAR ==================== */
-    .sidebar {
-      width: 214px;
-      flex-shrink: 0;
-      background: var(--bg-sidebar);
-      border-right: 1px solid var(--hairline);
-      padding: 18px 12px 14px;
       display: flex;
       flex-direction: column;
-      user-select: none;
-    }
-
-    .brand {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 2px 8px 16px;
-    }
-    .brand-left {
-      display: flex;
-      align-items: center;
-      gap: 9px;
-    }
-    .brand-mark {
-      width: 24px;
-      height: 24px;
-      flex-shrink: 0;
-      display: block;
-      filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.14));
-    }
-    .brand-name {
-      font-size: 15px;
-      font-weight: 680;
-      letter-spacing: -0.025em;
-    }
-
-    .icon-btn {
-      width: 28px;
-      height: 28px;
-      border-radius: 8px;
-      border: none;
-      background: transparent;
-      color: var(--ink-secondary);
-      display: grid;
-      place-items: center;
-      cursor: pointer;
-      transition: background-color 140ms ease, color 140ms ease, transform 140ms var(--ease-out);
-    }
-    .icon-btn:hover { background: var(--bg-hover); color: var(--ink); }
-    .icon-btn:active { transform: scale(0.95); }
-
-    .nav {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-    }
-    .nav-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      width: 100%;
-      padding: 8px 10px;
-      border-radius: 9px;
-      border: none;
-      background: transparent;
-      color: var(--ink-secondary);
-      font-size: 13px;
-      font-weight: 500;
-      cursor: pointer;
-      text-align: left;
-      transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease-out);
-    }
-    .nav-item-left {
-      display: flex;
-      align-items: center;
-      gap: 9px;
-      min-width: 0;
-    }
-    .nav-item svg {
-      width: 15px;
-      height: 15px;
-      stroke: currentColor;
-      stroke-width: 1.75;
-      fill: none;
-      flex-shrink: 0;
-      opacity: 0.78;
-    }
-    .nav-item:hover { background: var(--bg-hover); color: var(--ink); }
-    .nav-item:active { transform: scale(0.98); }
-    .nav-item.active {
-      background: var(--bg-surface);
+      isolation: isolate;
+      background: var(--page);
       color: var(--ink);
-      font-weight: 600;
-      box-shadow: var(--shadow-xs);
-    }
-    .nav-item.active svg { opacity: 1; }
-
-    .nav-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--ember);
-      display: none;
-      flex-shrink: 0;
-    }
-    .nav-dot.on { display: block; }
-
-    .sidebar-bottom {
-      margin-top: auto;
-      padding-top: 12px;
-      border-top: 1px solid var(--hairline);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-
-    .scan-trigger-side {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 7px;
-      width: 100%;
-      height: 32px;
-      border-radius: 9px;
-      border: 1px solid var(--hairline-strong);
-      background: var(--bg-surface);
-      color: var(--ink);
-      font-size: 12px;
-      font-weight: 580;
-      cursor: pointer;
-      box-shadow: var(--shadow-xs);
-      transition: background-color 140ms ease, transform 120ms var(--ease-out);
-    }
-    .scan-trigger-side:hover { background: var(--bg-subtle); }
-    .scan-trigger-side:active { transform: scale(0.97); }
-    .scan-trigger-side svg { width: 13px; height: 13px; stroke: var(--ember); stroke-width: 2; fill: none; }
-
-    .engine-pill {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 8px 10px;
-      border-radius: 9px;
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline);
-      font-size: 12px;
-      box-shadow: var(--shadow-xs);
-    }
-    .engine-pill-left {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      min-width: 0;
-    }
-    .live-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--live);
-      flex-shrink: 0;
-    }
-    .live-dot.paused { background: var(--pause); }
-    .engine-name {
-      font-weight: 600;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .kbd {
-      display: inline-flex;
-      align-items: center;
-      padding: 1px 6px;
-      border-radius: 5px;
-      border: 1px solid var(--hairline-strong);
-      background: var(--bg-subtle);
-      font-size: 10.5px;
-      font-weight: 600;
-      color: var(--ink-secondary);
-    }
-    .license-foot {
-      padding: 0 3px;
-      font-size: 10px;
-      color: var(--ink-tertiary);
-      line-height: 1.35;
-    }
-    .license-foot a {
-      color: inherit;
-      text-decoration: underline;
-      text-underline-offset: 2px;
-    }
-
-    /* ==================== MAIN DESKTOP WORKSPACE ==================== */
-    .workspace {
-      flex: 1;
-      min-width: 0;
-      height: 100vh;
-      display: flex;
-      flex-direction: column;
-      padding: 20px 26px 18px;
-      overflow: hidden;
-    }
-
-    .top-bar {
-      flex-shrink: 0;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 14px;
-      padding-bottom: 14px;
-      margin-bottom: 14px;
-      border-bottom: 1px solid var(--hairline);
-    }
-    .greeting {
-      display: flex;
-      align-items: baseline;
-      gap: 16px;
-      flex-wrap: wrap;
-      min-width: 0;
-    }
-    .greeting h1 {
-      font-size: 20px;
-      font-weight: 660;
-      line-height: 1.15;
-      letter-spacing: -0.03em;
-    }
-    .quiet-stats {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-size: 12px;
-      color: var(--ink-secondary);
-    }
-    .quiet-stat {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      white-space: nowrap;
-    }
-    .quiet-stat strong {
-      color: var(--ink);
-      font-weight: 620;
+      font: 16px/1.5 var(--text);
       font-variant-numeric: tabular-nums;
     }
-    .sep {
-      width: 3px;
-      height: 3px;
-      border-radius: 50%;
-      background: var(--ink-tertiary);
-      opacity: 0.55;
-    }
+    button, input, textarea, select { font: inherit; color: inherit; letter-spacing: inherit; }
+    button { border: 0; background: none; cursor: pointer; }
+    a { color: inherit; font-weight: 600; text-underline-offset: 4px; }
+    :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; border-radius: 8px; }
+    h1 { font: 700 60px/1.07 var(--display); letter-spacing: -2.3px; text-wrap: balance; }
+    h2 { font: 700 30px/1.2 var(--display); letter-spacing: -0.8px; }
+    .scroll-pane { overflow-y: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 
-    .top-actions {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-shrink: 0;
-    }
+    .m { padding: 0 0.14em; margin: 0 -0.14em; background: var(--stroke) no-repeat 0 72% / 100% 78%; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+    .m.go { animation: sweep 0.52s var(--sweep) both; }
+    @keyframes sweep { from { background-size: 0 78%; } }
 
-    /* Buttons */
-    .btn-primary {
+    /* A section change paints the window over with strokes of the next marker. */
+    #paint { position: fixed; inset: 0; z-index: -1; pointer-events: none; }
+    #paint i { position: absolute; left: 0; width: 100%; }
+
+    /* ---------- Header ---------- */
+    header { display: flex; align-items: center; gap: 34px; flex-shrink: 0; padding: 24px 52px 0; user-select: none; }
+    .logo { font: 700 20px/1 var(--display); letter-spacing: -0.4px; white-space: nowrap; }
+    .nav { position: relative; display: flex; gap: 4px; }
+    .nav-item { position: relative; padding: 7px 13px; color: var(--soft); font-weight: 600; font-size: 17px; white-space: nowrap; transition: color 0.2s; }
+    .nav-item:hover, .nav-item.active { color: var(--ink); }
+    #nav-mark { position: absolute; top: 6px; left: 0; height: 31px; background: var(--stroke) 0 0 / 100% 100%; rotate: -1deg; }
+    .nav-dot { position: absolute; right: 3px; top: 7px; width: 8px; height: 8px; border-radius: 50%; background: var(--ink); display: none; }
+    .nav-dot.on { display: block; animation: pulse 1.2s ease-in-out infinite alternate; }
+    @keyframes pulse { to { opacity: 0.25; } }
+    .end { display: flex; align-items: center; gap: 14px; min-width: 0; margin-left: auto; }
+    #engine-name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+
+    /* ---------- Buttons and fields ---------- */
+    .btn-primary, .btn-secondary, .btn-danger-quiet {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 6px;
-      height: 32px;
-      padding: 0 14px;
-      border-radius: 999px;
-      border: none;
-      background: var(--accent);
-      color: var(--accent-fg);
-      font-size: 12.5px;
-      font-weight: 560;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: opacity 140ms ease, transform 130ms var(--ease-out);
-    }
-    .btn-primary:hover { opacity: 0.88; }
-    .btn-primary:active { transform: scale(0.97); }
-    .btn-primary.sm { height: 27px; padding: 0 11px; font-size: 11.5px; }
-
-    .btn-secondary {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      height: 32px;
-      padding: 0 12px;
-      border-radius: 9px;
-      border: 1px solid var(--hairline-strong);
-      background: var(--bg-surface);
-      color: var(--ink);
-      font-size: 12px;
-      font-weight: 560;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: background-color 140ms ease, transform 130ms var(--ease-out);
-    }
-    .btn-secondary:hover { background: var(--bg-subtle); }
-    .btn-secondary:active { transform: scale(0.97); }
-    .btn-secondary.sm { height: 27px; padding: 0 9px; font-size: 11.5px; border-radius: 7px; }
-
-    .btn-danger-quiet {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      height: 27px;
-      padding: 0 9px;
-      border-radius: 7px;
-      border: none;
-      background: var(--danger-soft);
-      color: var(--danger);
-      font-size: 11.5px;
-      font-weight: 580;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: filter 140ms ease, transform 130ms var(--ease-out);
-    }
-    .btn-danger-quiet:hover { filter: brightness(0.94); }
-    .btn-danger-quiet:active { transform: scale(0.97); }
-
-    /* Views — Viewport-locked flex containers */
-    .views-stage {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-    }
-    .view {
-      display: none;
-      flex: 1;
-      min-height: 0;
-      overflow: hidden;
-    }
-    .view.active {
-      display: flex;
-      flex-direction: column;
-      animation: viewIn 170ms var(--ease-out);
-    }
-
-    @keyframes viewIn {
-      from { opacity: 0; transform: translateY(3px); }
-      to { opacity: 1; transform: translateY(0); }
-    }
-
-    /* Reusable Desktop Split Grids */
-    .split-2 {
-      flex: 1;
-      min-height: 0;
-      display: grid;
-      gap: 14px;
-      overflow: hidden;
-    }
-    .split-flow { grid-template-columns: 1.38fr 1fr; }
-    .split-notes { grid-template-columns: 1.05fr 1fr; }
-    .split-settings { grid-template-columns: 1.15fr 1fr; align-items: start; }
-    .split-privacy { grid-template-columns: 1.1fr 1fr; align-items: start; }
-    .col-stack {
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      min-height: 0;
-      overflow: hidden;
-    }
-    .col-stack.scroll-pane {
-      overflow-y: auto;
-      padding-right: 2px;
-    }
-
-    /* Panels */
-    .panel {
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline);
-      border-radius: 14px;
-      box-shadow: var(--shadow-xs);
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      overflow: hidden;
-    }
-    .panel-fill { flex: 1; }
-    .panel-head {
       flex-shrink: 0;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 12px 16px;
-      border-bottom: 1px solid var(--hairline);
-    }
-    .panel-body {
-      padding: 14px 16px;
-    }
-    .section-eyebrow {
-      font-size: 11px;
-      font-weight: 640;
-      text-transform: uppercase;
-      letter-spacing: 0.055em;
-      color: var(--ink-tertiary);
-    }
-
-    .tag-quiet {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px 7px;
-      border-radius: 6px;
-      background: var(--bg-subtle);
-      color: var(--ink-secondary);
-      font-size: 11px;
-      font-weight: 560;
-      white-space: nowrap;
-    }
-    .badge-active {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: var(--live-soft);
-      color: var(--live);
-      font-size: 10.5px;
-      font-weight: 620;
-      white-space: nowrap;
-    }
-    .badge-ember {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px 7px;
-      border-radius: 999px;
-      background: var(--ember-soft);
-      color: var(--ember);
-      font-size: 10.5px;
-      font-weight: 640;
-      white-space: nowrap;
-    }
-
-    .status-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 3px 9px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 580;
-      background: var(--live-soft);
-      color: var(--live);
-    }
-    .status-chip.paused { background: var(--pause-soft); color: var(--pause); }
-
-    /* ==================== TAB 1: AKIŞ (LIVE SANDBOX) ==================== */
-    .sandbox-panel {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline);
-      border-radius: 15px;
-      padding: 16px 18px 14px;
-      box-shadow: var(--shadow-sm);
-    }
-    .sandbox-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 10px;
-    }
-    .sandbox-wrap {
-      position: relative;
-      flex: 1;
-      min-height: 120px;
-    }
-    .sandbox-mirror,
-    .sandbox-input {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      padding: 4px 0;
-      border: none;
-      outline: none;
-      font-family: inherit;
-      font-size: 16.5px;
-      line-height: 1.6;
-      letter-spacing: -0.012em;
-      white-space: pre-wrap;
-      word-wrap: break-word;
-      overflow-wrap: break-word;
-    }
-    .sandbox-mirror {
-      pointer-events: none;
-      color: transparent;
-      user-select: none;
-      overflow: hidden;
-    }
-    .sandbox-ghost { color: var(--ink-tertiary); opacity: 0.78; }
-    .sandbox-ghost-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      margin-left: 5px;
-      padding: 0 6px;
-      border-radius: 5px;
-      background: var(--bg-subtle);
-      border: 1px solid var(--hairline-strong);
-      color: var(--ink-secondary);
-      font-size: 11px;
-      font-weight: 600;
-      vertical-align: 1px;
-      line-height: 1.5;
-    }
-    .sandbox-input {
-      z-index: 1;
-      resize: none;
-      background: transparent;
-      color: var(--ink);
-      caret-color: var(--ember);
-    }
-    .sandbox-input::placeholder { color: var(--ink-tertiary); }
-
-    .starter-row {
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 6px;
-      padding-top: 10px;
-    }
-    .starter-label { font-size: 11px; color: var(--ink-tertiary); margin-right: 2px; }
-    .starter-chip {
-      height: 24px;
-      padding: 0 9px;
-      border-radius: 999px;
-      border: 1px solid var(--hairline);
-      background: var(--bg-canvas);
-      color: var(--ink-secondary);
-      font-size: 11px;
-      cursor: pointer;
-      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 100ms var(--ease-out);
-    }
-    .starter-chip:hover { background: var(--bg-subtle); color: var(--ink); border-color: var(--hairline-strong); }
-    .starter-chip:active { transform: scale(0.97); }
-
-    .sandbox-foot {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding-top: 12px;
-      margin-top: 10px;
-      border-top: 1px solid var(--hairline);
-      font-size: 11.5px;
-      color: var(--ink-secondary);
-      gap: 8px;
-    }
-    .quick-toggles { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-    .chip-toggle {
-      display: inline-flex;
-      align-items: center;
-      height: 26px;
-      padding: 0 10px;
-      border-radius: 999px;
-      border: 1px solid var(--hairline);
-      background: var(--bg-subtle);
-      color: var(--ink-secondary);
-      font-size: 11.5px;
-      font-weight: 550;
-      cursor: pointer;
-      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 110ms var(--ease-out);
-    }
-    .chip-toggle:hover { color: var(--ink); border-color: var(--hairline-strong); }
-    .chip-toggle:active { transform: scale(0.97); }
-    .chip-toggle.on {
-      background: var(--accent);
-      color: var(--accent-fg);
-      border-color: var(--accent);
-    }
-
-    .preview-telemetry {
-      font-size: 11.5px;
-      color: var(--ink-tertiary);
-      font-variant-numeric: tabular-nums;
-    }
-    .preview-telemetry strong { color: var(--ink-secondary); font-weight: 600; }
-
-    /* Timeline list */
-    .timeline-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 10px 15px;
-      border-bottom: 1px solid var(--hairline);
-      transition: background-color 120ms ease;
-    }
-    .timeline-row:last-child { border-bottom: none; }
-    .timeline-row:hover { background: var(--bg-hover); }
-    .timeline-text { font-size: 13px; font-weight: 520; }
-    .timeline-meta {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-shrink: 0;
-      font-size: 11px;
-      color: var(--ink-tertiary);
-      font-variant-numeric: tabular-nums;
-    }
-
-    .empty-state {
-      padding: 28px 18px;
-      text-align: center;
-      color: var(--ink-tertiary);
-      font-size: 12.5px;
-      line-height: 1.55;
-    }
-
-    /* Compact active stack summary inside Flow right column */
-    .stack-strip {
-      flex-shrink: 0;
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline);
-      border-radius: 13px;
-      padding: 12px 15px;
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-      box-shadow: var(--shadow-xs);
-    }
-    .stack-kv {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 12px;
-      gap: 8px;
-    }
-    .stack-k { color: var(--ink-tertiary); }
-    .stack-v {
-      font-weight: 580;
-      color: var(--ink);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    /* ==================== TAB 2: HAFIZA & NOTLAR (WITH DEDICATED RAG MODELS) ==================== */
-    .list-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 14px;
-      padding: 12px 16px;
-      border-bottom: 1px solid var(--hairline);
-    }
-    .list-row:last-child { border-bottom: none; }
-    .row-title { font-size: 13px; font-weight: 590; color: var(--ink); }
-    .row-desc { font-size: 11.5px; color: var(--ink-secondary); margin-top: 2px; line-height: 1.4; }
-
-    .rag-hub-card {
-      padding: 12px 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-    .rag-family-block {
-      padding: 10px 12px;
-      border-radius: 11px;
-      background: var(--bg-canvas);
-      border: 1px solid var(--hairline);
-      display: flex;
-      flex-direction: column;
-      gap: 7px;
-    }
-    .rag-family-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .quant-strip {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 5px;
-    }
-    .quant-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      height: 25px;
-      padding: 0 9px;
-      border-radius: 7px;
-      border: 1px solid var(--hairline-strong);
-      background: var(--bg-surface);
-      color: var(--ink-secondary);
-      font-size: 11px;
-      font-weight: 580;
-      font-variant-numeric: tabular-nums;
-      cursor: pointer;
-      transition: background-color 130ms ease, color 130ms ease, border-color 130ms ease, transform 100ms var(--ease-out);
-    }
-    .quant-pill:hover { color: var(--ink); border-color: var(--ink); }
-    .quant-pill:active { transform: scale(0.97); }
-    .quant-pill.selected {
-      background: var(--accent);
-      color: var(--accent-fg);
-      border-color: var(--accent);
-    }
-    .q-dot {
-      width: 5px;
-      height: 5px;
-      border-radius: 50%;
-      background: var(--live);
-      flex-shrink: 0;
-    }
-    .quant-pill.selected .q-dot { background: var(--accent-fg); }
-
-    .rag-selected-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      font-size: 11.5px;
-      color: var(--ink-secondary);
-      font-variant-numeric: tabular-nums;
-    }
-
-    /* Composer */
-    .composer-inner {
-      padding: 12px 14px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .composer-top { display: flex; gap: 8px; }
-    .field {
-      width: 100%;
-      padding: 7px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--hairline-strong);
-      background: var(--bg-canvas);
-      font-size: 12.5px;
-      outline: none;
-      transition: border-color 130ms ease, background-color 130ms ease;
-    }
-    .field:focus { border-color: var(--ink); background: var(--bg-surface); }
-    .field-area { min-height: 64px; max-height: 92px; resize: none; line-height: 1.45; }
-    .composer-foot {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .search-bar {
-      width: 180px;
-      padding: 5px 10px;
-      border-radius: 999px;
-      border: 1px solid var(--hairline-strong);
-      background: var(--bg-canvas);
-      font-size: 12px;
-      outline: none;
-    }
-    .search-bar:focus { border-color: var(--ink); background: var(--bg-surface); }
-
-    .note-row {
-      padding: 12px 15px;
-      border-bottom: 1px solid var(--hairline);
-    }
-    .note-row:last-child { border-bottom: none; }
-    .note-row-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 4px;
-    }
-    .note-row-title { font-size: 13px; font-weight: 600; }
-    .note-row-body {
-      font-size: 12.5px;
-      color: var(--ink-secondary);
-      white-space: pre-wrap;
-      line-height: 1.5;
-    }
-
-    /* ==================== TAB 3: MODELLER (3-COLUMN ALL-QUANTIZATIONS LLM GRID) ==================== */
-    .models-head-bar {
-      flex-shrink: 0;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 12px;
-    }
-    .models-grid {
-      flex: 1;
-      min-height: 0;
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 13px;
-      overflow: hidden;
-    }
-    .family-card {
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline);
-      border-radius: 15px;
-      box-shadow: var(--shadow-xs);
-      display: flex;
-      flex-direction: column;
-      min-height: 0;
-      overflow: hidden;
-    }
-    .family-card.featured {
-      border-color: var(--hairline-strong);
-      box-shadow: var(--shadow-sm);
-    }
-    .family-head {
-      flex-shrink: 0;
-      padding: 14px 15px 12px;
-      border-bottom: 1px solid var(--hairline);
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-    }
-    .family-title-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .family-name {
-      font-size: 14px;
-      font-weight: 660;
-      letter-spacing: -0.02em;
-    }
-    .family-sub {
-      font-size: 11.5px;
-      color: var(--ink-secondary);
-      line-height: 1.4;
-    }
-    .quant-list {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-      overflow-y: auto;
-    }
-    .quant-item {
-      padding: 11px 14px;
-      border-bottom: 1px solid var(--hairline);
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      transition: background-color 120ms ease;
-    }
-    .quant-item:last-child { border-bottom: none; }
-    .quant-item:hover { background: var(--bg-hover); }
-    .quant-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-    .quant-id-wrap {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      flex-wrap: wrap;
-    }
-    .quant-code {
-      font-size: 12.5px;
-      font-weight: 660;
-      font-variant-numeric: tabular-nums;
-      letter-spacing: -0.01em;
-    }
-    .quant-meta {
-      font-size: 11px;
-      color: var(--ink-tertiary);
-      font-variant-numeric: tabular-nums;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-    }
-    .quant-actions {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      flex-shrink: 0;
-    }
-    .family-foot {
-      flex-shrink: 0;
-      padding: 9px 14px;
-      background: var(--bg-canvas);
-      border-top: 1px solid var(--hairline);
-      font-size: 10.5px;
-      color: var(--ink-tertiary);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    /* Linear Progress Bar (Emil Kowalski: linear easing for live download progress) */
-    .dl-bar-wrap { display: flex; flex-direction: column; gap: 4px; }
-    .dl-bar-track {
-      height: 4px;
-      border-radius: 999px;
-      background: var(--bg-subtle);
-      overflow: hidden;
-    }
-    .dl-bar-fill {
-      height: 100%;
-      width: 0%;
-      border-radius: 999px;
-      background: var(--ember);
-      transition: width 240ms linear;
-    }
-    .dl-bar-meta {
-      display: flex;
-      justify-content: space-between;
-      font-size: 10.5px;
-      color: var(--ink-secondary);
-      font-variant-numeric: tabular-nums;
-    }
-
-    /* ==================== CONTROLS (SEGMENTED & SWITCH) ==================== */
-    .segmented {
-      position: relative;
-      display: inline-flex;
-      padding: 3px;
-      border-radius: 9px;
-      background: var(--bg-subtle);
-      border: 1px solid var(--hairline);
-      gap: 2px;
-      flex-shrink: 0;
-    }
-    .seg-thumb {
-      position: absolute;
-      top: 3px;
-      bottom: 3px;
-      left: 0;
-      border-radius: 6px;
-      background: var(--bg-surface);
-      box-shadow: var(--shadow-xs);
-      pointer-events: none;
-      transition: transform 200ms var(--ease-out), width 200ms var(--ease-out);
-      will-change: transform, width;
-    }
-    .seg-btn {
-      position: relative;
-      z-index: 1;
-      padding: 4px 10px;
-      border-radius: 6px;
-      border: none;
-      background: transparent;
-      color: var(--ink-secondary);
-      font-size: 11.5px;
-      font-weight: 560;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: color 130ms ease, transform 100ms var(--ease-out);
-    }
-    .seg-btn:hover { color: var(--ink); }
-    .seg-btn:active { transform: scale(0.97); }
-    .seg-btn.active { color: var(--ink); font-weight: 620; }
-
-    .switch {
-      position: relative;
-      width: 38px;
-      height: 21px;
-      flex-shrink: 0;
-    }
-    .switch input { opacity: 0; width: 0; height: 0; }
-    .switch-track {
-      position: absolute;
-      inset: 0;
-      border-radius: 999px;
-      background: var(--hairline-strong);
-      cursor: pointer;
-      transition: background-color 180ms var(--ease-out);
-    }
-    .switch-track::before {
-      content: "";
-      position: absolute;
-      width: 17px;
-      height: 17px;
-      left: 2px;
-      top: 2px;
-      border-radius: 50%;
-      background: #ffffff;
-      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
-      transition: transform 200ms var(--ease-out);
-    }
-    .switch input:checked + .switch-track { background: var(--ink); }
-    html[data-theme="dark"] .switch input:checked + .switch-track { background: var(--live); }
-    .switch input:checked + .switch-track::before { transform: translateX(17px); }
-
-    input[type="range"] { width: 130px; accent-color: var(--ink); cursor: pointer; }
-
-    .style-preview {
-      padding: 13px 16px;
-      background: var(--bg-subtle);
-      border-top: 1px solid var(--hairline);
-      font-size: 12.5px;
-      line-height: 1.55;
-      color: var(--ink-secondary);
-    }
-    .ghost-sample { color: var(--ink-tertiary); font-style: italic; }
-
-    /* ==================== HARDWARE SCANNER 3-CARD MODAL ==================== */
-    .modal-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: 90;
-      display: none;
-      align-items: center;
-      justify-content: center;
-      padding: 24px;
-      background: rgba(15, 15, 14, 0.44);
-      backdrop-filter: blur(8px);
-      -webkit-backdrop-filter: blur(8px);
-    }
-    #legal-modal { z-index: 110; }
-    .consent-box {
-      width: 100%;
-      max-width: 540px;
-      text-align: left;
-      padding: 11px 14px;
+      height: 44px;
+      padding: 0 19px;
       border-radius: 12px;
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline);
-      font-size: 12px;
-      color: var(--ink-secondary);
-      line-height: 1.5;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .consent-check {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      cursor: pointer;
-      color: var(--ink);
-      font-weight: 560;
-      user-select: none;
-    }
-    .consent-check input { width: 15px; height: 15px; accent-color: var(--ink); cursor: pointer; flex-shrink: 0; }
-    .link-inline {
-      background: none;
-      border: none;
-      padding: 0;
-      color: var(--ink);
-      font-size: inherit;
       font-weight: 600;
-      text-decoration: underline;
-      text-underline-offset: 2px;
-      cursor: pointer;
+      text-decoration: none;
+      white-space: nowrap;
+      transition: transform 0.16s, background-color 0.16s;
     }
-    .btn-primary:disabled, .btn-secondary:disabled {
-      opacity: 0.42;
-      cursor: not-allowed;
-      transform: none !important;
+    .btn-primary { background: var(--ink); color: var(--on-ink); }
+    .btn-secondary, .btn-danger-quiet { box-shadow: inset 0 0 0 2px var(--ink); }
+    .btn-secondary:hover { background: var(--fill); }
+    .btn-danger-quiet { color: var(--danger); box-shadow: inset 0 0 0 2px var(--danger); }
+    .btn-danger-quiet:hover { background: color-mix(in oklab, var(--danger) 12%, transparent); }
+    .btn-primary:active, .btn-secondary:active, .btn-danger-quiet:active { transform: scale(0.95); }
+    .btn-primary:disabled, .btn-secondary:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
+    .sm { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 15px; }
+    .btn-danger-quiet { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 15px; }
+    .square { width: 36px; padding: 0; }
+    .link { font-weight: 600; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 4px; }
+    .field { min-width: 0; height: 38px; padding: 0 13px; border: 2px solid var(--ink); border-radius: 10px; background: var(--card); }
+    .field:focus { outline: none; box-shadow: 0 0 0 4px var(--mark); }
+    .field::placeholder { color: var(--soft); opacity: 0.85; }
+    .pick { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pick button { padding: 6px 13px; border-radius: 9px; box-shadow: inset 0 0 0 1.5px var(--line); font-weight: 600; transition: background-color 0.2s, color 0.2s; }
+    .pick button:hover { background: var(--fill); }
+    .pick .active, .pick .active:hover { background: var(--ink); color: var(--on-ink); }
+    .key {
+      display: inline-grid;
+      place-items: center;
+      height: 1.5em;
+      min-width: 1.5em;
+      padding: 0 0.45em;
+      border: 1.5px solid var(--ink);
+      border-bottom-width: 3.5px;
+      border-radius: 0.34em;
+      background: var(--card);
+      font: 700 0.82em/1 var(--text);
+      letter-spacing: 0;
     }
-    .modal-backdrop.open {
-      display: flex;
-      animation: fadeIn 180ms var(--ease-out);
-    }
-    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+    .tag { font-weight: 600; white-space: nowrap; }
+    .soft { color: var(--soft); }
+    .empty-state { padding: 18px 0; color: var(--soft); max-width: 44ch; }
 
-    .modal-shell {
-      width: 100%;
-      max-width: 920px;
-      background: var(--bg-canvas);
-      border: 1px solid var(--hairline-strong);
-      border-radius: 20px;
-      box-shadow: var(--shadow-modal);
-      padding: 26px 28px 22px;
-      display: flex;
-      flex-direction: column;
-      gap: 18px;
-      animation: modalPop 220ms var(--ease-out);
-    }
-    @keyframes modalPop {
-      from { opacity: 0; transform: translateY(10px) scale(0.975); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
-    }
+    /* ---------- Sections ---------- */
+    main { position: relative; flex: 1; min-height: 0; }
+    .view { position: absolute; inset: 0; display: none; padding: 40px 52px 36px; }
+    .view.active { display: grid; animation: enter 0.42s var(--out) 0.16s both; }
+    @keyframes enter { from { opacity: 0; transform: translateX(-14px); } }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 26px; padding: 18px 0; border-bottom: 1.5px solid var(--line); }
+    .row:last-child { border-bottom: 0; }
+    .row b { display: block; font: 600 21px/1.3 var(--display); letter-spacing: -0.4px; }
+    .row p { max-width: 54ch; color: var(--soft); }
 
-    .modal-intro {
-      text-align: center;
-      padding: 18px 24px 10px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 12px;
-    }
-    .modal-intro h2 {
-      font-size: 22px;
-      font-weight: 680;
-      letter-spacing: -0.03em;
-    }
-    .modal-intro p {
-      max-width: 520px;
-      font-size: 13.5px;
-      color: var(--ink-secondary);
-      line-height: 1.55;
-    }
-    .modal-intro-actions {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-top: 6px;
-    }
+    /* ---------- Write ---------- */
+    #tab-flow { grid-template-rows: minmax(0, 1fr) auto; gap: 22px; }
+    .paper { display: grid; align-content: safe center; min-height: 0; overflow: hidden auto; scrollbar-width: none; margin: 0 -20px; padding: 0 20px; cursor: text; }
+    /* The mirror sizes the cell; the textarea lies exactly on top of it. */
+    .sandbox { display: grid; width: 100%; font: 600 88px/1.2 var(--display); letter-spacing: -3.4px; }
+    .sandbox[data-size="1"] { font-size: 64px; letter-spacing: -2.2px; }
+    .sandbox[data-size="2"] { font-size: 44px; letter-spacing: -1.2px; }
+    .sandbox[data-size="3"] { font-size: 30px; letter-spacing: -0.5px; }
+    .sandbox > * { grid-area: 1 / 1; min-width: 0; padding: 0 0 0.16em; font: inherit; letter-spacing: inherit; white-space: pre-wrap; overflow-wrap: break-word; }
+    #sandbox-mirror { min-height: 1.36em; color: transparent; pointer-events: none; }
+    #sandbox { width: 100%; height: 100%; border: 0; outline: none; background: none; resize: none; overflow: hidden; caret-color: var(--ink); z-index: 1; }
+    #sandbox::placeholder { color: var(--ink); opacity: 0.4; }
+    .ghost { color: color-mix(in oklab, var(--ink) 46%, transparent); white-space: nowrap; }
+    /* Half a word: hang the rest on without giving the line a new place to break. */
+    .ghost.tail { display: inline-block; width: 0; }
+    .ghost i { display: inline-block; font-style: normal; white-space: pre; animation: ghost 0.3s var(--out) both; animation-delay: calc(var(--i) * 16ms); }
+    @keyframes ghost { from { opacity: 0; transform: translateX(-0.18em); } }
+    .ghost .key { margin-left: 0.5em; color: var(--ink); font-size: 0.3em; vertical-align: 0.7em; }
+    .ghost.swap { margin-left: 0.3em; }
+    .try { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 26px; font-size: 15px; }
+    .try .key { margin-right: 4px; font-size: 15px; }
+    .try > span { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 18px; }
+    .foot { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 56px; align-items: end; padding-top: 20px; border-top: 2px solid var(--ink); }
+    #saved-line { font: 600 28px/1.25 var(--display); letter-spacing: -0.7px; text-wrap: balance; }
+    #saved-line b { font-weight: 700; }
+    #timeline { display: flex; flex-wrap: wrap; gap: 2px 18px; max-height: 62px; margin-top: 4px; overflow: hidden; font-size: 17px; line-height: 1.8; }
+    #timeline .empty-state { padding: 0; font-size: 16px; line-height: 1.5; }
 
-    .hw-header {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 14px;
-    }
-    .hw-header h2 {
-      font-size: 19px;
-      font-weight: 670;
-      letter-spacing: -0.025em;
-    }
-    .hw-ribbon {
-      display: flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 7px;
-      margin-top: 6px;
-    }
-    .hw-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 3px 9px;
-      border-radius: 7px;
-      background: var(--bg-surface);
-      border: 1px solid var(--hairline);
-      font-size: 11.5px;
-      color: var(--ink-secondary);
-      font-variant-numeric: tabular-nums;
-    }
-    .hw-chip strong { color: var(--ink); font-weight: 600; }
+    /* ---------- Memory ---------- */
+    #tab-notes { grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr); gap: 64px; }
+    .col { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; min-height: 0; }
+    #note-content { flex: 1; width: 100%; min-height: 90px; margin: 22px 0 16px; padding: 14px 17px; font-size: 21px; line-height: 1.45; resize: none; border-radius: 14px; }
+    .remember .set { border-bottom: 0; }
+    .remember { width: 100%; margin-top: 18px; padding: 16px 0 0; border-top: 1.5px solid var(--line); }
+    #tab-notes .pick button { font-size: 16px; }
+    .finder { display: flex; align-items: center; gap: 12px; width: 100%; margin: 14px 0 2px; }
+    .finder .field { flex: 1; }
+    #notes-list { flex: 1; align-self: stretch; min-height: 0; padding-right: 10px; margin-right: -10px; }
+    .note { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding: 14px 0; border-bottom: 1.5px solid var(--line); }
+    .note:last-child { border-bottom: 0; }
+    .note p { font-size: 17px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .note b { font: 600 19px/1.35 var(--display); }
+    .note small { display: block; margin-top: 2px; color: var(--soft); font-size: 14px; }
+    .words { display: flex; flex-wrap: wrap; gap: 3px 18px; padding: 8px 0 18px; font-size: 18px; }
+    .words small { color: var(--soft); font-size: 13px; margin-left: 4px; }
+    #notes-list h3 { margin-top: 14px; font: 600 19px/1.35 var(--display); }
 
-    .hw-error-banner {
-      display: none;
-      flex-direction: column;
-      gap: 4px;
-      padding: 10px 13px;
-      border-radius: 11px;
-      background: var(--danger-soft);
-      border: 1px solid var(--danger);
-      color: var(--danger);
-      font-size: 12px;
-      line-height: 1.45;
-    }
+    /* ---------- Models ---------- */
+    #tab-models { overflow-y: auto; align-content: start; gap: 12px; }
+    .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .models-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
+    .models-top h1 { font-size: 50px; letter-spacing: -1.8px; }
+    .family { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 4px 48px; padding: 18px 0; border-bottom: 1.5px solid var(--line); }
+    .family h2 { font-size: 27px; }
+    .family p { color: var(--soft); max-width: 46ch; }
+    .family .license { margin-top: 4px; font-size: 14px; }
+    .quant { padding: 5px 0; }
+    .quant-top { display: flex; align-items: center; gap: 14px; min-height: 38px; }
+    .quant-top > :first-child { flex: 1; min-width: 0; }
+    .quant-actions { display: flex; gap: 8px; }
+    .quant.extra { display: none; }
+    .family.all .quant.extra { display: block; }
+    .size { font-weight: 600; white-space: nowrap; }
+    .dl { display: grid; gap: 3px; padding: 4px 0 6px; font-size: 14px; }
+    .dl-track { height: 14px; border-radius: 4px 7px 5px 6px; background: var(--fill); overflow: hidden; }
+    .dl-fill { height: 100%; width: 0; background: var(--ink); transition: width 0.6s linear; }
+    .dl-meta { display: flex; justify-content: space-between; }
+    .error { color: var(--danger); font-weight: 600; }
 
-    /* 3-Card Choice Grid (TFT augment choice structure, pure Apple/Linear editorial visual) */
-    .choice-grid {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 14px;
-    }
-    .choice-card {
-      position: relative;
-      background: var(--bg-surface);
-      border: 1.5px solid var(--hairline);
-      border-radius: 16px;
-      padding: 18px 17px 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 11px;
-      box-shadow: var(--shadow-xs);
-      cursor: pointer;
-      text-align: left;
-      transition: transform 200ms var(--ease-out), border-color 180ms ease, box-shadow 200ms var(--ease-out);
-      animation: cardRise 260ms var(--ease-out) backwards;
-    }
-    .choice-card:nth-child(1) { animation-delay: 20ms; }
-    .choice-card:nth-child(2) { animation-delay: 65ms; }
-    .choice-card:nth-child(3) { animation-delay: 110ms; }
+    /* ---------- Settings: sentences, with the result next to them ---------- */
+    #tab-style { grid-template-columns: minmax(0, 1fr) 372px; gap: 56px; }
+    #tab-style > .scroll-pane { padding-right: 14px; margin-right: -14px; }
+    .ask { padding: 0 0 16px; border-bottom: 1.5px solid var(--line); }
+    .ask + .ask { padding-top: 16px; }
+    .ask > b, .set .t { font: 600 22px/1.35 var(--display); letter-spacing: -0.5px; }
+    .ask .pick { margin-top: 9px; }
+    .ask > p { margin-top: 9px; color: var(--soft); font-size: 15px; }
+    #cloud { display: grid; gap: 10px; margin-top: 14px; }
+    #cloud .line { display: grid; grid-template-columns: 82px minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+    #cloud label { font-weight: 600; }
+    .set { position: relative; display: flex; align-items: center; gap: 20px; padding: 14px 0; border-bottom: 1.5px solid var(--line); cursor: pointer; }
+    .set:last-child { border-bottom: 0; }
+    .set .t { flex: 1; }
+    .set input[type="checkbox"] { position: absolute; opacity: 0; width: 100%; height: 100%; inset: 0; cursor: pointer; }
+    .set:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; border-radius: 8px; }
+    .set :focus-visible { outline: none; }
+    .verb { position: relative; z-index: 0; white-space: nowrap; }
+    .verb::before { content: ""; position: absolute; z-index: -1; inset: 0.08em -0.18em 0; background: var(--stroke) 0 0 / 100% 100%; transform: scaleX(0); transform-origin: 0 50%; transition: transform 0.34s var(--sweep); }
+    .set:has(:checked) .verb::before { transform: none; }
+    /* Off adds the Turkish negative suffix: göster, gösterme. */
+    .neg { display: inline-grid; grid-template-columns: 1fr; vertical-align: bottom; transition: grid-template-columns 0.3s var(--out), opacity 0.2s; }
+    .neg > span { overflow: hidden; }
+    .set:has(:checked) .neg { grid-template-columns: 0fr; opacity: 0; }
+    .sw { position: relative; flex-shrink: 0; width: 52px; height: 30px; border: 2.5px solid var(--ink); border-radius: 15px; transition: background-color 0.2s; }
+    .sw::after { content: ""; position: absolute; left: 4px; top: 4px; width: 17px; height: 17px; border-radius: 50%; background: var(--ink); transition: transform 0.3s cubic-bezier(0.3, 1.5, 0.5, 1), background-color 0.2s; }
+    .set:has(:checked) .sw { background: var(--ink); }
+    .set:has(:checked) .sw::after { background: var(--mark); transform: translateX(22px); }
+    input[type="range"] { width: 170px; accent-color: var(--ink); cursor: pointer; }
 
-    @keyframes cardRise {
-      from { opacity: 0; transform: translateY(10px) scale(0.98); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
-    }
+    .see { position: relative; align-self: stretch; min-height: 380px; padding: 14px 14px 0; border-radius: 18px; background: #17211b; overflow: hidden; }
+    .see-win { height: 100%; padding: 14px 20px; border-radius: 10px 10px 0 0; background: var(--card); }
+    .see small { display: block; margin-bottom: 14px; padding-bottom: 10px; border-bottom: 1.5px solid var(--line); color: var(--soft); font-size: 14px; }
+    .see p { position: relative; min-height: 34px; margin-bottom: 10px; font-size: 20px; line-height: 1.6; }
+    .see .g { color: color-mix(in oklab, var(--ink) 48%, transparent); }
+    .see .key { font-size: 13px; margin-left: 6px; vertical-align: 2px; }
+    .see .bubble { display: inline-block; padding: 1px 11px; border-radius: 8px; background: var(--ink); color: var(--on-ink); font-size: 17px; }
+    .see-dock { position: absolute; left: 50%; bottom: 18px; padding: 6px 16px; border-radius: 17px; background: #17211b; color: #fff; box-shadow: 0 0 0 1.5px #ffffff30; font-weight: 600; font-size: 14px; white-space: nowrap; translate: -50% 0; transition: transform 0.4s cubic-bezier(0.3, 1.3, 0.5, 1); }
+    .see-dock::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--mark); }
+    .see.no-dock .see-dock { transform: translateY(80px); }
 
-    .choice-card:hover {
-      transform: translateY(-4px);
-      border-color: var(--ink);
-      box-shadow: var(--shadow-card);
-    }
-    .choice-card:active { transform: translateY(-1px) scale(0.99); }
+    /* ---------- Privacy ---------- */
+    #tab-privacy { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 64px; overflow-y: auto; align-content: start; }
+    #tab-privacy .col p { max-width: 50ch; margin-top: 16px; color: var(--soft); font-size: 18px; }
+    #tab-privacy .col p.small { font-size: 15px; }
 
-    .choice-card.recommended {
-      border-color: var(--ink);
-      box-shadow: var(--shadow-sm);
-    }
-    .choice-card.push .choice-eyebrow { color: var(--ember); }
-    .choice-card.recommended .choice-eyebrow { color: var(--live); }
+    /* ---------- Dialogs ---------- */
+    .modal-backdrop { position: fixed; inset: 0; z-index: 90; display: none; align-items: center; justify-content: center; padding: 24px; background: color-mix(in oklab, #0c110e 62%, transparent); }
+    .modal-backdrop.open { display: flex; }
+    #legal-modal { z-index: 110; }
+    .modal-shell { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 1040px; max-height: 100%; padding: 32px 38px 26px; border-radius: 20px; background: var(--page); overflow-y: auto; animation: rise 0.36s var(--out); }
+    @keyframes rise { from { opacity: 0; transform: translateY(26px) scale(0.98); } }
+    .modal-shell.narrow { max-width: 760px; }
+    .modal-intro { flex-direction: column; gap: 16px; max-width: 700px; margin: 0 auto; padding: 6px 0; }
+    .modal-intro h2 { font-size: 46px; line-height: 1.08; letter-spacing: -1.6px; }
+    .modal-intro > p { font-size: 18px; }
+    .consent-box { flex-direction: column; gap: 14px; padding: 18px 20px; border-radius: 14px; background: var(--card); font-size: 15px; }
+    .consent-check { display: flex; align-items: center; gap: 12px; font-weight: 600; font-size: 16px; cursor: pointer; }
+    .consent-check input { flex-shrink: 0; width: 22px; height: 22px; accent-color: var(--ink); }
+    .hw-header, .modal-footer { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
+    .modal-footer { align-items: center; color: var(--soft); font-size: 15px; }
+    .hw-ribbon { margin-top: 4px; color: var(--soft); }
+    .hw-error-banner { display: none; flex-direction: column; gap: 4px; padding: 12px 16px; border-radius: 12px; background: var(--card); color: var(--danger); }
+    .icon-btn { display: grid; place-items: center; flex-shrink: 0; width: 38px; height: 38px; border-radius: 10px; }
+    .icon-btn:hover { background: var(--fill); }
+    .choice-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .choice-card { display: flex; flex-direction: column; gap: 13px; padding: 20px; border-radius: 16px; background: var(--card); text-align: left; transition: transform 0.3s var(--out); }
+    .choice-card:hover { transform: translateY(-4px); }
+    .choice-card.recommended { box-shadow: 0 0 0 3px var(--ink); }
+    .choice-title { font: 700 24px/1.2 var(--display); letter-spacing: -0.6px; }
+    .choice-tagline, .choice-specs, .choice-model-role { color: var(--soft); font-size: 14.5px; }
+    .choice-models { display: grid; gap: 7px; padding: 12px 0; border-block: 1.5px solid var(--line); font-size: 15px; }
+    .choice-model-role { display: block; }
+    .choice-model-name { font-weight: 600; }
+    .choice-specs { flex: 1; display: grid; gap: 5px; align-content: start; padding-left: 17px; }
+    .choice-fit { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; margin-bottom: 10px; font-size: 14.5px; }
+    .choice-cta { display: grid; place-items: center; height: 42px; border-radius: 12px; box-shadow: inset 0 0 0 2px var(--ink); font-weight: 600; }
+    .choice-card.recommended .choice-cta { background: var(--ink); color: var(--on-ink); }
+    .legal-text { display: grid; gap: 16px; padding-right: 12px; }
+    .legal-text h3 { margin-bottom: 4px; font: 700 18px/1.3 var(--display); }
+    .toast { position: fixed; left: 50%; bottom: 26px; z-index: 120; max-width: 80vw; padding: 12px 20px; border-radius: 12px; background: var(--ink); color: var(--on-ink); font-weight: 600; opacity: 0; transform: translate(-50%, 24px); pointer-events: none; transition: opacity 0.2s, transform 0.4s cubic-bezier(0.3, 1.3, 0.5, 1); }
+    .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
-    .choice-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
+    @media (max-width: 1080px) {
+      header { gap: 14px; padding: 20px 28px 0; }
+      .nav-item { padding: 7px 9px; font-size: 16px; }
+      #engine-name { max-width: 130px; }
+      .view { padding: 30px 28px 26px; }
+      h1 { font-size: 46px; letter-spacing: -1.5px; }
+      .sandbox { font-size: 66px; letter-spacing: -2.3px; }
+      #tab-notes, #tab-privacy, #tab-style, .family { gap: 4px 36px; }
+      #tab-style { grid-template-columns: minmax(0, 1fr) 300px; }
     }
-    .choice-eyebrow {
-      font-size: 10.5px;
-      font-weight: 700;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--ink-tertiary);
+    @media (max-width: 860px) {
+      header { flex-wrap: wrap; }
+      .nav { order: 3; width: 100%; overflow-x: auto; scrollbar-width: none; }
+      .view { overflow-y: auto; }
+      #tab-notes, #tab-privacy, #tab-style, .family, .foot, .choice-grid { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+      #tab-notes > .col { min-height: 420px; }
+      .see { display: none; }
+      .models-top { flex-direction: column; align-items: flex-start; }
     }
-    .choice-title {
-      font-size: 16px;
-      font-weight: 670;
-      letter-spacing: -0.025em;
-      color: var(--ink);
+    @media (max-height: 660px) {
+      .view { padding-top: 26px; padding-bottom: 22px; }
+      .sandbox { font-size: 66px; letter-spacing: -2.3px; }
+      .set { padding: 10px 0; }
     }
-    .choice-tagline {
-      font-size: 12px;
-      color: var(--ink-secondary);
-      line-height: 1.45;
-      min-height: 34px;
-    }
-
-    .choice-models {
-      background: var(--bg-canvas);
-      border: 1px solid var(--hairline);
-      border-radius: 10px;
-      padding: 9px 11px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-    .choice-model-line {
-      display: flex;
-      flex-direction: column;
-      gap: 1px;
-    }
-    .choice-model-role {
-      font-size: 10px;
-      font-weight: 640;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--ink-tertiary);
-    }
-    .choice-model-name {
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--ink);
-    }
-
-    .choice-specs {
-      list-style: none;
-      display: flex;
-      flex-direction: column;
-      gap: 5px;
-      font-size: 11.5px;
-      color: var(--ink-secondary);
-      flex: 1;
-    }
-    .choice-specs li {
-      display: flex;
-      align-items: flex-start;
-      gap: 6px;
-      line-height: 1.38;
-    }
-    .choice-specs li::before {
-      content: "•";
-      color: var(--ink-tertiary);
-      font-weight: 700;
-    }
-
-    .choice-foot {
-      padding-top: 10px;
-      border-top: 1px solid var(--hairline);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .choice-fit {
-      font-size: 11px;
-      color: var(--ink-tertiary);
-      font-variant-numeric: tabular-nums;
-      display: flex;
-      justify-content: space-between;
-      gap: 6px;
-    }
-    .choice-cta {
-      width: 100%;
-      height: 34px;
-      border-radius: 10px;
-      border: 1px solid var(--hairline-strong);
-      background: var(--bg-subtle);
-      color: var(--ink);
-      font-size: 12.5px;
-      font-weight: 600;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      transition: background-color 140ms ease, color 140ms ease;
-    }
-    .choice-card:hover .choice-cta,
-    .choice-card.recommended .choice-cta {
-      background: var(--accent);
-      color: var(--accent-fg);
-      border-color: var(--accent);
-    }
-
-    .modal-footer {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 11.5px;
-      color: var(--ink-tertiary);
-      padding-top: 2px;
-    }
-
-    /* Toast */
-    .toast {
-      position: fixed;
-      right: 22px;
-      bottom: 18px;
-      z-index: 120;
-      padding: 9px 14px;
-      border-radius: 10px;
-      background: var(--ink);
-      color: var(--accent-fg);
-      font-size: 12px;
-      font-weight: 560;
-      box-shadow: var(--shadow-toast);
-      opacity: 0;
-      transform: translateY(8px) scale(0.97);
-      pointer-events: none;
-      transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
-    }
-    .toast.show { opacity: 1; transform: translateY(0) scale(1); }
-
     @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        animation: none !important;
-        transition-duration: 0.01ms !important;
-      }
+      *, *::before, *::after { animation: none !important; transition-duration: 0.01ms !important; }
     }
   </style>
 </head>
 <body>
-  <!-- ==================== SIDEBAR ==================== -->
-  <aside class="sidebar">
-    <div class="brand">
-      <div class="brand-left">
-        <!-- Original TR Flow Geometric Caret-Stream + Warm Ember Spark Mark -->
-        <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
-          <defs>
-            <linearGradient id="trf-bg" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stop-color="#242321"/>
-              <stop offset="100%" stop-color="#121211"/>
-            </linearGradient>
-          </defs>
-          <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#trf-bg)" stroke="rgba(255,255,255,0.12)" stroke-width="1.5"/>
-          <rect x="17" y="16" width="8.5" height="32" rx="3.4" fill="#FAF8F4"/>
-          <rect x="17" y="16" width="31" height="8" rx="3.4" fill="#FAF8F4"/>
-          <rect x="29.5" y="29" width="15.5" height="6.8" rx="3.4" fill="#B2AFA8"/>
-          <circle cx="43.5" cy="43.5" r="5.2" fill="#E85D3F"/>
-        </svg>
-        <span class="brand-name">TR Flow</span>
-      </div>
-      <button id="btn-theme" class="icon-btn" title="Temayı Değiştir" aria-label="Temayı Değiştir">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-          <circle cx="12" cy="12" r="4"></circle>
-          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
-        </svg>
-      </button>
-    </div>
-
-    <nav class="nav">
-      <button class="nav-item active" data-tab="flow">
-        <span class="nav-item-left">
-          <svg viewBox="0 0 24 24"><path d="M4 12h4l3-7 4 14 3-7h2"/></svg>
-          <span>Akış</span>
-        </span>
-      </button>
-      <button class="nav-item" data-tab="notes">
-        <span class="nav-item-left">
-          <svg viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-          <span>Hafıza &amp; RAG</span>
-        </span>
-        <span id="dot-rag-dl" class="nav-dot"></span>
-      </button>
-      <button class="nav-item" data-tab="models">
-        <span class="nav-item-left">
-          <svg viewBox="0 0 24 24"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-          <span>Modeller</span>
-        </span>
-        <span id="dot-llm-dl" class="nav-dot"></span>
-      </button>
-      <button class="nav-item" data-tab="style">
-        <span class="nav-item-left">
-          <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-          <span>Stil &amp; Motor</span>
-        </span>
-      </button>
-      <button class="nav-item" data-tab="privacy">
-        <span class="nav-item-left">
-          <svg viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span>Gizlilik</span>
-        </span>
-      </button>
+  <div id="paint" aria-hidden="true"></div>
+  <header>
+    <div class="logo">TR Flow</div>
+    <nav class="nav" aria-label="Bölümler">
+      <span id="nav-mark" aria-hidden="true"></span>
+      <button class="nav-item active" data-tab="flow" aria-current="page">Yaz</button>
+      <button class="nav-item" data-tab="notes">Hafıza</button>
+      <button class="nav-item" data-tab="models">Modeller<span id="dot-dl" class="nav-dot"></span></button>
+      <button class="nav-item" data-tab="style">Ayarlar</button>
+      <button class="nav-item" data-tab="privacy">Gizlilik</button>
     </nav>
-
-    <div class="sidebar-bottom">
-      <button id="btn-open-scanner" class="scan-trigger-side">
-        <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
-        <span>Sistemimi Tara</span>
+    <div class="end">
+      <a id="update-link" class="btn-secondary sm" style="display:none;" target="_blank" rel="noopener"></a>
+      <span id="engine-name">Hazırlanıyor…</span>
+      <button id="btn-pause" class="btn-primary sm" title="Ctrl + Alt + P her yerde çalışır">Duraklat</button>
+      <button id="btn-theme" class="btn-secondary sm square" title="Açık veya koyu tema" aria-label="Açık veya koyu tema">
+        <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M12 3a9 9 0 0 1 0 18z" fill="currentColor"/></svg>
       </button>
-      <div class="engine-pill">
-        <div class="engine-pill-left">
-          <span id="sidebar-dot" class="live-dot"></span>
-          <span id="sidebar-engine" class="engine-name">Hazırlanıyor…</span>
-        </div>
-        <span id="sidebar-kbd" class="kbd">→</span>
-      </div>
-      <div class="license-foot">
-        Bilge ile geliştirilmiştir · <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>
-        <div id="app-version"></div>
-      </div>
     </div>
-  </aside>
+  </header>
 
-  <!-- ==================== MAIN DESKTOP WORKSPACE ==================== -->
-  <main class="workspace">
-    <header class="top-bar">
-      <div class="greeting">
-        <h1 id="page-title">Yazmaya hazırsın</h1>
-        <div class="quiet-stats">
-          <span class="quiet-stat" id="stat-saved-wrap"><strong id="stat-saved">0</strong> tuş bu hafta</span>
-          <span class="sep"></span>
-          <span class="quiet-stat"><strong id="stat-latency">0.0 ms</strong> hız</span>
-          <span class="sep"></span>
-          <span class="quiet-stat"><strong id="stat-rate">0%</strong> kabul</span>
-          <span class="sep"></span>
-          <span class="quiet-stat" id="stat-app">Genel</span>
+  <main>
+    <!-- Write -->
+    <section id="tab-flow" class="view active">
+      <div class="paper" id="paper">
+        <div class="sandbox" id="sandbox-box">
+          <div id="sandbox-mirror" aria-hidden="true"></div>
+          <textarea id="sandbox" rows="1" spellcheck="false" aria-label="Deneme alanı" placeholder="Bir cümle yaz"></textarea>
         </div>
       </div>
-      <div class="top-actions">
-        <a id="update-link" class="btn-secondary" style="display:none;text-decoration:none;align-items:center;" target="_blank" rel="noopener"></a>
-        <button id="btn-pause" class="btn-primary">Duraklat</button>
+      <div>
+        <div class="try" style="margin-bottom:18px;">
+          <span>
+            <button class="link starter-chip" data-sample="Ekteki raporu bilgilerinize ">Ekteki raporu bilgilerinize</button>
+            <button class="link starter-chip" data-sample="Merhaba, toplantı iç">Merhaba, toplantı iç</button>
+            <button class="link starter-chip" data-sample="cok guzel">cok guzel</button>
+          </span>
+          <span class="soft"><span id="preview-telemetry"></span><span><span id="hero-kbd" class="key">→</span> kabul eder</span><span><span class="key">⌫</span> geri alır</span></span>
+        </div>
+        <div class="foot">
+          <div>
+            <p id="saved-line">Bu hafta henüz tuş kazanmadın.</p>
+            <p id="saved-more" class="soft"></p>
+          </div>
+          <div>
+            <p class="soft">Son tamamlananlar</p>
+            <div id="timeline"></div>
+          </div>
+        </div>
       </div>
-    </header>
+    </section>
 
-    <div class="views-stage">
-      <!-- ==================== TAB 1: AKIŞ (2-COLUMN, ZERO PAGE SCROLL) ==================== -->
-      <section id="tab-flow" class="view active">
-        <div class="split-2 split-flow">
-          <div class="sandbox-panel">
-            <div class="sandbox-head">
-              <span class="section-eyebrow">Canlı Deneme Alanı</span>
-              <div style="display:flex;align-items:center;gap:10px;">
-                <span id="preview-telemetry" class="preview-telemetry"></span>
-                <span id="hero-status-chip" class="status-chip">Aktif</span>
-              </div>
-            </div>
-            <div class="sandbox-wrap">
-              <div id="sandbox-mirror" class="sandbox-mirror" aria-hidden="true"></div>
-              <textarea
-                id="sandbox"
-                class="sandbox-input"
-                spellcheck="false"
-                placeholder="Buraya Türkçe bir cümle yazarak tamamlamayı anında test et… (kabul: → veya Tab)"
-              ></textarea>
-            </div>
-            <div class="starter-row">
-              <span class="starter-label">Hızlı dene:</span>
-              <button class="starter-chip" data-sample="Çok teşekkür ">Çok teşekkür…</button>
-              <button class="starter-chip" data-sample="Ekteki raporu bilgilerinize ">Ekteki raporu bilgilerinize…</button>
-              <button class="starter-chip" data-sample="Saygılarımla iyi ">Saygılarımla iyi…</button>
-              <button class="starter-chip" data-sample="cok guzel">cok guzel (Deasciify)</button>
-            </div>
-            <div class="sandbox-foot">
-              <div class="quick-toggles">
-                <button id="chip-dock" class="chip-toggle on">Yüzen Kapsül</button>
-                <button id="chip-deasciify" class="chip-toggle on">Deasciifier</button>
-                <button id="chip-ghost" class="chip-toggle on">Hayalet Metin</button>
-              </div>
-              <span>Kabul: <span id="hero-kbd" class="kbd">→</span> · Geri al: <span class="kbd">⌫</span></span>
-            </div>
+    <!-- Memory -->
+    <section id="tab-notes" class="view">
+      <div class="col">
+        <h1>Bilmemi istediğin ne var?</h1>
+        <textarea id="note-content" class="field" aria-label="Yeni not" placeholder="Örneğin: Haftalık raporu her cuma Elif Hanım’a gönderiyorum."></textarea>
+        <button id="btn-add-note" class="btn-primary">Notu kaydet</button>
+        <div class="remember">
+          <label class="set" style="padding:0;">
+            <span class="t">Yazdığım cümleleri de <span class="verb">hatırla<span class="neg"><span>ma</span></span></span></span>
+            <input id="sw-auto-rag" type="checkbox" checked aria-label="Yazdığım cümleleri hatırla" /><span class="sw"></span>
+          </label>
+          <p class="soft" style="font-size:15px;">Parola, kimlik ve kart bilgisi ayıklanır. En fazla 500 cümle, bu bilgisayarda şifreli.</p>
+        </div>
+      </div>
+      <div class="col">
+        <div class="pick" id="mem-tabs" role="group" aria-label="Kayıtlı bilgiler">
+          <button data-mem="notes" class="active">Notların <span id="notes-count">0</span></button>
+          <button data-mem="auto">Hatırlanan cümleler <span id="auto-count">0</span></button>
+          <button data-mem="words">Öğrenilen kelimeler</button>
+        </div>
+        <div class="finder">
+          <input id="note-search" class="field" type="search" placeholder="Ara" aria-label="Kayıtlarda ara" />
+          <button id="btn-clear-auto" class="btn-danger-quiet" style="display:none;">Hepsini unut</button>
+        </div>
+        <div id="notes-list" class="scroll-pane"></div>
+      </div>
+    </section>
+
+    <!-- Models -->
+    <section id="tab-models" class="view">
+      <div class="models-top">
+        <h1 id="models-title">Modeller</h1>
+        <button id="btn-models-scan" class="btn-primary">Bana uygununu bul</button>
+      </div>
+      <div class="tools">
+        <span id="models-runtime-badge" class="soft">Motor kontrol ediliyor…</span>
+        <button id="btn-install-runtime" class="btn-primary sm" style="display:none;">Motoru kur</button>
+        <span id="custom-llm-chip" class="tag" style="display:none;"></span>
+      </div>
+      <div id="models-grid"><div class="empty-state">Model listesi yükleniyor…</div></div>
+      <div class="tools" style="padding-bottom:26px;">
+        <button id="btn-browse-llm" class="btn-secondary sm" title="Bilgisayarından bir .gguf modeli seç">Dosyadan seç</button>
+        <button id="btn-refresh-catalog" class="btn-secondary sm" title="Model listesini GitHub'dan yenile">Listeyi yenile</button>
+      </div>
+      <div class="models-top">
+        <div>
+          <h2>Hafıza modeli</h2>
+          <p class="soft">Yazdığınla ilgili notları bulur. <span id="rag-status"></span></p>
+          <p id="custom-rag-bar" style="display:none;">Kendi dosyan: <strong id="custom-rag-name"></strong> <span class="custom-rag-badge tag">Çalışıyor</span></p>
+        </div>
+        <button id="btn-browse-rag" class="btn-secondary sm" title="Bilgisayarından bir embedding .gguf dosyası seç">Dosyadan seç</button>
+      </div>
+      <div id="rag-models-box"></div>
+      <p style="padding-top:8px;">Bilge modelleri <span class="m">Bilge ile geliştirilmiştir</span>. Lisans: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir.</p>
+    </section>
+
+    <!-- Settings -->
+    <section id="tab-style" class="view">
+      <div class="scroll-pane">
+        <div class="ask">
+          <b>Önerileri ne üretsin?</b>
+          <div class="pick" id="seg-ai">
+            <button class="seg-btn" data-ai="auto">Otomatik</button>
+            <button class="seg-btn" data-ai="on">Yerel yapay zekâ</button>
+            <button class="seg-btn" data-ai="off">Hafif motor</button>
+            <button class="seg-btn" data-ai="gemini">Kendi API’m</button>
           </div>
-
-          <div class="col-stack">
-            <div class="panel panel-fill">
-              <div class="panel-head">
-                <span class="section-eyebrow">Son Tamamlamalar</span>
-                <span id="history-count" class="tag-quiet">0 kayıt</span>
-              </div>
-              <div id="timeline" class="scroll-pane" style="flex:1;min-height:0;">
-                <div class="empty-state">
-                  Herhangi bir uygulamada tamamlama kabul ettiğinde burada temiz bir akış olarak görünür.<br />
-                  Soldaki deneme alanında hemen test edebilirsin.
-                </div>
-              </div>
+          <p id="ai-desc"></p>
+          <div id="cloud" style="display:none;">
+            <div class="pick" id="cloud-services" role="group" aria-label="Servis"></div>
+            <div class="line" id="cloud-url-line">
+              <label for="cloud-url">Adres</label>
+              <input id="cloud-url" class="field" spellcheck="false" autocomplete="off" placeholder="http://localhost:11434/v1" />
+              <button id="btn-cloud-url" class="btn-secondary sm">Kaydet</button>
             </div>
-
-            <div class="stack-strip">
-              <div class="stack-kv">
-                <span class="stack-k">Aktif Tamamlama</span>
-                <span id="flow-active-llm" class="stack-v">Hazırlanıyor…</span>
-              </div>
-              <div class="stack-kv">
-                <span class="stack-k">Kişisel RAG Hafızası</span>
-                <span id="flow-active-rag" class="stack-v">Kontrol ediliyor…</span>
-              </div>
+            <div class="line">
+              <label for="cloud-key">Anahtar</label>
+              <input id="cloud-key" class="field" type="password" autocomplete="off" spellcheck="false" />
+              <button id="btn-cloud-key" class="btn-secondary sm">Kaydet</button>
             </div>
+            <div class="line">
+              <label for="cloud-model">Model</label>
+              <input id="cloud-model" class="field" list="cloud-model-list" spellcheck="false" autocomplete="off" />
+              <button id="btn-cloud-models" class="btn-secondary sm">Listele</button>
+              <datalist id="cloud-model-list"></datalist>
+            </div>
+            <p id="cloud-status" class="soft" style="font-size:15px;"></p>
           </div>
         </div>
-      </section>
-
-      <!-- ==================== TAB 2: HAFIZA & RAG (RAG MODELS LIVE HERE!) ==================== -->
-      <section id="tab-notes" class="view">
-        <div class="split-2 split-notes">
-          <div class="col-stack scroll-pane">
-            <!-- Auto-Capture Toggle -->
-            <div class="panel" style="flex-shrink:0;">
-              <div class="list-row">
-                <div>
-                  <div class="row-title">Otomatik RAG Hafızası</div>
-                  <div class="row-desc">Yazdığın cümleleri (PII/parola hariç) otomatik vektörleştirir.</div>
-                </div>
-                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                  <button id="btn-clear-auto" class="btn-secondary sm">Temizle (0)</button>
-                  <label class="switch">
-                    <input id="sw-auto-rag" type="checkbox" checked />
-                    <span class="switch-track"></span>
-                  </label>
-                </div>
-              </div>
-            </div>
-
-            <!-- Dedicated RAG Embedding Model Selector & Quantization Downloader -->
-            <div class="panel" style="flex-shrink:0;">
-              <div class="panel-head" style="padding:9px 14px;">
-                <span class="section-eyebrow">RAG Embedding Modelleri</span>
-                <div style="display:flex;align-items:center;gap:6px;">
-                  <span id="rag-status" class="tag-quiet">Hazırlanıyor…</span>
-                  <button id="btn-browse-rag" class="btn-secondary sm" title="Bilgisayardan herhangi bir embedding .gguf dosyası seç">Yerel .gguf Seç…</button>
-                </div>
-              </div>
-              <div id="custom-rag-bar" style="display:none;padding:7px 14px;border-bottom:1px solid var(--hairline);background:var(--bg-canvas);font-size:11.5px;align-items:center;justify-content:space-between;gap:8px;">
-                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Özel RAG: <strong id="custom-rag-name"></strong></span>
-                <span class="custom-rag-badge badge-active">Aktif</span>
-              </div>
-              <div id="rag-models-box" class="rag-hub-card">
-                <div class="empty-state" style="padding:12px;">RAG modelleri yükleniyor…</div>
-              </div>
-            </div>
-
-            <!-- Compact Note Composer -->
-            <div class="panel panel-fill" style="flex:1 0 auto;">
-              <div class="panel-head" style="padding:9px 14px;">
-                <span class="section-eyebrow">Kişisel Not / Kalıp Ekle</span>
-              </div>
-              <div class="composer-inner" style="flex:1;justify-content:space-between;">
-                <div style="display:flex;flex-direction:column;gap:8px;">
-                  <div class="composer-top">
-                    <input id="note-title" class="field" placeholder="Başlık (ör. Haftalık Rapor, Proje Terimleri)" />
-                    <select id="note-category" class="field" style="max-width:136px;">
-                      <option value="Genel">Genel</option>
-                      <option value="İş / E-posta">İş / E-posta</option>
-                      <option value="Teknik">Teknik</option>
-                      <option value="Kişisel">Kişisel</option>
-                    </select>
-                  </div>
-                  <textarea id="note-content" class="field field-area" placeholder="Sık kullandığın kalıpları, özel isimleri veya proje bağlamını yaz…"></textarea>
-                </div>
-                <div class="composer-foot">
-                  <span class="row-desc" style="margin:0;">Kaydettiğin notlar anında vektörleştirilir.</span>
-                  <button id="btn-add-note" class="btn-primary sm">Kaydet</button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Right Column: Independently Scrollable Notes List -->
-          <div class="panel panel-fill">
-            <div class="panel-head">
-              <span class="section-eyebrow">Kayıtlı Notlar (<span id="notes-count">0</span>)</span>
-              <input id="note-search" class="search-bar" placeholder="Notlarda ara…" />
-            </div>
-            <div id="notes-list" class="scroll-pane" style="flex:1;min-height:0;">
-              <div class="empty-state">Henüz not eklenmedi.</div>
-            </div>
+        <div class="ask">
+          <b>Öneriyi hangi tuşla kabul edeyim?</b>
+          <div class="pick" id="seg-key">
+            <button class="seg-btn" data-key="right">→</button>
+            <button class="seg-btn" data-key="ctrl-space">Ctrl + Boşluk</button>
+            <button class="seg-btn" data-key="tab">Tab</button>
+            <button class="seg-btn" data-key="tab-or-right">Tab ve →</button>
           </div>
         </div>
-      </section>
-
-      <!-- ==================== TAB 3: MODELLER (ONLY LLMs — ALL QUANTIZATIONS IN 3 COLUMNS) ==================== -->
-      <section id="tab-models" class="view">
-        <div class="models-head-bar">
-          <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-            <span class="section-eyebrow">Tamamlama Modelleri (LLM)</span>
-            <span id="models-runtime-badge" class="tag-quiet">Motor kontrol ediliyor…</span>
-            <button id="btn-install-runtime" class="btn-primary sm" style="display:none;">Motoru Kur</button>
-            <span id="custom-llm-chip" class="badge-active" style="display:none;max-width:240px;overflow:hidden;text-overflow:ellipsis;"></span>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-            <button id="btn-browse-llm" class="btn-secondary sm" title="Bilgisayardan herhangi bir .gguf modeli seç">Yerel .gguf Seç…</button>
-            <button id="btn-refresh-catalog" class="btn-secondary sm" title="GitHub model kataloğunu .exe güncellemeden yenile">Kataloğu Yenile</button>
-            <button id="btn-models-scan" class="btn-secondary sm">Donanıma Göre Öner</button>
-          </div>
+        <label class="set"><span class="t">Kabul edince sıradaki kelimeyi <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-chain" type="checkbox" checked aria-label="Kabul edince sıradaki kelimeyi göster" /><span class="sw"></span></label>
+        <label class="set"><span class="t">Türkçe harf unutursam <span class="verb">düzelt<span class="neg"><span>me</span></span></span></span><input id="sw-deasciify" type="checkbox" checked aria-label="Türkçe harf unutursam düzelt" /><span class="sw"></span></label>
+        <label class="set"><span class="t">Öneriyi satırın içinde <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-ghost" type="checkbox" checked aria-label="Öneriyi satırın içinde göster" /><span class="sw"></span></label>
+        <label class="set"><span class="t">Ekranın altında durum kapsülünü <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-dock" type="checkbox" checked aria-label="Ekranın altında durum kapsülünü göster" /><span class="sw"></span></label>
+        <label class="set"><span class="t">Windows açılınca kendiliğinden <span class="verb">başla<span class="neg"><span>ma</span></span></span></span><input id="sw-startup" type="checkbox" aria-label="Windows açılınca kendiliğinden başla" /><span class="sw"></span></label>
+        <div class="set" style="cursor:default;">
+          <label class="t" for="settle-slider">Yanlış basmayayım diye ilk <span id="settle-val">150</span> ms bekle</label>
+          <input id="settle-slider" type="range" min="50" max="400" step="10" value="150" />
         </div>
-        <div id="models-grid" class="models-grid">
-          <div class="empty-state" style="grid-column:1/-1;">Model kataloğu yükleniyor…</div>
+      </div>
+      <div class="see" id="see" aria-hidden="true">
+        <div class="see-win">
+          <small>Elif Hanım’a mesaj</small>
+          <p>Raporu bilgilerinize <span id="see-ghost"></span></p>
+          <p id="see-fix"></p>
+          <p>Teşekkür <span class="m">ederim</span> <span id="see-chain" class="g"></span></p>
         </div>
-      </section>
+        <div class="see-dock" id="see-dock">Kumru-2B</div>
+      </div>
+    </section>
 
-      <!-- ==================== TAB 4: STİL & MOTOR (2-COLUMN, ZERO SCROLL) ==================== -->
-      <section id="tab-style" class="view">
-        <div class="split-2 split-settings">
-          <div class="panel">
-            <div class="panel-head">
-              <span class="section-eyebrow">Yapay Zeka &amp; Kısayol</span>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Tahmin Motoru</div>
-                <div class="row-desc">Otomatik mod prizde yerel GPU modelini, pilde &lt;1 ms Tier-1'i kullanır.</div>
-              </div>
-              <div class="segmented" id="seg-ai">
-                <span class="seg-thumb"></span>
-                <button class="seg-btn" data-ai="auto">Oto</button>
-                <button class="seg-btn" data-ai="on">Yerel AI</button>
-                <button class="seg-btn" data-ai="off">Tier-1</button>
-                <button class="seg-btn" data-ai="gemini">Gemini</button>
-              </div>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Gemini API Anahtarı</div>
-                <div class="row-desc" id="gemini-key-desc">Gemini modu için kendi API anahtarın. Bilgisayarında şifreli saklanır.</div>
-              </div>
-              <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
-                <input id="gemini-key" class="field" type="password" autocomplete="off" spellcheck="false" aria-label="Gemini API anahtarı" placeholder="Anahtar" style="width:130px;" />
-                <button id="btn-gemini-key" class="btn-secondary sm">Kaydet</button>
-              </div>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Kabul Kısayolu</div>
-                <div class="row-desc">Öneriyi metne eklemek için basacağın tuş.</div>
-              </div>
-              <div class="segmented" id="seg-key">
-                <span class="seg-thumb"></span>
-                <button class="seg-btn" data-key="right">→</button>
-                <button class="seg-btn" data-key="ctrl-space">Ctrl+Spc</button>
-                <button class="seg-btn" data-key="tab">Tab</button>
-                <button class="seg-btn" data-key="tab-or-right">Tab / →</button>
-              </div>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Yerleşme Gecikmesi</div>
-                <div class="row-desc">Yanlışlıkla kabulü önler (<strong id="settle-val">150</strong> ms).</div>
-              </div>
-              <input id="settle-slider" type="range" min="50" max="400" step="10" value="150" />
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Windows ile Başlat</div>
-                <div class="row-desc">Bilgisayar açıldığında sistem tepsisinde sessizce başlar.</div>
-              </div>
-              <label class="switch">
-                <input id="sw-startup" type="checkbox" />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-head">
-              <span class="section-eyebrow">Görünüm &amp; Yazma Tonu</span>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Yüzen Alt Kapsül</div>
-                <div class="row-desc">Ekranın alt ortasında odak çalmayan ince durum hapı.</div>
-              </div>
-              <label class="switch">
-                <input id="sw-dock" type="checkbox" checked />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Türkçe Deasciifier</div>
-                <div class="row-desc">İngilizce klavye yazımlarını düzeltir (cok → çok, guzel → güzel).</div>
-              </div>
-              <label class="switch">
-                <input id="sw-deasciify" type="checkbox" checked />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Satır İçi Hayalet Metin</div>
-                <div class="row-desc">Satır sonunda imleç yanında hafif gri tamamlama gösterir.</div>
-              </div>
-              <label class="switch">
-                <input id="sw-ghost" type="checkbox" checked />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Zincirleme Öneri</div>
-                <div class="row-desc">Bir öneriyi kabul edince sıradaki kelimeyi hemen önerir.</div>
-              </div>
-              <label class="switch">
-                <input id="sw-chain" type="checkbox" checked />
-                <span class="switch-track"></span>
-              </label>
-            </div>
-            <div class="style-preview">
-              <strong>Uygulama bazlı uyum:</strong> WhatsApp/Discord’da samimi (<span class="ghost-sample">“akşam görüşürüz”</span>), e-postada resmi (<span class="ghost-sample">“bilgilerinize sunarım”</span>), teknik araçlarda TR+EN ek uyumlu (<span class="ghost-sample">“Docker’ı yeniden başlatalım”</span>) çalışır.
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ==================== TAB 5: GİZLİLİK (2-COLUMN, ZERO SCROLL) ==================== -->
-      <section id="tab-privacy" class="view">
-        <div class="split-2 split-privacy">
-          <div class="panel">
-            <div class="panel-head">
-              <span class="section-eyebrow">Yerel Güvenlik &amp; Koruma</span>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Windows DPAPI Şifreleme</div>
-                <div class="row-desc">Yazma stilin, notların, yakalanan cümlelerin ve Gemini anahtarın yalnızca kendi Windows oturumunla çözülebilir.</div>
-              </div>
-              <span class="badge-active">Açık</span>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">Hassas Veri &amp; Parola Kalkanı</div>
-                <div class="row-desc">Parola alanları, IDE/terminaller, TCKN, TR IBAN, kredi kartı, API anahtarı ve OTP asla kaydedilmez.</div>
-              </div>
-              <span class="tag-quiet">Fail-Closed</span>
-            </div>
-            <div class="list-row">
-              <div>
-                <div class="row-title">3-Oturum Öğrenme Eşiği</div>
-                <div class="row-desc">Yeni ifadeler en az 3 farklı oturumda tekrarlanmadan kalıcı profile eklenmez.</div>
-              </div>
-              <span class="tag-quiet">Aktif</span>
-            </div>
-          </div>
-
-          <div class="col-stack">
-            <div class="panel">
-              <div class="panel-head">
-                <span class="section-eyebrow">Veri Kontrolü</span>
-              </div>
-              <div class="list-row">
-                <div>
-                  <div class="row-title">Tüm Verilerimi Dışa Aktar</div>
-                  <div class="row-desc">Stil profilin, notların, yakalanan cümlelerin, istatistiklerin ve ayarların (JSON).</div>
-                </div>
-                <button id="btn-export" class="btn-secondary sm">JSON İndir</button>
-              </div>
-              <div class="list-row">
-                <div>
-                  <div class="row-title">Stil Profilini Sıfırla</div>
-                  <div class="row-desc">Öğrenilmiş tüm yerel yazma alışkanlıklarını temizler.</div>
-                </div>
-                <button id="btn-reset" class="btn-danger-quiet">Sıfırla</button>
-              </div>
-              <div class="list-row">
-                <div>
-                  <div class="row-title">Tüm Verilerimi Sil</div>
-                  <div class="row-desc">Stil, notlar, yakalanan cümleler, vektörler, istatistikler ve Gemini anahtarı. Modeller ve ayarlar kalır.</div>
-                </div>
-                <button id="btn-reset-all" class="btn-danger-quiet">Hepsini Sil</button>
-              </div>
-            </div>
-
-            <div class="panel">
-              <div class="panel-head">
-                <span class="section-eyebrow">KVKK, Gizlilik &amp; Kullanım Koşulları</span>
-                <button id="btn-open-legal" class="btn-secondary sm">Tam Metni Oku</button>
-              </div>
-              <div class="panel-body" style="font-size:12px;color:var(--ink-secondary);line-height:1.55;">
-                <strong>Sıfır Veri Toplama (KVKK):</strong> Yerel modlarda (Tier-1, Yerel AI ve Yerel RAG) %100 cihaz içi çalışır; hiçbir tuş vuruşu, metin veya telemetri sunucularımıza gönderilmez. Kendi API anahtarınla isteğe bağlı <strong>Gemini</strong> modunu açarsan tamamlama bağlamı doğrudan Google Gemini API'ye iletilir.<br />
-                <strong>Lisanslar:</strong> TR Flow &amp; Kumru (Apache-2.0) · Ulanvamos-Bilge türevleri <strong>Bilge ile geliştirilmiştir</strong> —
-                <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener" style="color:var(--ink);text-underline-offset:2px;">bilge.gov.tr/license</a>.
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-    </div>
+    <!-- Privacy -->
+    <section id="tab-privacy" class="view">
+      <div class="col">
+        <h1>Yazdıkların <span class="m">bu bilgisayarda</span> kalır.</h1>
+        <p>TR Flow seni bu bilgisayarda tanır; tuş vuruşun, metnin ve kullanım bilgin dışarı gitmez. Kişisel verilerin şifrelidir, yalnızca senin Windows oturumunla açılır.</p>
+        <p>Parola alanlarında, kod editörlerinde ve terminalde kendini kapatır. Kimlik, IBAN, kart ve doğrulama kodu kaydetmez.</p>
+        <p>Yalnızca kendi API anahtarını kullanırsan, tamamlanan cümle seçtiğin servise gönderilir.</p>
+        <p><button id="btn-open-legal" class="btn-secondary sm">KVKK ve koşulların tamamı</button></p>
+        <p class="small">TR Flow ve Kumru: Apache-2.0. llama.cpp: MIT. Ulanvamos-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong>: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir. <span id="app-version"></span></p>
+      </div>
+      <div>
+        <div class="row"><div><b>Ne kaydettiğini gör</b><p>Notların, hatırlanan cümleler ve öğrenilen kelimeler.</p></div><button id="btn-see-memory" class="btn-primary sm">Göster</button></div>
+        <div class="row"><div><b>Verilerimi indir</b><p>Hepsi tek dosyada. Dosya şifresizdir.</p></div><button id="btn-export" class="btn-secondary sm">İndir</button></div>
+        <div class="row"><div><b>Yazma stilimi unut</b><p>Öğrenilen kelimeler silinir, notların kalır.</p></div><button id="btn-reset" class="btn-danger-quiet">Unut</button></div>
+        <div class="row"><div><b>Her şeyi sil</b><p>Stil, notlar, cümleler, istatistikler ve API anahtarların. Geri alınamaz.</p></div><button id="btn-reset-all" class="btn-danger-quiet">Sil</button></div>
+      </div>
+    </section>
   </main>
 
-  <!-- ==================== OPTIONAL HARDWARE SCANNER & 3-CARD CHOICE MODAL ==================== -->
+  <!-- First run and hardware scan -->
   <div id="hw-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="hw-modal-title">
     <div class="modal-shell">
-      <!-- Stage 1: Optional Opt-In Screen -->
-      <div id="hw-stage-intro" class="modal-intro">
-        <svg width="46" height="46" viewBox="0 0 64 64" aria-hidden="true">
-          <defs>
-            <linearGradient id="trf-mbg" x1="0" y1="0" x2="1" y2="1">
-              <stop offset="0%" stop-color="#242321"/>
-              <stop offset="100%" stop-color="#121211"/>
-            </linearGradient>
-          </defs>
-          <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#trf-mbg)" stroke="rgba(255,255,255,0.14)" stroke-width="1.5"/>
-          <rect x="17" y="16" width="8.5" height="32" rx="3.4" fill="#FAF8F4"/>
-          <rect x="17" y="16" width="31" height="8" rx="3.4" fill="#FAF8F4"/>
-          <rect x="29.5" y="29" width="15.5" height="6.8" rx="3.4" fill="#B2AFA8"/>
-          <circle cx="43.5" cy="43.5" r="5.2" fill="#E85D3F"/>
-        </svg>
-        <h2 id="hw-modal-title">TR Flow'a hoş geldin</h2>
-        <p>
-          İstersen ekran kartını (VRAM), işlemcini ve RAM miktarını cihazında anlık tarayıp
-          sana özel <strong>3 model seçeneği</strong> çıkaralım, ya da atlayıp elle seçebilirsin.
-        </p>
-        <div id="first-run-consent" class="consent-box">
+      <div id="hw-stage-intro" class="modal-intro" style="display:flex;">
+        <h2 id="hw-modal-title">Bilgisayarına <span class="m">uygun modeli</span> bulalım</h2>
+        <p>Ekran kartına, işlemcine ve belleğine bakıp üç seçenek önerelim. Tarama bu bilgisayarda yapılır. İstersen atlayıp modeli sonra kendin seçebilirsin.</p>
+        <div id="first-run-consent" class="consent-box" style="display:flex;">
           <div>
-            <strong>Sıfır Veri Toplama (KVKK):</strong> Yerel modlarda (Tier-1, Yerel AI ve Yerel RAG) TR Flow %100 cihaz içi çalışır; tuş vuruşların, metinlerin veya telemetri sunucularımıza asla gönderilmez. İsteğe bağlı <strong>Gemini</strong> modunu kendi API anahtarınla açarsan tamamlama bağlamı doğrudan Google Gemini API'ye iletilir.
-            Yazdığın cümleler, öneriler sana uysun diye hassas veri filtresinden geçirilip bilgisayarında şifreli saklanır; Hafıza &amp; RAG sekmesinden kapatabilirsin.
-            <button type="button" id="btn-intro-read-legal" class="link-inline">KVKK, Gizlilik ve Kullanım Koşulları'nı oku</button>
+            <strong>Yazdıkların bu bilgisayarda kalır (KVKK).</strong> Tuş vuruşların, metinlerin ve kullanım verilerin hiçbir sunucuya gönderilmez. Yalnızca kendi API anahtarını eklersen, tamamlanan metnin bağlamı seçtiğin servise iletilir. Yazdığın cümleler, öneriler sana uysun diye hassas veri filtresinden geçirilip bilgisayarında şifreli saklanır; Hafıza bölümünden kapatabilirsin.
+            <button type="button" id="btn-intro-read-legal" class="link">KVKK, Gizlilik ve Kullanım Koşulları'nı oku</button>
           </div>
           <label class="consent-check">
             <input type="checkbox" id="chk-accept-legal" />
             <span>KVKK, Gizlilik Beyanı ve Kullanım Koşulları'nı okudum, kabul ediyorum.</span>
           </label>
         </div>
-        <div class="modal-intro-actions">
-          <button id="btn-run-hw-scan" class="btn-primary" style="height:38px;padding:0 20px;font-size:13px;">Sistemimi Tara &amp; 3 Seçenek Göster</button>
-          <button id="btn-skip-hw-scan" class="btn-secondary" style="height:38px;padding:0 16px;">Şimdi Atla (Elle Seç)</button>
+        <div class="tools">
+          <button id="btn-run-hw-scan" class="btn-primary">Bilgisayarımı tara</button>
+          <button id="btn-skip-hw-scan" class="btn-secondary">Şimdilik atla</button>
         </div>
       </div>
 
-      <!-- Stage 2: 3 Adaptive Choice Cards -->
-      <div id="hw-stage-cards" style="display:none;flex-direction:column;gap:16px;">
+      <div id="hw-stage-cards" style="display:none;flex-direction:column;gap:18px;">
         <div class="hw-header">
           <div>
-            <h2>Sistemine göre 3 Türkçe AI paketi</h2>
+            <h2>Bilgisayarına uygun üç seçenek</h2>
             <div id="hw-ribbon" class="hw-ribbon"></div>
           </div>
           <button id="btn-close-hw" class="icon-btn" title="Kapat" aria-label="Kapat">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M18 6L6 18M6 6l12 12"/>
-            </svg>
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M18 6L6 18M6 6l12 12"/></svg>
           </button>
         </div>
-
         <div id="hw-bundle-error" class="hw-error-banner" role="alert"></div>
-
         <div id="choice-grid" class="choice-grid"></div>
-
         <div class="modal-footer">
-          <span>İstediğin zaman <strong>Modeller</strong> ve <strong>Hafıza &amp; RAG</strong> sekmelerinden tüm quantizationları tek tek seçebilirsin.</span>
-          <button id="btn-hw-later" class="btn-secondary sm">Elle Seçeceğim</button>
+          <span>Bilge modelleri Bilge ile geliştirilmiştir (<a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>). Seçimini sonra değiştirebilirsin.</span>
+          <button id="btn-hw-later" class="btn-secondary sm">Kendim seçeceğim</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- ==================== LEGAL / KVKK / TERMS MODAL ==================== -->
+  <!-- Legal text -->
   <div id="legal-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="legal-modal-title">
-    <div class="modal-shell" style="max-width:640px;max-height:82vh;">
+    <div class="modal-shell narrow">
       <div class="hw-header">
-        <div>
-          <h2 id="legal-modal-title">KVKK, Gizlilik ve Kullanım Koşulları</h2>
-          <div class="row-desc">Yerel modlarda %100 cihaz içi çalışır — geliştiriciye hiçbir veri veya telemetri gönderilmez (isteğe bağlı Gemini modu hariç).</div>
-        </div>
+        <h2 id="legal-modal-title">KVKK, Gizlilik ve Kullanım Koşulları</h2>
         <button id="btn-close-legal" class="icon-btn" title="Kapat" aria-label="Kapat">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M18 6L6 18M6 6l12 12"/>
-          </svg>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M18 6L6 18M6 6l12 12"/></svg>
         </button>
       </div>
-      <div class="scroll-pane" style="display:flex;flex-direction:column;gap:12px;font-size:12.5px;line-height:1.58;color:var(--ink-secondary);padding-right:6px;">
+      <div class="legal-text scroll-pane">
         <div>
-          <div class="row-title" style="margin-bottom:3px;">1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</div>
+          <h3>1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</h3>
           Yerel modlarda (Tier-1, Yerel AI ve Yerel RAG) TR Flow %100 cihaz içi çalışır; geliştiriciye veya üçüncü taraf sunuculara hiçbir metin, tuş vuruşu, not, analitik veya telemetri gönderilmez.
           Yazma stiliniz, notlarınız ve otomatik yakalanan cümleleriniz (en fazla 500) yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır; kullanım istatistikleri yalnızca sayı içerir;
-          parola alanları, IDE/terminaller, TCKN, TR IBAN, kart ve OTP otomatik olarak engellenir. Yalnızca kendi API anahtarınızla isteğe bağlı <strong>Gemini</strong> modunu özellikle etkinleştirirseniz tamamlama bağlamı doğrudan Google Gemini API'ye iletilir ve Google'ın gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
+          parola alanları, IDE/terminaller, TCKN, TR IBAN, kart ve OTP otomatik olarak engellenir. Yalnızca kendi API anahtarınızla bir yapay zekâ servisini (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığınız adres) özellikle seçerseniz tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
         </div>
         <div>
-          <div class="row-title" style="margin-bottom:3px;">2. İsteğe Bağlı Ağ Bağlantıları</div>
-          Uygulama çevrimdışı çalışır. Ağ erişimi yalnızca (a) model indirirken Hugging Face'e, (b) yerel AI motoru (llama.cpp) kurulurken GitHub'a, (c) açılışta model listesi ve yeni sürüm kontrolü için GitHub'a ve (d) kendi API anahtarınızla isteğe bağlı Gemini modunu açarsanız Google Gemini API'ye yapılır.
+          <h3>2. Ağ Bağlantıları</h3>
+          Uygulama çevrimdışı çalışır. Ağ erişimi yalnızca (a) model indirirken Hugging Face'e, (b) yerel AI motoru (llama.cpp) kurulurken GitHub'a, (c) açılışta model listesi ve yeni sürüm kontrolü için GitHub'a ve (d) kendi API anahtarınızı eklerseniz seçtiğiniz servise yapılır.
         </div>
         <div>
-          <div class="row-title" style="margin-bottom:3px;">3. Kullanım Koşulları ve Sorumluluk Reddi</div>
+          <h3>3. Kullanım Koşulları ve Sorumluluk Reddi</h3>
           Yazılım Apache-2.0 lisansı kapsamında "olduğu gibi" (AS IS) sunulur. Yapay zeka önerileri istatistikseldir; gönderilen veya kaydedilen metinlerin kontrolü ve sorumluluğu kullanıcıya aittir.
         </div>
         <div>
-          <div class="row-title" style="margin-bottom:3px;">4. Model Lisansları ve Atıflar</div>
-          TR Flow uygulama kodu ve Kumru-2B taban modeli Apache-2.0 lisanslıdır. Ulanvamos-Bilge türev modelleri <strong>Bilge ile geliştirilmiştir</strong> (Built with Bilge) —
-          <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener" style="color:var(--ink);">bilge.gov.tr/license</a>. Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.
+          <h3>4. Model Lisansları ve Atıflar</h3>
+          TR Flow uygulama kodu ve Kumru-2B taban modeli Apache-2.0 lisanslıdır. Ulanvamos-Bilge türev modelleri <strong>Bilge ile geliştirilmiştir</strong> (Built with Bilge):
+          <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.
         </div>
       </div>
       <div class="modal-footer">
-        <span>Apache-2.0 · Bilge Community License 1.0</span>
-        <button id="btn-ok-legal" class="btn-primary sm">Anladım</button>
+        <span>Apache-2.0 ve Bilge Community License 1.0</span>
+        <button id="btn-ok-legal" class="btn-primary sm">Kapat</button>
       </div>
     </div>
   </div>
@@ -2039,14 +593,6 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script>
-    const PAGE_TITLES = {
-      flow: "Yazmaya hazırsın",
-      notes: "Hafıza & RAG",
-      models: "Modeller",
-      style: "Stil & Motor",
-      privacy: "Gizlilik"
-    };
-
     let state = null;
     let modelsSnap = null;
     let hwReport = null;
@@ -2061,14 +607,88 @@
       "bilge-1b-rag": "bilge-1b-rag-q4km"
     };
 
-    // Theme persistence (Warm Editorial Light default)
+    // Theme persistence (light by default)
     const savedTheme = localStorage.getItem("trflow-theme") || "light";
     document.documentElement.dataset.theme = savedTheme;
+
+    // ==================== MARKER ====================
+    const MARKERS = { flow: "#b9ee1f", notes: "#ff7cc4", models: "#34dbe6", style: "#ffb71c", privacy: "#959dff" };
+    const calm = matchMedia("(prefers-reduced-motion: reduce)");
+    let currentTab = "flow";
+
+    const isDark = () => document.documentElement.dataset.theme === "dark";
+    const pageColor = (c) => isDark() ? "color-mix(in oklab, " + c + " 13%, #0d120f)" : "color-mix(in oklab, " + c + " 46%, #fff)";
+
+    /** One stroke of a real marker: uneven edges, two dry streaks. */
+    function strokeImage(color) {
+      const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 60' preserveAspectRatio='none'>" +
+        "<path fill='" + color + "'" + (isDark() ? " fill-opacity='.42'" : "") +
+        " d='M5 7C40 2 90 6 150 3S262 5 296 2L299 12 294 20 300 31 295 41 298 55C250 60 200 54 140 58S50 55 3 59L6 47 0 38 5 27 1 17Z'/>" +
+        "<path stroke='#fff' stroke-opacity='" + (isDark() ? ".08" : ".28") + "' stroke-width='2.2' fill='none' d='M8 17C90 13 190 20 292 14M20 43C120 47 200 40 288 45'/></svg>";
+      return 'url("data:image/svg+xml,' + encodeURIComponent(svg) + '")';
+    }
+
+    function applyMarker(tab) {
+      const root = document.documentElement.style;
+      root.setProperty("--mark", MARKERS[tab]);
+      root.setProperty("--stroke", strokeImage(MARKERS[tab]));
+    }
+
+    function setPage(tab) {
+      document.body.style.background = pageColor(MARKERS[tab]);
+      document.querySelector('meta[name="theme-color"]').content = getComputedStyle(document.body).backgroundColor;
+    }
+
+    /** Paints the window over with five strokes, alternating direction like a hand would. */
+    function paintPage(tab) {
+      const layer = document.getElementById("paint");
+      if (calm.matches || document.hidden) {
+        layer.textContent = "";
+        setPage(tab);
+        return;
+      }
+      const count = 5;
+      const edge = [0, 0.9, 0.5, 1.3, 1, 1.6, 0.8, 1.1, 0.2];
+      const strokes = [];
+      for (let k = 0; k < count; k++) {
+        const back = k % 2 === 1;
+        const side = (x) => (back ? 100 - x : x).toFixed(2) + "% ";
+        const shape = (x) => "polygon(" + side(-9) + "0%," +
+          edge.map((e, i) => side(x + e + (k * 1.7) % 3) + (i * 12.5) + "%").join(",") + "," + side(-9) + "100%)";
+        const stroke = document.createElement("i");
+        stroke.style.cssText = "top:" + (k * 20 - 1.6) + "%;height:23.2%;background:" + pageColor(MARKERS[tab]);
+        layer.appendChild(stroke);
+        strokes.push(stroke);
+        const anim = stroke.animate([{ clipPath: shape(-9) }, { clipPath: shape(104) }],
+          { duration: 480, delay: k * 70, easing: "cubic-bezier(.45,.05,.2,1)", fill: "both" });
+        if (k === count - 1) {
+          anim.finished.then(() => {
+            if (currentTab === tab) setPage(tab);
+            for (const s of strokes) s.remove();
+          }, () => {});
+        }
+      }
+    }
+
+    /** Moves the marker behind the section names: it sweeps over both, then lets go of the old one. */
+    function moveNavMark(from) {
+      const mark = document.getElementById("nav-mark");
+      const to = document.querySelector('.nav-item[data-tab="' + currentTab + '"]');
+      const box = (el) => ({ left: el.offsetLeft + 6 + "px", width: el.offsetWidth - 12 + "px" });
+      Object.assign(mark.style, box(to));
+      if (!from || from === to || calm.matches) return;
+      const left = Math.min(from.offsetLeft, to.offsetLeft) + 6;
+      const right = Math.max(from.offsetLeft + from.offsetWidth, to.offsetLeft + to.offsetWidth) - 6;
+      mark.animate([box(from), { left: left + "px", width: right - left + "px" }, box(to)],
+        { duration: 440, easing: "cubic-bezier(.5,0,.3,1)" });
+    }
 
     document.getElementById("btn-theme").addEventListener("click", () => {
       const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
       document.documentElement.dataset.theme = next;
       localStorage.setItem("trflow-theme", next);
+      applyMarker(currentTab);
+      setPage(currentTab);
       postJson("/api/settings", { theme: next }).catch(() => {});
     });
 
@@ -2080,52 +700,49 @@
       window.__t = setTimeout(() => el.classList.remove("show"), 2400);
     }
 
-    function fmtSize(mb) {
-      if (!mb || mb <= 0) return "0 MB";
-      return mb >= 1024 ? (mb / 1024).toFixed(2) + " GB" : mb + " MB";
+    /** Catalog and hardware texts separate facts with middle dots; show them as a plain list. */
+    function plain(text) {
+      const names = /^(Türkçe|Kumru|Bilge|Docker|Tier|Apple|Laptop)/;
+      return String(text || "")
+        .split(/\s*·\s*/)
+        .map((part, i) => (i > 0 && /^\p{Lu}\p{Ll}/u.test(part) && !names.test(part)
+          ? part[0].toLocaleLowerCase("tr") + part.slice(1)
+          : part))
+        .join(", ");
     }
 
-    function updateSegThumb(containerId, instant) {
-      const wrap = document.getElementById(containerId);
-      if (!wrap) return;
-      const thumb = wrap.querySelector(".seg-thumb");
-      const active = wrap.querySelector(".seg-btn.active");
-      if (!thumb || !active || active.offsetWidth === 0) return;
-      const firstMeasure = !thumb.dataset.ready;
-      if (instant || firstMeasure) thumb.style.transition = "none";
-      thumb.style.width = active.offsetWidth + "px";
-      thumb.style.transform = "translateX(" + active.offsetLeft + "px)";
-      if (instant || firstMeasure) {
-        thumb.dataset.ready = "1";
-        void thumb.offsetWidth;
-        thumb.style.transition = "";
-      }
+    function modelName(text) {
+      return String(text || "").replace(/\s*·\s*/g, " ");
+    }
+
+    function fmtSize(mb) {
+      if (!mb || mb <= 0) return "0 MB";
+      return mb >= 1024 ? (mb / 1024).toFixed(2).replace(".", ",") + " GB" : mb + " MB";
     }
 
     function switchTab(tab) {
-      document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+      if (tab === currentTab) return;
+      const from = document.querySelector(".nav-item.active");
+      currentTab = tab;
+      document.querySelectorAll(".nav-item").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === tab);
+        b.setAttribute("aria-current", b.dataset.tab === tab ? "page" : "false");
+      });
+      applyMarker(tab);
+      paintPage(tab);
+      moveNavMark(from);
       document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "tab-" + tab));
-      document.getElementById("page-title").textContent = PAGE_TITLES[tab] || "TR Flow";
-      if (tab === "style") {
-        requestAnimationFrame(() => {
-          updateSegThumb("seg-ai");
-          updateSegThumb("seg-key");
-        });
-      } else if (tab === "models" || tab === "notes") {
-        refreshModels();
-      }
+      if (tab === "models") refreshModels();
+      if (tab === "notes") refreshMemory();
+      if (tab === "flow") renderSandboxMirror();
     }
 
     document.querySelectorAll(".nav-item").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        btn.blur();
-        switchTab(btn.dataset.tab);
-      });
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
-
     window.addEventListener("resize", () => {
-      updateSegThumb("seg-ai", true);
-      updateSegThumb("seg-key", true);
+      moveNavMark(null);
+      renderSandboxMirror();
     });
 
     const SESSION_TOKEN = (document.querySelector('meta[name="trflow-token"]')?.content || "");
@@ -2170,40 +787,71 @@
     const sandboxMirror = document.getElementById("sandbox-mirror");
     const previewTelemetry = document.getElementById("preview-telemetry");
 
+    /** Parts of the text TR Flow wrote: `{ start, text, fresh }`. They stay marked while unchanged. */
+    let written = [];
+
+    function markAccepted(start, text) {
+      const lead = text.length - text.trimStart().length;
+      written.push({ start: start + lead, text: text.slice(lead), fresh: true });
+    }
+
+    function letters(text) {
+      const frag = document.createDocumentFragment();
+      Array.from(text).forEach((ch, i) => {
+        const el = document.createElement("i");
+        el.textContent = ch;
+        el.style.setProperty("--i", i);
+        frag.appendChild(el);
+      });
+      return frag;
+    }
+
     function renderSandboxMirror() {
       const val = sandbox.value;
-      sandboxMirror.textContent = "";
-      if (!val) {
-        previewTelemetry.textContent = "";
-        return;
+      written = written.filter((w) => val.startsWith(w.text, w.start));
+      const nodes = [];
+      let at = 0;
+      for (const w of written) {
+        nodes.push(document.createTextNode(val.slice(at, w.start)));
+        const span = document.createElement("span");
+        span.className = w.fresh ? "m go" : "m";
+        span.textContent = w.text;
+        w.fresh = false;
+        nodes.push(span);
+        at = w.start + w.text.length;
       }
-      const typedSpan = document.createElement("span");
-      typedSpan.textContent = val;
-      sandboxMirror.appendChild(typedSpan);
+      // A trailing line break needs something after it to take up height.
+      nodes.push(document.createTextNode(val.slice(at) + (val.endsWith("\n") ? "\u200b" : "")));
 
       const atEnd = sandbox.selectionStart === val.length && sandbox.selectionEnd === val.length;
-      if (activePreview && activePreview.suggestion && atEnd) {
-        const badgeText = (state && state.accept_badge) ? state.accept_badge : "→";
-        if (activePreview.mode === "replace") {
-          const pill = document.createElement("span");
-          pill.className = "sandbox-ghost-pill";
-          pill.textContent = "→ " + (activePreview.display || activePreview.suggestion) + "  " + badgeText;
-          sandboxMirror.appendChild(pill);
-        } else {
-          const ghost = document.createElement("span");
-          ghost.className = "sandbox-ghost";
-          ghost.textContent = activePreview.suggestion;
-          sandboxMirror.appendChild(ghost);
-          const pill = document.createElement("span");
-          pill.className = "sandbox-ghost-pill";
-          pill.textContent = badgeText;
-          sandboxMirror.appendChild(pill);
-        }
-        previewTelemetry.innerHTML =
-          "<strong>" + activePreview.source + "</strong> · " + activePreview.latency_ms.toFixed(1) + " ms";
-      } else {
-        previewTelemetry.textContent = "";
+      const p = val && atEnd && activePreview && activePreview.suggestion ? activePreview : null;
+      let ghost = null;
+      if (p) {
+        ghost = document.createElement("span");
+        ghost.className = "ghost" + (p.mode === "replace" ? " swap" : /\S$/.test(val) && !/^\s/.test(p.suggestion) ? " tail" : "");
+        ghost.appendChild(letters(p.mode === "replace" ? p.display || p.suggestion : p.suggestion));
+        const key = document.createElement("span");
+        key.className = "key";
+        key.textContent = (state && state.accept_badge) || "→";
+        ghost.appendChild(key);
+        nodes.push(ghost);
       }
+      sandboxMirror.replaceChildren(...nodes);
+      setTextIfChanged(previewTelemetry, p
+        ? (p.source === "Tier-1" ? "Hafif motor" : p.source) + ", " + p.latency_ms.toFixed(1).replace(".", ",") + " ms"
+        : "");
+
+      // The longest text that still fits is shown at the largest size.
+      const box = document.getElementById("sandbox-box");
+      const paper = document.getElementById("paper");
+      if (!paper.clientHeight) return;
+      const right = paper.getBoundingClientRect().right;
+      for (let size = 0; size < 4; size++) {
+        box.dataset.size = size;
+        const key = ghost && ghost.lastChild;
+        if (box.offsetHeight <= paper.clientHeight && (!key || key.getBoundingClientRect().right <= right)) break;
+      }
+      if (atEnd) paper.scrollTop = paper.scrollHeight;
     }
 
     async function requestSandboxPreview() {
@@ -2233,7 +881,9 @@
       renderSandboxMirror();
       scheduleSandboxPreview();
     });
-    sandbox.addEventListener("scroll", () => { sandboxMirror.scrollTop = sandbox.scrollTop; });
+    document.getElementById("paper").addEventListener("click", (e) => {
+      if (e.target !== sandbox) sandbox.focus();
+    });
     sandbox.addEventListener("keydown", (e) => {
       const val = sandbox.value;
       const atEnd = sandbox.selectionStart === val.length && sandbox.selectionEnd === val.length;
@@ -2255,8 +905,10 @@
           const chars = Array.from(val);
           const kept = chars.slice(0, Math.max(0, chars.length - activePreview.backspaces)).join("");
           sandbox.value = kept + activePreview.suggestion;
+          markAccepted(kept.length, activePreview.suggestion);
         } else {
           sandbox.value = val + activePreview.suggestion;
+          markAccepted(val.length, activePreview.suggestion);
         }
         sandbox.selectionStart = sandbox.selectionEnd = sandbox.value.length;
         activePreview = null;
@@ -2271,6 +923,9 @@
         sandbox.focus();
         sandbox.selectionStart = sandbox.selectionEnd = sandbox.value.length;
         lastAcceptedUndo = null;
+        written = [];
+        activePreview = null;
+        renderSandboxMirror();
         requestSandboxPreview();
       });
     });
@@ -2475,19 +1130,20 @@
       } catch (err) {
         toast("Sistem taraması başarısız oldu");
       } finally {
-        if (btn) btn.textContent = "Sistemimi Tara & 3 Seçenek Göster";
+        if (btn) btn.textContent = "Bilgisayarımı tara";
       }
     }
 
     function renderHardwareCards(report) {
       const p = report.profile;
       const ribbon = document.getElementById("hw-ribbon");
-      const vramTxt = p.vram_mb >= 1024 ? (p.vram_mb / 1024).toFixed(1) + " GB VRAM" : "Dahili GPU";
-      const ramTxt = (p.total_ram_mb / 1024).toFixed(0) + " GB RAM";
-      ribbon.innerHTML =
-        '<span class="hw-chip"><strong>' + escapeHtml(p.gpu_name) + '</strong> · ' + vramTxt + '</span>' +
-        '<span class="hw-chip"><strong>' + ramTxt + '</strong> · ' + p.cpu_cores + ' çekirdek</span>' +
-        '<span class="badge-active">' + escapeHtml(p.tier_label) + '</span>';
+      const facts = [
+        p.gpu_name,
+        p.vram_mb >= 1024 ? (p.vram_mb / 1024).toFixed(1).replace(".", ",") + " GB ekran belleği" : "paylaşımlı ekran belleği",
+        (p.total_ram_mb / 1024).toFixed(0) + " GB RAM",
+        p.cpu_cores + " çekirdek"
+      ];
+      ribbon.textContent = facts.join(", ");
 
       const grid = document.getElementById("choice-grid");
       grid.innerHTML = "";
@@ -2505,42 +1161,33 @@
         const needRag = card.rag_id && !installedSet.has(card.rag_id);
         const allReady = !needLlm && !needRag;
         const ctaLabel = allReady
-          ? "Hemen Aktifleştir"
-          : (card.recommended ? "Önerileni İndir & Kur" : "Bu Paketi Seç & Kur");
+          ? "Etkinleştir"
+          : "İndir ve kur";
 
         const topBadge = card.recommended
-          ? '<span class="badge-active">Önerilen</span>'
-          : (card.id === "push" ? '<span class="badge-ember">Zorlayıcı</span>' : '<span class="tag-quiet">En Hafif</span>');
+          ? '<span class="tag m">Önerilen</span>'
+          : '<span class="tag soft">' + (card.id === "push" ? "En yüksek kalite" : "En hafif") + "</span>";
 
-        const specsHtml = (card.specs || []).map((s) => "<li>" + escapeHtml(s) + "</li>").join("");
+        const specsHtml = (card.specs || []).map((s) => "<li>" + escapeHtml(plain(s)) + "</li>").join("");
         const dlText = card.total_mb === 0
-          ? "0 MB indirme"
-          : (allReady ? "Diskte hazır" : "Toplam ~" + fmtSize(card.total_mb))
+          ? "İndirme yok"
+          : (allReady ? "İndirilmiş" : "İndirme " + fmtSize(card.total_mb))
             + (card.llm_id && modelsSnap && !modelsSnap.llama_server_present && modelsSnap.runtime
-              ? " + " + fmtSize(modelsSnap.runtime.package_mb) + " motor" : "");
+              ? ", motor " + fmtSize(modelsSnap.runtime.package_mb) : "");
 
         el.innerHTML =
-          '<div class="choice-top">' +
-            '<span class="choice-eyebrow">' + escapeHtml(card.eyebrow) + '</span>' +
-            topBadge +
-          '</div>' +
+          '<div class="choice-badge">' + topBadge + '</div>' +
           '<div>' +
             '<div class="choice-title">' + escapeHtml(card.title) + '</div>' +
-            '<div class="choice-tagline">' + escapeHtml(card.tagline) + '</div>' +
+            '<div class="choice-tagline">' + escapeHtml(plain(card.tagline)) + '</div>' +
           '</div>' +
           '<div class="choice-models">' +
-            '<div class="choice-model-line">' +
-              '<span class="choice-model-role">Tamamlama (LLM)</span>' +
-              '<span class="choice-model-name">' + escapeHtml(card.llm_label) + '</span>' +
-            '</div>' +
-            '<div class="choice-model-line">' +
-              '<span class="choice-model-role">Kişisel Hafıza (RAG)</span>' +
-              '<span class="choice-model-name">' + escapeHtml(card.rag_label) + '</span>' +
-            '</div>' +
+            '<div><span class="choice-model-role">Tamamlama modeli</span><span class="choice-model-name">' + escapeHtml(modelName(card.llm_label)) + '</span></div>' +
+            '<div><span class="choice-model-role">Hafıza modeli</span><span class="choice-model-name">' + escapeHtml(modelName(card.rag_label)) + '</span></div>' +
           '</div>' +
           '<ul class="choice-specs">' + specsHtml + '</ul>' +
-          '<div class="choice-foot">' +
-            '<div class="choice-fit"><span>' + escapeHtml(dlText) + '</span><span>~' + card.vram_est_gb.toFixed(1) + ' GB bellek</span></div>' +
+          '<div>' +
+            '<div class="choice-fit"><span>' + escapeHtml(dlText) + '</span><span>Bellek ' + card.vram_est_gb.toFixed(1).replace(".", ",") + ' GB</span></div>' +
             '<div class="choice-cta">' + escapeHtml(ctaLabel) + '</div>' +
           '</div>';
 
@@ -2599,7 +1246,6 @@
       if (e.target === legalModal) closeLegalModal();
     });
 
-    document.getElementById("btn-open-scanner").addEventListener("click", () => openScannerModal(false));
     document.getElementById("btn-models-scan").addEventListener("click", () => openScannerModal(true));
     document.getElementById("btn-refresh-catalog").addEventListener("click", async () => {
       try {
@@ -2652,6 +1298,40 @@
     });
 
     // ==================== RENDER LLM MODELS (3 FAMILIES, ALL QUANTIZATIONS) ====================
+    // What each family is good for, in one sentence; new families fall back to the catalog text.
+    const FAMILY_NOTES = {
+      "bilge-5b": "En yüksek kalite. İyi bir ekran kartı ister.",
+      "kumru-2b": "Hız ve kalite dengesi en iyi olan.",
+      "kumru-mini-15l": "Ekran kartı zayıf bilgisayarlar için.",
+      "bilge-13l-rag": "Küçük olan. Çoğu bilgisayar için önerilir.",
+      "bilge-1b-rag": "Biraz daha büyük olan."
+    };
+
+    function familyHead(fam) {
+      const head = document.createElement("div");
+      head.innerHTML = "<h2>" + escapeHtml(fam.name) + "</h2><p>" +
+        escapeHtml(FAMILY_NOTES[fam.id] || plain(fam.subtitle)) + '</p><p class="license">' +
+        escapeHtml(fam.license) + "</p>";
+      return head;
+    }
+
+    /** Only the sizes that matter are listed; the rest open on request. */
+    function moreSizes(card, count) {
+      if (count < 1) return null;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "link";
+      const label = () => { btn.textContent = card.classList.contains("all") ? "Diğer boyutları gizle" : "Diğer boyutları göster (" + count + ")"; };
+      btn.addEventListener("click", () => {
+        card.classList.toggle("all");
+        label();
+      });
+      label();
+      return btn;
+    }
+
+    const matters = (m) => !!(m.recommended || m.active || m.installed || m.pending_restart || m.downloading || m.error);
+
     let llmCatalogSig = "";
     const llmRowRefs = new Map();
 
@@ -2677,10 +1357,9 @@
       const customChip = document.getElementById("custom-llm-chip");
 
       if (rtBadge) {
-        const src = snap.catalog_source ? " · katalog: " + snap.catalog_source : "";
         const rt = snap.runtime || {};
         const rtText = snap.llama_server_present
-          ? "Yerel AI motoru hazır" + src
+          ? "Yerel AI motoru kurulu"
           : rt.installing
             ? "Motor: " + rt.stage + " %" + Math.round(rt.progress_pct || 0)
             : rt.error
@@ -2690,16 +1369,16 @@
         rtBadge.title = rtText;
         const rtBtn = document.getElementById("btn-install-runtime");
         setDisplayIfChanged(rtBtn, snap.llama_server_present || rt.installing ? "none" : "inline-flex");
-        setTextIfChanged(rtBtn, (rt.error ? "Tekrar Dene" : "Motoru Kur") + " (" + fmtSize(rt.package_mb) + ")");
+        setTextIfChanged(rtBtn, (rt.error ? "Tekrar dene" : "Motoru kur") + " (" + fmtSize(rt.package_mb) + ")");
       }
       if (customChip) {
         if (snap.custom_llm_path) {
           const isPending = !!(snap.pending_llm_file && snap.pending_llm_file !== snap.active_llm_file);
           const displayFile = isPending ? snap.pending_llm_file : snap.active_llm_file;
           setDisplayIfChanged(customChip, "inline-flex");
-          setClassIfChanged(customChip, isPending ? "tag-quiet" : "badge-active");
+          setClassIfChanged(customChip, "tag");
           if (customChip.title !== snap.custom_llm_path) customChip.title = snap.custom_llm_path;
-          setTextIfChanged(customChip, (isPending ? "Özel (hazırlanıyor): " : "Özel: ") + displayFile);
+          setTextIfChanged(customChip, (isPending ? "Kendi dosyan hazırlanıyor: " : "Kendi dosyan: ") + displayFile);
         } else {
           setDisplayIfChanged(customChip, "none");
         }
@@ -2726,39 +1405,27 @@
         grid.innerHTML = "";
         for (const fam of families) {
           const card = document.createElement("div");
-          card.className = "family-card" + (fam.id === "bilge-5b" ? " featured" : "");
-          card.dataset.familyId = fam.id;
-
-          const head = document.createElement("div");
-          head.className = "family-head";
-          head.innerHTML =
-            '<div class="family-title-row">' +
-              '<span class="family-name">' + escapeHtml(fam.name) + '</span>' +
-              '<span class="' + (fam.id === "bilge-5b" ? "badge-ember" : "tag-quiet") + '">' + escapeHtml(fam.badge) + '</span>' +
-            '</div>' +
-            '<div class="family-sub">' + escapeHtml(fam.subtitle) + '</div>';
-          card.appendChild(head);
+          card.className = "family";
+          card.appendChild(familyHead(fam));
 
           const list = document.createElement("div");
-          list.className = "quant-list scroll-pane";
 
           for (const m of fam.items) {
             const modelId = m.id;
             const row = document.createElement("div");
-            row.className = "quant-item";
+            row.className = "quant";
             row.dataset.modelId = modelId;
 
             const top = document.createElement("div");
             top.className = "quant-top";
 
             const left = document.createElement("div");
-            left.className = "quant-id-wrap";
             const codeEl = document.createElement("span");
-            codeEl.className = "quant-code";
             const statusBadge = document.createElement("span");
             statusBadge.style.display = "none";
+            const sizeEl = document.createElement("span");
+            sizeEl.className = "size";
             left.appendChild(codeEl);
-            left.appendChild(statusBadge);
 
             const actions = document.createElement("div");
             actions.className = "quant-actions";
@@ -2833,20 +1500,11 @@
             actions.appendChild(deleteBtn);
             actions.appendChild(dlBtn);
 
-            top.appendChild(left);
-            top.appendChild(actions);
+            top.append(left, sizeEl, statusBadge, actions);
             row.appendChild(top);
 
-            const meta = document.createElement("div");
-            meta.className = "quant-meta";
-            const noteEl = document.createElement("span");
-            const sizeEl = document.createElement("span");
-            meta.appendChild(noteEl);
-            meta.appendChild(sizeEl);
-            row.appendChild(meta);
-
             const dlWrap = document.createElement("div");
-            dlWrap.className = "dl-bar-wrap";
+            dlWrap.className = "dl";
             dlWrap.style.display = "none";
 
             const dlProgressBox = document.createElement("div");
@@ -2854,12 +1512,12 @@
             dlProgressBox.style.flexDirection = "column";
             dlProgressBox.style.gap = "4px";
             const dlTrack = document.createElement("div");
-            dlTrack.className = "dl-bar-track";
+            dlTrack.className = "dl-track";
             const dlFill = document.createElement("div");
-            dlFill.className = "dl-bar-fill";
+            dlFill.className = "dl-fill";
             dlTrack.appendChild(dlFill);
             const dlMeta = document.createElement("div");
-            dlMeta.className = "dl-bar-meta";
+            dlMeta.className = "dl-meta";
             const dlPct = document.createElement("span");
             const dlSpeed = document.createElement("span");
             dlMeta.appendChild(dlPct);
@@ -2868,8 +1526,7 @@
             dlProgressBox.appendChild(dlMeta);
 
             const errEl = document.createElement("div");
-            errEl.style.fontSize = "11px";
-            errEl.style.color = "var(--danger)";
+            errEl.className = "error";
             errEl.style.display = "none";
 
             dlWrap.appendChild(dlProgressBox);
@@ -2884,7 +1541,7 @@
               selectBtn,
               deleteBtn,
               dlBtn,
-              noteEl,
+              row,
               sizeEl,
               dlWrap,
               dlProgressBox,
@@ -2895,28 +1552,9 @@
             });
           }
 
-          // Balance visual density on the compact 1-quant Kumru-Mini-15L column with an editorial note
-          if (fam.id === "kumru-mini-15l") {
-            const tip = document.createElement("div");
-            tip.style.padding = "13px 14px";
-            tip.style.fontSize = "11.5px";
-            tip.style.color = "var(--ink-secondary)";
-            tip.style.lineHeight = "1.5";
-            tip.innerHTML =
-              '<div style="font-weight:600;color:var(--ink);margin-bottom:4px;">Neden 15 Katman?</div>' +
-              'Kumru-2B’nin en az etki eden 3 katmanı kırpılıp Türkçe öğretmen KL damıtmasıyla iyileştirildi. ' +
-              'Yalnızca <strong>1.18 GB VRAM</strong> tüketir; 4 GB GPU ve CPU/RAM cihazlarda en serin ve pil dostu seçenektir.' +
-              '<div style="margin-top:10px;color:var(--ink-tertiary);">RAG embedding modelleri artık doğrudan <strong>Hafıza &amp; RAG</strong> sekmesinden yönetilir.</div>';
-            list.appendChild(tip);
-          }
-
+          const more = moreSizes(card, fam.items.filter((m) => !matters(m)).length);
+          if (more) list.appendChild(more);
           card.appendChild(list);
-
-          const foot = document.createElement("div");
-          foot.className = "family-foot";
-          foot.innerHTML = '<span>' + escapeHtml(fam.license) + '</span><span>' + fam.items.length + ' sürüm</span>';
-          card.appendChild(foot);
-
           grid.appendChild(card);
         }
       }
@@ -2927,21 +1565,23 @@
         if (!ref) continue;
 
         setTextIfChanged(ref.codeEl, m.quant);
+        ref.codeEl.title = plain(m.quant_note);
+        ref.row.classList.toggle("extra", !matters(m));
 
         if (m.active) {
-          setClassIfChanged(ref.statusBadge, "badge-active");
-          setTextIfChanged(ref.statusBadge, "Aktif");
+          setClassIfChanged(ref.statusBadge, "tag m");
+          setTextIfChanged(ref.statusBadge, "Çalışıyor");
           setDisplayIfChanged(ref.statusBadge, "inline-flex");
         } else if (m.pending_restart) {
-          setClassIfChanged(ref.statusBadge, "tag-quiet");
+          setClassIfChanged(ref.statusBadge, "tag soft");
           setTextIfChanged(ref.statusBadge, "Hazırlanıyor");
           setDisplayIfChanged(ref.statusBadge, "inline-flex");
         } else if (m.installed) {
-          setClassIfChanged(ref.statusBadge, "tag-quiet");
+          setClassIfChanged(ref.statusBadge, "tag soft");
           setTextIfChanged(ref.statusBadge, "İndirildi");
           setDisplayIfChanged(ref.statusBadge, "inline-flex");
         } else if (m.recommended) {
-          setClassIfChanged(ref.statusBadge, "tag-quiet");
+          setClassIfChanged(ref.statusBadge, "tag soft");
           setTextIfChanged(ref.statusBadge, "Önerilen");
           setDisplayIfChanged(ref.statusBadge, "inline-flex");
         } else {
@@ -2961,11 +1601,10 @@
           setClassIfChanged(ref.dlBtn, m.recommended ? "btn-primary sm" : "btn-secondary sm");
         }
 
-        setTextIfChanged(ref.noteEl, m.quant_note || "");
-        setTextIfChanged(ref.sizeEl, fmtSize(m.expected_mb) + " · " + (m.vram_hint || ""));
+        setTextIfChanged(ref.sizeEl, fmtSize(m.expected_mb));
 
         const hasDlOrErr = !!(m.downloading || m.error);
-        setDisplayIfChanged(ref.dlWrap, hasDlOrErr ? "flex" : "none");
+        setDisplayIfChanged(ref.dlWrap, hasDlOrErr ? "grid" : "none");
         setDisplayIfChanged(ref.dlProgressBox, m.downloading ? "flex" : "none");
         if (m.downloading) {
           const pctStr = m.progress_pct.toFixed(1) + "%";
@@ -2991,13 +1630,12 @@
         if (snap.custom_rag_path) {
           const isPending = !!(snap.pending_rag_file && snap.pending_rag_file !== snap.active_rag_file);
           const displayFile = isPending ? snap.pending_rag_file : snap.active_rag_file;
-          setDisplayIfChanged(customBar, "flex");
+          setDisplayIfChanged(customBar, "block");
           if (customBar.title !== snap.custom_rag_path) customBar.title = snap.custom_rag_path;
           setTextIfChanged(customName, displayFile);
           const customBadge = customBar.querySelector(".custom-rag-badge");
           if (customBadge) {
-            setClassIfChanged(customBadge, "custom-rag-badge " + (isPending ? "tag-quiet" : "badge-active"));
-            setTextIfChanged(customBadge, isPending ? "Hazırlanıyor" : "Aktif");
+            setTextIfChanged(customBadge, isPending ? "Hazırlanıyor" : "Çalışıyor");
           }
         } else {
           setDisplayIfChanged(customBar, "none");
@@ -3009,7 +1647,7 @@
       const byFam = new Map();
       for (const m of rags) {
         if (!byFam.has(m.family_id)) {
-          const entry = { id: m.family_id, name: m.family_name, badge: m.badge, items: [] };
+          const entry = { id: m.family_id, name: m.family_name, subtitle: m.subtitle, license: m.license_note, items: [] };
           byFam.set(m.family_id, entry);
           families.push(entry);
         }
@@ -3025,48 +1663,36 @@
         for (const fam of families) {
           const famId = fam.id;
           const block = document.createElement("div");
-          block.className = "rag-family-block";
-          block.dataset.familyId = famId;
-
-          const top = document.createElement("div");
-          top.className = "rag-family-top";
-          top.innerHTML =
-            '<span style="font-size:12.5px;font-weight:620;">' + escapeHtml(fam.name) + '</span>' +
-            '<span class="tag-quiet">' + escapeHtml(fam.badge) + '</span>';
-          block.appendChild(top);
+          block.className = "family";
+          block.appendChild(familyHead(fam));
+          const side = document.createElement("div");
+          block.appendChild(side);
 
           const strip = document.createElement("div");
-          strip.className = "quant-strip";
+          strip.className = "pick";
           const pillRefs = new Map();
           for (const item of fam.items) {
             const itemId = item.id;
             const pill = document.createElement("button");
             pill.type = "button";
-            pill.className = "quant-pill";
             pill.dataset.modelId = itemId;
 
-            const dot = document.createElement("span");
-            dot.className = "q-dot";
-            dot.style.display = "none";
             const quantSpan = document.createElement("span");
-            const sizeSpan = document.createElement("span");
-            sizeSpan.style.opacity = "0.72";
-            pill.appendChild(dot);
             pill.appendChild(quantSpan);
-            pill.appendChild(sizeSpan);
 
             pill.addEventListener("click", () => {
               selectedRagQuant[famId] = itemId;
               renderRagModels(modelsSnap);
             });
             strip.appendChild(pill);
-            pillRefs.set(itemId, { pill, dot, quantSpan, sizeSpan });
+            pillRefs.set(itemId, { pill, quantSpan });
           }
-          block.appendChild(strip);
+          side.appendChild(strip);
 
           const bar = document.createElement("div");
-          bar.className = "rag-selected-bar";
+          bar.className = "quant-top";
           const meta = document.createElement("span");
+          meta.className = "size";
           bar.appendChild(meta);
 
           const acts = document.createElement("div");
@@ -3084,7 +1710,7 @@
             if (!id) return;
             try {
               await postJson("/api/models/cancel", { id });
-              toast("RAG indirmesi durduruldu");
+              toast("İndirme durduruldu");
               refreshModels();
             } catch (err) {
               toast("İptal edilemedi: " + (err && err.message ? err.message : "Hata"));
@@ -3092,19 +1718,19 @@
           });
 
           const activeBadge = document.createElement("span");
-          activeBadge.className = "badge-active";
-          activeBadge.textContent = "Aktif RAG";
+          activeBadge.className = "tag m";
+          activeBadge.textContent = "Çalışıyor";
           activeBadge.style.display = "none";
 
           const pendingBadge = document.createElement("span");
-          pendingBadge.className = "tag-quiet";
+          pendingBadge.className = "tag soft";
           pendingBadge.textContent = "Hazırlanıyor";
           pendingBadge.style.display = "none";
 
           const selectBtn = document.createElement("button");
           selectBtn.type = "button";
           selectBtn.className = "btn-primary sm";
-          selectBtn.textContent = "RAG Seç";
+          selectBtn.textContent = "Seç";
           selectBtn.style.display = "none";
           selectBtn.addEventListener("click", async () => {
             const id = selectedRagQuant[famId];
@@ -3162,10 +1788,10 @@
           acts.appendChild(deleteBtn);
           acts.appendChild(dlBtn);
           bar.appendChild(acts);
-          block.appendChild(bar);
+          side.appendChild(bar);
 
           const dlWrap = document.createElement("div");
-          dlWrap.className = "dl-bar-wrap";
+          dlWrap.className = "dl";
           dlWrap.style.display = "none";
 
           const dlProgressBox = document.createElement("div");
@@ -3173,12 +1799,12 @@
           dlProgressBox.style.flexDirection = "column";
           dlProgressBox.style.gap = "4px";
           const dlTrack = document.createElement("div");
-          dlTrack.className = "dl-bar-track";
+          dlTrack.className = "dl-track";
           const dlFill = document.createElement("div");
-          dlFill.className = "dl-bar-fill";
+          dlFill.className = "dl-fill";
           dlTrack.appendChild(dlFill);
           const dlMeta = document.createElement("div");
-          dlMeta.className = "dl-bar-meta";
+          dlMeta.className = "dl-meta";
           const dlPct = document.createElement("span");
           const dlSpeed = document.createElement("span");
           dlMeta.appendChild(dlPct);
@@ -3187,13 +1813,12 @@
           dlProgressBox.appendChild(dlMeta);
 
           const errEl = document.createElement("div");
-          errEl.style.fontSize = "11px";
-          errEl.style.color = "var(--danger)";
+          errEl.className = "error";
           errEl.style.display = "none";
 
           dlWrap.appendChild(dlProgressBox);
           dlWrap.appendChild(errEl);
-          block.appendChild(dlWrap);
+          side.appendChild(dlWrap);
 
           box.appendChild(block);
           ragFamilyRefs.set(famId, {
@@ -3233,15 +1858,13 @@
         for (const item of fam.items) {
           const pRef = ref.pillRefs.get(item.id);
           if (!pRef) continue;
-          pRef.pill.classList.toggle("selected", !!(chosen && item.id === chosen.id));
-          setDisplayIfChanged(pRef.dot, item.installed ? "inline-block" : "none");
+          pRef.pill.classList.toggle("active", !!(chosen && item.id === chosen.id));
           setTextIfChanged(pRef.quantSpan, item.quant);
-          setTextIfChanged(pRef.sizeSpan, fmtSize(item.expected_mb));
         }
 
         if (chosen) {
           setDisplayIfChanged(ref.bar, "flex");
-          setTextIfChanged(ref.meta, (chosen.quant_note || "") + " · " + (chosen.vram_hint || ""));
+          setTextIfChanged(ref.meta, fmtSize(chosen.expected_mb));
 
           const showCancel = !!chosen.downloading;
           const showActive = !chosen.downloading && !!chosen.installed && !!chosen.active;
@@ -3257,11 +1880,11 @@
           setDisplayIfChanged(ref.deleteBtn, showDelete ? "inline-flex" : "none");
           setDisplayIfChanged(ref.dlBtn, showDownload ? "inline-flex" : "none");
           if (showDownload) {
-            setTextIfChanged(ref.dlBtn, "İndir (" + fmtSize(chosen.expected_mb) + ")");
+            setTextIfChanged(ref.dlBtn, "İndir");
           }
 
           const hasDlOrErr = !!(chosen.downloading || chosen.error);
-          setDisplayIfChanged(ref.dlWrap, hasDlOrErr ? "flex" : "none");
+          setDisplayIfChanged(ref.dlWrap, hasDlOrErr ? "grid" : "none");
           setDisplayIfChanged(ref.dlProgressBox, chosen.downloading ? "flex" : "none");
           if (chosen.downloading) {
             const pctStr = chosen.progress_pct.toFixed(1) + "%";
@@ -3280,10 +1903,7 @@
 
     function renderModels(snap) {
       modelsSnap = snap;
-      const anyLlmDl = (snap.models || []).some((m) => m.role === "llm" && m.downloading);
-      const anyRagDl = (snap.models || []).some((m) => m.role === "rag" && m.downloading);
-      document.getElementById("dot-llm-dl").classList.toggle("on", anyLlmDl);
-      document.getElementById("dot-rag-dl").classList.toggle("on", anyRagDl);
+      document.getElementById("dot-dl").classList.toggle("on", (snap.models || []).some((m) => m.downloading));
       renderLlmModels(snap);
       renderRagModels(snap);
       maybeOpenFirstRunScanner();
@@ -3304,74 +1924,265 @@
     }
 
     // ==================== STATE RENDERING ====================
+    let shownSaved = null;
+    let recentSig = null;
+    let rememberedCount = null;
+
+    function setPressed(btn, on) {
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-pressed", String(on));
+    }
+
+    function renderSavedLine(saved) {
+      if (saved === shownSaved) return;
+      const line = document.getElementById("saved-line");
+      const from = shownSaved;
+      shownSaved = saved;
+      if (!saved) {
+        line.textContent = "Bu hafta henüz tuş kazanmadın.";
+        return;
+      }
+      line.innerHTML = "Bu hafta <b></b> tuşa basmadan yazdın.";
+      const el = line.querySelector("b");
+      const show = (n) => { el.textContent = Math.round(n).toLocaleString("tr-TR"); };
+      if (from === null || calm.matches || document.hidden) {
+        show(saved);
+        return;
+      }
+      const t0 = performance.now();
+      requestAnimationFrame(function tick(t) {
+        const q = Math.min(1, Math.max(0, (t - t0) / 500));
+        show(from + (saved - from) * q);
+        if (q < 1 && shownSaved === saved) requestAnimationFrame(tick);
+      });
+    }
+
+    function renderRecent(items) {
+      const sig = JSON.stringify(items);
+      if (sig === recentSig) return;
+      const isNew = recentSig !== null;
+      recentSig = sig;
+      const timeline = document.getElementById("timeline");
+      timeline.textContent = "";
+      if (!items.length) {
+        timeline.innerHTML = '<div class="empty-state">Herhangi bir uygulamada bir öneriyi kabul et, burada görünsün.</div>';
+        return;
+      }
+      items.forEach((item, i) => {
+        const el = document.createElement("span");
+        el.textContent = item.text;
+        el.title = item.saved_chars + " tuş, " + item.source;
+        if (i === 0) el.className = isNew ? "m go" : "m";
+        timeline.appendChild(el);
+      });
+    }
+
+    function renderModelsTitle(name, paused) {
+      const title = document.getElementById("models-title");
+      if (title.dataset.name === name) return;
+      title.dataset.name = name;
+      title.innerHTML = paused
+        ? 'TR Flow şu an <span class="m">duraklatıldı</span>'
+        : 'Şu an <span class="m"></span> çalışıyor';
+      if (!paused) title.querySelector(".m").textContent = name;
+    }
+
+    /** The small screen next to the settings shows what the current choices look like. */
+    let exampleSig = "";
+    function renderExample(s, engineLabel) {
+      const sig = [s.inline_ghost_enabled, s.accept_badge, s.deasciify_enabled, s.chain_suggestions].join();
+      document.getElementById("see").classList.toggle("no-dock", !s.dock_visible);
+      setTextIfChanged(document.getElementById("see-dock"), engineLabel);
+      if (sig === exampleSig) return;
+      exampleSig = sig;
+      const badge = '<span class="key">' + escapeHtml(s.accept_badge) + "</span>";
+      document.getElementById("see-ghost").innerHTML = s.inline_ghost_enabled
+        ? '<span class="g">sunarım</span>' + badge
+        : '<span class="bubble">sunarım</span>' + badge;
+      document.getElementById("see-fix").innerHTML = s.deasciify_enabled
+        ? '<span class="m go">Çok güzel</span> olmuş'
+        : "Cok guzel olmus";
+      document.getElementById("see-chain").textContent = s.chain_suggestions ? "iyi çalışmalar" : "";
+    }
+
+    // ==================== THE USER'S OWN API ====================
+    const AI_NOTES = {
+      auto: "Prizdeyken yerel yapay zekâ, pildeyken hafif motor çalışır.",
+      on: "Bu bilgisayardaki model her zaman çalışır.",
+      off: "Sözlükle çalışır. En hızlı ve en az pil harcayan seçenek.",
+      gemini: "Kendi anahtarınla bir yapay zekâ servisi kullanırsın. Tamamlanan cümle o servise gönderilir."
+    };
+    let cloudServices = [];
+    let listedFor = "";
+    let chosenService = "";
+    let cloudSaves = 0;
+
+    async function saveCloud(patch, message) {
+      // The state is polled, so it can be a moment behind the choice made here.
+      chosenService = patch.service || chosenService || state.cloud.service;
+      cloudSaves++;
+      try {
+        await postJson("/api/cloud", Object.assign({}, patch, { service: chosenService }));
+        if (message) toast(message);
+        await new Promise((done) => setTimeout(done, 80));
+        return true;
+      } catch (err) {
+        toast(errorText(err));
+        return false;
+      } finally {
+        cloudSaves--;
+        await refreshState();
+      }
+    }
+
+    async function loadCloudModels(quiet) {
+      const btn = document.getElementById("btn-cloud-models");
+      const service = chosenService;
+      btn.disabled = true;
+      btn.textContent = "Soruluyor…";
+      try {
+        const { models } = await postJson("/api/cloud/models", {});
+        if (chosenService !== service) return;
+        listedFor = service;
+        document.getElementById("cloud-model-list").replaceChildren(...models.map((id) => new Option(id, id)));
+        if (!quiet) toast(models.length + " model bulundu, Model kutusundan seç");
+      } catch (err) {
+        toast(errorText(err));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Listele";
+      }
+    }
+
+    function renderCloud(s) {
+      setTextIfChanged(document.getElementById("ai-desc"), AI_NOTES[s.semantic_mode_key] || "");
+      const open = s.semantic_mode_key === "gemini";
+      setDisplayIfChanged(document.getElementById("cloud"), open ? "grid" : "none");
+      const c = s.cloud;
+      const info = cloudServices.find((x) => x.id === c.service);
+      if (!open || !info || cloudSaves) return;
+      chosenService = c.service;
+      document.querySelectorAll("#cloud-services button").forEach((b) => setPressed(b, b.dataset.service === c.service));
+      const custom = c.service === "custom";
+      setDisplayIfChanged(document.getElementById("cloud-url-line"), custom ? "grid" : "none");
+      const fill = (id, value) => {
+        const el = document.getElementById(id);
+        if (document.activeElement !== el && el.value !== value) el.value = value;
+      };
+      fill("cloud-url", c.custom_url);
+      fill("cloud-model", c.model);
+      document.getElementById("cloud-key").placeholder = c.key_set ? "Kayıtlı. Silmek için boş kaydet." : custom ? "Gerekmiyorsa boş bırak" : "API anahtarın";
+      const status = document.getElementById("cloud-status");
+      const text = c.key_unreadable ? "Kayıtlı anahtar çözülemedi, yeniden yaz."
+        : c.ready ? "Hazır." + (c.key_set ? " Anahtarın bu bilgisayarda şifreli durur." : "")
+        : custom && !c.custom_url ? "OpenAI uyumlu bir sunucunun adresini yaz. Ollama ve LM Studio da olur."
+        : !c.key_set && !custom ? "Anahtarını yazana kadar hafif motor çalışır."
+        : "Bir model seç.";
+      const sig = c.service + text;
+      if (status.dataset.sig === sig) return;
+      status.dataset.sig = sig;
+      status.textContent = text + " ";
+      if (info.key_page && !c.key_set) {
+        const a = document.createElement("a");
+        a.href = info.key_page;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = info.name + " anahtarı al";
+        status.appendChild(a);
+      }
+    }
+
+    async function loadCloudServices() {
+      cloudServices = (await getJson("/api/cloud/services")).services;
+      document.getElementById("cloud-services").replaceChildren(...cloudServices.map((svc) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.dataset.service = svc.id;
+        b.textContent = svc.name;
+        b.addEventListener("click", () => {
+          document.getElementById("cloud-key").value = "";
+          document.getElementById("cloud-model-list").textContent = "";
+          document.querySelectorAll("#cloud-services button").forEach((o) => setPressed(o, o === b));
+          saveCloud({ service: svc.id });
+        });
+        return b;
+      }));
+      if (state) renderCloud(state);
+    }
+
+    document.getElementById("btn-cloud-key").addEventListener("click", async () => {
+      const input = document.getElementById("cloud-key");
+      const key = input.value.trim();
+      if (!key && !state.cloud.key_set && !state.cloud.key_unreadable) {
+        toast("Önce anahtarını yaz");
+        return;
+      }
+      if (!key && !confirm("Kayıtlı anahtar silinsin mi?")) return;
+      if (!await saveCloud({ key }, key ? "Anahtar kaydedildi" : "Anahtar silindi")) return;
+      input.value = "";
+      if (key) loadCloudModels();
+    });
+    document.getElementById("btn-cloud-url").addEventListener("click", async () => {
+      const url = document.getElementById("cloud-url").value.trim();
+      if (await saveCloud({ custom_url: url }, "Adres kaydedildi") && url) loadCloudModels();
+    });
+    document.getElementById("btn-cloud-models").addEventListener("click", () => loadCloudModels());
+    document.getElementById("cloud-model").addEventListener("focus", () => {
+      if (state && state.cloud.key_set && listedFor !== chosenService) loadCloudModels(true);
+    });
+    document.getElementById("cloud-model").addEventListener("change", (e) => {
+      saveCloud({ model: e.target.value.trim() }, "Model seçildi");
+    });
+
     function renderState(s) {
       state = s;
       const m = s.metrics;
 
       const usage = s.usage || {};
-      document.getElementById("stat-saved").textContent = (usage.week_saved || 0).toLocaleString("tr-TR");
-      document.getElementById("stat-saved-wrap").title =
-        "Bugün " + (usage.today_saved || 0).toLocaleString("tr-TR") +
-        " · Toplam " + (usage.total_saved || 0).toLocaleString("tr-TR") + " tuş tasarrufu, " +
-        (usage.total_accepted || 0).toLocaleString("tr-TR") + " kabul edilen öneri";
+      const num = (n) => (n || 0).toLocaleString("tr-TR");
+      renderSavedLine(usage.week_saved || 0);
+      const more = ["Bugün " + num(usage.today_saved), "toplam " + num(usage.total_saved) + " tuş"];
+      if (m.suggestions_shown) more.push("100 öneriden " + Math.round(m.acceptance_rate_pct) + " tanesi kabul edildi");
+      setTextIfChanged(document.getElementById("saved-more"), usage.total_saved || m.suggestions_shown ? more.join(", ") : "Bir öneriyi kabul ettiğinde burada saymaya başlar.");
       const upd = s.update || {};
       const updLink = document.getElementById("update-link");
       setDisplayIfChanged(updLink, upd.latest_version ? "inline-flex" : "none");
       if (upd.latest_version) {
         updLink.href = upd.url;
-        setTextIfChanged(updLink, "Yeni sürüm: " + upd.latest_version);
+        setTextIfChanged(updLink, upd.latest_version + " sürümünü indir");
       }
-      setTextIfChanged(document.getElementById("app-version"), upd.current_version ? "TR Flow " + upd.current_version : "");
-      setTextIfChanged(document.getElementById("gemini-key-desc"), s.gemini_key_set
-        ? "Anahtar kayıtlı. Değiştirmek için yenisini yaz, silmek için boş kaydet."
-        : s.gemini_key_unreadable
-          ? "Kayıtlı anahtar çözülemedi. Yeniden yaz veya silmek için boş kaydet."
-          : "Gemini modu için kendi API anahtarın. Bilgisayarında şifreli saklanır.");
+      setTextIfChanged(document.getElementById("app-version"), upd.current_version ? "Sürüm " + upd.current_version + "." : "");
+      renderCloud(s);
       document.getElementById("sw-chain").checked = !!s.chain_suggestions;
-      document.getElementById("stat-latency").textContent = m.p50_latency_ms.toFixed(1) + " ms";
-      document.getElementById("stat-rate").textContent = Math.round(m.acceptance_rate_pct) + "%";
-      document.getElementById("stat-app").textContent = s.active_process
-        ? s.active_app_category + " · " + s.active_process
-        : s.active_app_category;
-
-      const engineLabel = s.semantic_mode_key === "off"
-        ? "Tier-1"
-        : (s.active_model_name || s.semantic_backend_label || "Yerel AI");
-
-      document.getElementById("btn-pause").textContent = s.paused ? "Devam Et" : "Duraklat";
-      document.getElementById("sidebar-dot").classList.toggle("paused", s.paused);
-      document.getElementById("sidebar-engine").textContent = engineLabel;
-      document.getElementById("sidebar-kbd").textContent = s.accept_badge;
+      const engine = s.active_model_name || "Tier-1";
+      const light = engine === "Tier-1";
+      const engineLabel = light ? "Hafif motor" : engine;
+      document.getElementById("btn-pause").textContent = s.paused ? "Devam et" : "Duraklat";
+      const engineName = document.getElementById("engine-name");
+      setTextIfChanged(engineName, s.paused ? "Duraklatıldı" : engineLabel + " çalışıyor");
+      engineName.title = "Şu an: " + (s.active_process ? s.active_process + ", " : "") + s.active_app_category;
+      renderModelsTitle(s.paused ? "duraklatıldı" : light ? "hafif motor" : engine, s.paused);
       document.getElementById("hero-kbd").textContent = s.accept_badge;
-      document.getElementById("flow-active-llm").textContent = engineLabel;
-      if (s.rag_status) {
-        document.getElementById("rag-status").textContent = s.rag_status;
-        document.getElementById("flow-active-rag").textContent = s.rag_status;
-      }
-
-      const chip = document.getElementById("hero-status-chip");
-      chip.classList.toggle("paused", s.paused);
-      chip.textContent = s.paused ? "Duraklatıldı" : "Aktif · " + engineLabel;
-
-      document.getElementById("chip-dock").classList.toggle("on", s.dock_visible);
-      document.getElementById("chip-deasciify").classList.toggle("on", s.deasciify_enabled);
-      document.getElementById("chip-ghost").classList.toggle("on", s.inline_ghost_enabled);
+      if (s.rag_status) setTextIfChanged(document.getElementById("rag-status"), s.rag_status + ".");
 
       document.getElementById("sw-dock").checked = s.dock_visible;
       document.getElementById("sw-deasciify").checked = s.deasciify_enabled;
       document.getElementById("sw-ghost").checked = s.inline_ghost_enabled;
       document.getElementById("sw-auto-rag").checked = s.auto_rag_enabled;
       document.getElementById("sw-startup").checked = !!s.launch_at_startup;
-      document.getElementById("btn-clear-auto").textContent = "Temizle (" + (s.auto_rag_count || 0) + ")";
+      if (rememberedCount !== s.auto_rag_count) {
+        const known = rememberedCount !== null;
+        rememberedCount = s.auto_rag_count;
+        if (known) refreshNotes();
+      }
+      renderExample(s, engineLabel);
 
       document.querySelectorAll("#seg-ai .seg-btn").forEach((b) => {
-        b.classList.toggle("active", b.dataset.ai === s.semantic_mode_key);
+        setPressed(b, b.dataset.ai === s.semantic_mode_key);
       });
       document.querySelectorAll("#seg-key .seg-btn").forEach((b) => {
-        b.classList.toggle("active", b.dataset.key === s.accept_key_id);
+        setPressed(b, b.dataset.key === s.accept_key_id);
       });
-      updateSegThumb("seg-ai");
-      updateSegThumb("seg-key");
 
       const slider = document.getElementById("settle-slider");
       if (document.activeElement !== slider) {
@@ -3379,34 +2190,7 @@
         document.getElementById("settle-val").textContent = s.settle_delay_ms;
       }
 
-      const timeline = document.getElementById("timeline");
-      const items = m.recent_completions || [];
-      document.getElementById("history-count").textContent = items.length + " kayıt";
-      if (items.length === 0) {
-        timeline.innerHTML =
-          '<div class="empty-state">Herhangi bir uygulamada tamamlama kabul ettiğinde burada temiz bir akış olarak görünür.<br />Soldaki deneme alanında hemen test edebilirsin.</div>';
-      } else {
-        timeline.innerHTML = "";
-        for (const item of items) {
-          const row = document.createElement("div");
-          row.className = "timeline-row";
-          const txt = document.createElement("span");
-          txt.className = "timeline-text";
-          txt.textContent = item.text;
-          const meta = document.createElement("div");
-          meta.className = "timeline-meta";
-          const tag = document.createElement("span");
-          tag.className = "tag-quiet";
-          tag.textContent = item.source;
-          const info = document.createElement("span");
-          info.textContent = item.app_category + " · +" + item.saved_chars;
-          meta.appendChild(tag);
-          meta.appendChild(info);
-          row.appendChild(txt);
-          row.appendChild(meta);
-          timeline.appendChild(row);
-        }
-      }
+      renderRecent(m.recent_completions || []);
       maybeOpenFirstRunScanner();
     }
 
@@ -3416,156 +2200,237 @@
       } catch (_) {}
     }
 
-    // ==================== NOTES ====================
-    function renderNotes(notes) {
-      document.getElementById("notes-count").textContent = String(notes.length);
+    // ==================== MEMORY ====================
+    // Everything TR Flow has stored about the user can be read here: notes, remembered sentences
+    // and the words and phrases of the style profile.
+    const WORDS_SHOWN = 400;
+    let memoryTab = "notes";
+    let allNotes = [];
+    let learned = null;
+
+    const fold = (text) => String(text).toLocaleLowerCase("tr");
+
+    function dayText(unix) {
+      if (!unix) return "";
+      const start = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+      const date = new Date(unix * 1000);
+      const days = Math.round((start(new Date()) - start(date)) / 86400000);
+      if (days === 0) return "bugün";
+      if (days === 1) return "dün";
+      const sameYear = date.getFullYear() === new Date().getFullYear();
+      return date.toLocaleDateString("tr-TR", { day: "numeric", month: "long", year: sameYear ? undefined : "numeric" });
+    }
+
+    async function deleteNote(id, row) {
+      try {
+        const r = await fetch("/api/notes/" + id, { method: "DELETE", headers: { "X-TRFlow-Token": SESSION_TOKEN } });
+        if (!r.ok) throw new Error(await r.text());
+        if (!calm.matches) {
+          await row.animate([{ opacity: 1 }, { opacity: 0, transform: "translateX(40px)" }], 200).finished;
+        }
+        await refreshNotes();
+      } catch (err) {
+        toast("Silinemedi: " + errorText(err));
+      }
+    }
+
+    function noteRow(n) {
+      const row = document.createElement("div");
+      row.className = "note";
+      const body = document.createElement("div");
+      // A title that only repeats the start of the note is not worth showing.
+      if (!n.auto_captured && !fold(n.content).startsWith(fold(n.title).replace(/…$/, ""))) {
+        const title = document.createElement("b");
+        title.textContent = plain(n.title);
+        body.appendChild(title);
+      }
+      const text = document.createElement("p");
+      text.textContent = n.content;
+      const meta = document.createElement("small");
+      meta.textContent = [n.category === "Genel" ? "" : n.category, dayText(n.created_at_unix)].filter(Boolean).join(", ");
+      body.append(text, meta);
+      const del = document.createElement("button");
+      del.className = "btn-danger-quiet";
+      del.textContent = n.auto_captured ? "Unut" : "Sil";
+      del.addEventListener("click", () => deleteNote(n.id, row));
+      row.append(body, del);
+      return row;
+    }
+
+    function emptyState(text) {
+      const el = document.createElement("div");
+      el.className = "empty-state";
+      el.textContent = text;
+      return el;
+    }
+
+    function wordBlock(title, items, query) {
+      const found = items.filter((w) => fold(w.text).includes(query));
+      if (!found.length) return [];
+      const head = document.createElement("h3");
+      head.textContent = title + " (" + found.length.toLocaleString("tr-TR") + ")";
+      const box = document.createElement("div");
+      box.className = "words";
+      for (const w of found.slice(0, WORDS_SHOWN)) {
+        const el = document.createElement("span");
+        el.textContent = w.text;
+        const count = document.createElement("small");
+        count.textContent = w.count;
+        el.title = w.count + " kez yazdın";
+        el.appendChild(count);
+        box.appendChild(el);
+      }
+      const nodes = [head, box];
+      if (found.length > WORDS_SHOWN) {
+        nodes.push(emptyState("En sık kullandığın " + WORDS_SHOWN + " tanesi görünüyor. Diğerleri için ara."));
+      }
+      return nodes;
+    }
+
+    function renderMemory() {
+      const manual = allNotes.filter((n) => !n.auto_captured);
+      const auto = allNotes.filter((n) => n.auto_captured);
+      setTextIfChanged(document.getElementById("notes-count"), String(manual.length));
+      setTextIfChanged(document.getElementById("auto-count"), String(auto.length));
+      document.querySelectorAll("#mem-tabs button").forEach((b) => setPressed(b, b.dataset.mem === memoryTab));
+      setDisplayIfChanged(document.getElementById("btn-clear-auto"), memoryTab === "auto" && auto.length ? "inline-flex" : "none");
+
       const list = document.getElementById("notes-list");
-      if (notes.length === 0) {
-        list.innerHTML = '<div class="empty-state">Henüz not eklenmedi. Soldan sık kullandığın kalıpları veya terimleri ekleyebilirsin.</div>';
+      const query = fold(document.getElementById("note-search").value.trim());
+      if (memoryTab === "words") {
+        if (!learned) {
+          list.replaceChildren(emptyState("Yükleniyor…"));
+          return;
+        }
+        const nodes = [
+          ...wordBlock("Kelimeler", learned.words, query),
+          ...wordBlock("Birlikte kullandıkların", learned.phrases, query)
+        ];
+        if (nodes.length && !query) nodes.push(emptyState("Hepsini unutturmak için Gizlilik bölümündeki “Yazma stilimi unut” düğmesini kullan."));
+        list.replaceChildren(...(nodes.length ? nodes : [emptyState(query
+          ? "Böyle bir kelime öğrenilmemiş."
+          : "Henüz öğrenilen kelime yok. Bir kelime üç ayrı oturumda geçince öğrenilir.")]));
         return;
       }
-      list.innerHTML = "";
-      for (const n of notes) {
-        const row = document.createElement("div");
-        row.className = "note-row";
-
-        const head = document.createElement("div");
-        head.className = "note-row-head";
-        const left = document.createElement("div");
-        left.style.display = "flex";
-        left.style.alignItems = "center";
-        left.style.gap = "7px";
-
-        const title = document.createElement("span");
-        title.className = "note-row-title";
-        title.textContent = n.title;
-        const cat = document.createElement("span");
-        cat.className = "tag-quiet";
-        cat.textContent = n.category;
-        left.appendChild(title);
-        left.appendChild(cat);
-
-        const del = document.createElement("button");
-        del.className = "btn-danger-quiet";
-        del.textContent = "Sil";
-        del.addEventListener("click", async () => {
-          try {
-            const r = await fetch("/api/notes/" + n.id, {
-              method: "DELETE",
-              headers: { "X-TRFlow-Token": SESSION_TOKEN }
-            });
-            if (!r.ok) throw new Error(await r.text());
-            toast("Not silindi");
-            refreshNotes();
-          } catch (err) {
-            toast("Not silinemedi: " + (err && err.message ? err.message : "Hata"));
-          }
-        });
-
-        head.appendChild(left);
-        head.appendChild(del);
-
-        const body = document.createElement("div");
-        body.className = "note-row-body";
-        body.textContent = n.content;
-
-        row.appendChild(head);
-        row.appendChild(body);
-        list.appendChild(row);
-      }
+      const source = memoryTab === "auto" ? auto : manual;
+      const found = source.filter((n) => fold(n.title + " " + n.content + " " + n.category).includes(query));
+      list.replaceChildren(...(found.length ? found.map(noteRow) : [emptyState(query
+        ? "Aradığın bulunamadı."
+        : memoryTab === "auto"
+          ? "Henüz hatırlanan cümle yok. Herhangi bir uygulamada cümleni bitirince burada görünür."
+          : "Henüz not yok. Sık kullandığın bir kalıbı ya da proje bilgisini yaz.")]));
     }
 
     async function refreshNotes() {
       try {
-        const q = document.getElementById("note-search").value.trim();
-        const data = await getJson(q ? "/api/notes?q=" + encodeURIComponent(q) : "/api/notes");
-        renderNotes(data.notes || []);
+        allNotes = (await getJson("/api/notes")).notes || [];
+        renderMemory();
       } catch (_) {}
     }
+
+    /** The style profile keeps counts per kind of app; the user sees one list. */
+    async function refreshLearned() {
+      try {
+        const r = await fetch("/api/data/export", { headers: { "X-TRFlow-Token": SESSION_TOKEN }, cache: "no-store" });
+        if (!r.ok) throw new Error(await r.text());
+        const profile = (await r.json()).stil_profili || {};
+        const merge = (rows, text) => {
+          const total = new Map();
+          for (const row of rows || []) total.set(text(row), (total.get(text(row)) || 0) + row.count);
+          return Array.from(total, ([t, count]) => ({ text: t, count })).sort((a, b) => b.count - a.count || a.text.localeCompare(b.text, "tr"));
+        };
+        learned = {
+          words: merge(profile.unigrams, (x) => x.word),
+          phrases: merge([...(profile.bigrams || []), ...(profile.trigrams || [])],
+            (x) => [x.prev2, x.prev1 || x.prev, x.word].filter(Boolean).join(" "))
+        };
+      } catch (err) {
+        learned = { words: [], phrases: [] };
+        toast("Öğrenilen kelimeler okunamadı: " + errorText(err));
+      }
+      renderMemory();
+    }
+
+    function refreshMemory() {
+      refreshNotes();
+      if (memoryTab === "words") refreshLearned();
+    }
+
+    function openMemory(tab) {
+      memoryTab = tab;
+      renderMemory();
+      if (tab === "words") refreshLearned();
+    }
+
+    document.querySelectorAll("#mem-tabs button").forEach((b) => {
+      b.addEventListener("click", () => openMemory(b.dataset.mem));
+    });
+    document.getElementById("btn-see-memory").addEventListener("click", () => {
+      memoryTab = "auto";
+      switchTab("notes");
+    });
 
     // ==================== EVENT BINDINGS ====================
     document.getElementById("btn-pause").addEventListener("click", () => {
       if (!state) return;
       patchSettings({ paused: !state.paused }, !state.paused ? "Duraklatıldı" : "Devam ediyor");
     });
-    document.getElementById("chip-dock").addEventListener("click", () => {
-      if (!state) return;
-      patchSettings({ dock_visible: !state.dock_visible }, !state.dock_visible ? "Yüzen kapsül açıldı" : "Yüzen kapsül gizlendi");
-    });
-    document.getElementById("chip-deasciify").addEventListener("click", () => {
-      if (!state) return;
-      patchSettings({ deasciify_enabled: !state.deasciify_enabled }, !state.deasciify_enabled ? "Deasciifier açıldı" : "Deasciifier kapatıldı");
-    });
-    document.getElementById("chip-ghost").addEventListener("click", () => {
-      if (!state) return;
-      patchSettings({ inline_ghost_enabled: !state.inline_ghost_enabled }, !state.inline_ghost_enabled ? "Hayalet metin açıldı" : "Hayalet metin kapatıldı");
-    });
-
     document.getElementById("sw-dock").addEventListener("change", (e) => patchSettings({ dock_visible: e.target.checked }));
     document.getElementById("sw-deasciify").addEventListener("change", (e) => patchSettings({ deasciify_enabled: e.target.checked }));
     document.getElementById("sw-ghost").addEventListener("change", (e) => patchSettings({ inline_ghost_enabled: e.target.checked }));
     document.getElementById("sw-chain").addEventListener("change", (e) => patchSettings({ chain_suggestions: e.target.checked }));
-    document.getElementById("btn-gemini-key").addEventListener("click", async () => {
-      const input = document.getElementById("gemini-key");
-      const key = input.value.trim();
-      if (!key && !(state && (state.gemini_key_set || state.gemini_key_unreadable))) {
-        toast("Önce anahtarını yaz");
-        return;
-      }
-      if (!key && !confirm("Kayıtlı Gemini anahtarı silinsin mi?")) return;
-      try {
-        await postJson("/api/gemini-key", { key });
-        input.value = "";
-        toast(key ? "Gemini anahtarı kaydedildi" : "Gemini anahtarı silindi");
-        setTimeout(refreshState, 80);
-      } catch (err) {
-        toast("Anahtar kaydedilemedi: " + errorText(err));
-      }
-    });
     document.getElementById("sw-auto-rag").addEventListener("change", (e) => {
-      patchSettings({ auto_rag_enabled: e.target.checked }, e.target.checked ? "Otomatik RAG açıldı" : "Otomatik RAG kapatıldı");
+      patchSettings({ auto_rag_enabled: e.target.checked }, e.target.checked ? "Cümlelerin hatırlanacak" : "Yeni cümleler hatırlanmayacak");
     });
     document.getElementById("sw-startup").addEventListener("change", (e) => {
       patchSettings({ launch_at_startup: e.target.checked }, e.target.checked ? "Windows ile başlatma açıldı" : "Otomatik başlatma kapatıldı");
     });
 
     document.getElementById("btn-clear-auto").addEventListener("click", async () => {
+      if (!confirm("Hatırlanan cümleler silinsin mi? Kendi notların kalır.")) return;
       await postJson("/api/notes/clear-auto", {});
-      toast("Otomatik yakalanan hafıza temizlendi");
+      toast("Hatırlanan cümleler silindi");
       refreshNotes();
       setTimeout(refreshState, 80);
     });
 
     document.querySelectorAll("#seg-ai .seg-btn").forEach((b) => {
-      b.addEventListener("click", () => patchSettings({ semantic_mode: b.dataset.ai }, "Motor güncellendi"));
+      b.addEventListener("click", () => patchSettings({ semantic_mode: b.dataset.ai }, "Tahmin motoru değişti"));
     });
     document.querySelectorAll("#seg-key .seg-btn").forEach((b) => {
-      b.addEventListener("click", () => patchSettings({ accept_key: b.dataset.key }, "Kısayol güncellendi"));
+      b.addEventListener("click", () => patchSettings({ accept_key: b.dataset.key }, "Kabul tuşu değişti"));
     });
 
     document.getElementById("settle-slider").addEventListener("input", (e) => {
       document.getElementById("settle-val").textContent = e.target.value;
     });
     document.getElementById("settle-slider").addEventListener("change", (e) => {
-      patchSettings({ settle_delay_ms: Number(e.target.value) }, "Yerleşme gecikmesi " + e.target.value + " ms");
+      patchSettings({ settle_delay_ms: Number(e.target.value) }, "Kabul gecikmesi " + e.target.value + " ms");
     });
 
     document.getElementById("btn-add-note").addEventListener("click", async () => {
-      const title = document.getElementById("note-title").value.trim();
-      const category = document.getElementById("note-category").value;
-      const content = document.getElementById("note-content").value.trim();
-      if (!title || !content) {
-        toast("Başlık ve içerik boş olamaz");
+      const input = document.getElementById("note-content");
+      const content = input.value.trim();
+      if (!content) {
+        input.focus();
         return;
       }
-      await postJson("/api/notes", { title, category, content });
-      document.getElementById("note-title").value = "";
-      document.getElementById("note-content").value = "";
-      toast("Not kaydedildi");
-      refreshNotes();
+      const words = content.split(/\s+/);
+      const title = words.slice(0, 6).join(" ").slice(0, 80) + (words.length > 6 ? "…" : "");
+      try {
+        await postJson("/api/notes", { title, category: "Genel", content });
+        input.value = "";
+        document.getElementById("note-search").value = "";
+        memoryTab = "notes";
+        await refreshNotes();
+        const text = document.querySelector("#notes-list .note p");
+        if (text) text.innerHTML = '<span class="m go">' + text.innerHTML + "</span>";
+      } catch (err) {
+        toast("Not kaydedilemedi: " + errorText(err));
+      }
     });
 
-    document.getElementById("note-search").addEventListener("input", refreshNotes);
+    document.getElementById("note-search").addEventListener("input", renderMemory);
 
     document.getElementById("btn-export").addEventListener("click", async () => {
       const r = await fetch("/api/data/export", { headers: { "X-TRFlow-Token": SESSION_TOKEN } });
@@ -3585,34 +2450,44 @@
     });
 
     document.getElementById("btn-reset").addEventListener("click", async () => {
-      if (!confirm("Öğrenilmiş tüm stil verileri silinecek. Devam edilsin mi?")) return;
+      if (!confirm("Öğrenilen yazma stilin silinsin mi? Bu işlem geri alınamaz.")) return;
       await postJson("/api/profile/reset", {});
-      toast("Stil profili sıfırlandı");
+      toast("Yazma stili sıfırlandı");
       setTimeout(refreshState, 80);
     });
 
     document.getElementById("btn-reset-all").addEventListener("click", async () => {
-      if (!confirm("Stil profilin, tüm notların, yakalanan cümleler, istatistikler ve Gemini anahtarın kalıcı olarak silinecek. Bu işlem geri alınamaz. Devam edilsin mi?")) return;
+      if (!confirm("Stil profilin, tüm notların, yakalanan cümleler, istatistikler ve API anahtarların kalıcı olarak silinecek. Bu işlem geri alınamaz. Devam edilsin mi?")) return;
       try {
         await postJson("/api/data/reset", {});
         toast("Tüm kişisel verilerin silindi");
       } catch (err) {
         toast("Bazı veriler silinemedi: " + errorText(err));
       }
+      learned = null;
       refreshNotes();
       setTimeout(refreshState, 80);
     });
 
+    // Open with a live suggestion instead of an empty page.
+    sandbox.value = "Çok teşekkür ";
+    sandbox.setSelectionRange(sandbox.value.length, sandbox.value.length);
+    applyMarker(currentTab);
+    setPage(currentTab);
+    moveNavMark(null);
+    document.fonts.ready.then(() => moveNavMark(null));
+    renderSandboxMirror();
+    requestSandboxPreview();
+
+    loadCloudServices().catch(() => {});
     refreshState();
     refreshNotes();
     refreshModels();
     setInterval(refreshState, 1000);
     setInterval(() => {
-      const modelsActive = document.getElementById("tab-models").classList.contains("active");
-      const notesActive = document.getElementById("tab-notes").classList.contains("active");
       const anyDownloading = modelsSnap && ((modelsSnap.models || []).some((m) => m.downloading || m.pending_restart)
         || (modelsSnap.runtime && modelsSnap.runtime.installing));
-      if (modelsActive || notesActive || anyDownloading) {
+      if (currentTab === "models" || anyDownloading) {
         refreshModels();
       }
     }, 650);

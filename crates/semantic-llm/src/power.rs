@@ -21,7 +21,7 @@ pub enum SemanticMode {
     On = 1,
     /// Explicitly disabled (Tier-1 statistical/morphological engine only).
     Off = 2,
-    /// Cloud Gemini Interactions v1 API (enabled on both AC and battery power with zero GPU load).
+    /// The user's own cloud API, whichever service it is (enabled on both AC and battery power with zero GPU load).
     Gemini = 3,
 }
 
@@ -55,7 +55,7 @@ impl SemanticMode {
             Self::Auto => "Otomatik (AC Güç)",
             Self::On => "Açık",
             Self::Off => "Kapalı",
-            Self::Gemini => "Gemini API",
+            Self::Gemini => "Bulut API",
         }
     }
 }
@@ -174,6 +174,6 @@ mod tests {
         assert!(!SemanticMode::Off.is_permitted_on_power(probe.is_on_ac_power()));
 
         assert_eq!(SemanticMode::from_u8(3), SemanticMode::Gemini);
-        assert_eq!(SemanticMode::Gemini.display_name_tr(), "Gemini API");
+        assert_eq!(SemanticMode::Gemini.display_name_tr(), "Bulut API");
     }
 }

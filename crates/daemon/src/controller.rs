@@ -20,7 +20,7 @@ use core_types::{
 };
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use semantic_llm::{
-    build_prompt_context, GeminiSemanticProvider, KumruSemanticProvider, PowerProbe,
+    build_prompt_context, CloudSemanticProvider, KumruSemanticProvider, PowerProbe,
     SemanticBackend, SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
@@ -410,7 +410,7 @@ where
     /// caching and power/mode gating.
     pub fn with_semantic_backend(mut self, backend: Arc<SemanticBackend>) -> Self {
         self.config.semantic_mode = backend.mode();
-        if matches!(backend.as_ref(), SemanticBackend::Gemini(_))
+        if matches!(backend.as_ref(), SemanticBackend::Cloud(_))
             && self.config.semantic_pause_delay_ms == crate::config::DEFAULT_SEMANTIC_PAUSE_DELAY_MS
         {
             self.config.semantic_pause_delay_ms = crate::config::DEFAULT_GEMINI_PAUSE_DELAY_MS;
@@ -427,10 +427,10 @@ where
         self.with_semantic_backend(Arc::new(SemanticBackend::Kumru(kumru)))
     }
 
-    /// Attaches a Phase-2 [`GeminiSemanticProvider`] (Gemini Interactions v1 REST API) with
+    /// Attaches a Phase-2 [`CloudSemanticProvider`] (Gemini Interactions v1 REST API) with
     /// shortlist caching and zero local GPU load.
-    pub fn with_gemini_provider(self, gemini: Arc<GeminiSemanticProvider>) -> Self {
-        self.with_semantic_backend(Arc::new(SemanticBackend::Gemini(gemini)))
+    pub fn with_cloud_provider(self, gemini: Arc<CloudSemanticProvider>) -> Self {
+        self.with_semantic_backend(Arc::new(SemanticBackend::Cloud(gemini)))
     }
 
     /// Attaches an optional Phase-2 `SemanticProvider` (defaults to [`NoOpSemanticProvider`]).
@@ -461,10 +461,10 @@ where
         }
     }
 
-    /// Returns a reference to the attached [`GeminiSemanticProvider`], if any.
-    pub fn gemini_provider(&self) -> Option<&Arc<GeminiSemanticProvider>> {
+    /// Returns a reference to the attached [`CloudSemanticProvider`], if any.
+    pub fn cloud_provider(&self) -> Option<&Arc<CloudSemanticProvider>> {
         match self.semantic_backend.as_deref() {
-            Some(SemanticBackend::Gemini(g)) => Some(g),
+            Some(SemanticBackend::Cloud(g)) => Some(g),
             _ => None,
         }
     }
@@ -1055,7 +1055,7 @@ where
         if ch == ' ' {
             // Instant Tier-1 path first (<3 ms).
             let out = self.update_suggestion(timestamp_ms)?;
-            if self.is_gemini_backend() {
+            if self.is_cloud_backend() {
                 // Cloud Gemini: do not fire immediately on every space while the user is typing
                 // fast; arm the typing-pause trigger (350 ms default) instead.
                 self.cancel_pending_semantic_requests();
@@ -1073,10 +1073,10 @@ where
     }
 
     #[inline]
-    fn is_gemini_backend(&self) -> bool {
+    fn is_cloud_backend(&self) -> bool {
         matches!(
             self.semantic_backend.as_deref(),
-            Some(SemanticBackend::Gemini(_))
+            Some(SemanticBackend::Cloud(_))
         ) || self.semantic_mode() == SemanticMode::Gemini
     }
 
@@ -1595,7 +1595,7 @@ where
 
         let real = std::mem::replace(&mut self.input_state, spaced);
         let best = self.select_best_suggestion();
-        if !self.is_gemini_backend() {
+        if !self.is_cloud_backend() {
             self.dispatch_semantic_request();
         }
         let spaced = std::mem::replace(&mut self.input_state, real);

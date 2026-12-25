@@ -1,12 +1,14 @@
 //! Phase-2 semantic autocomplete layer supporting both:
 //! - Local out-of-process Kumru-2B (`llama-server.exe`) via [`KumruSemanticProvider`]
-//! - Cloud Gemini Interactions v1 REST API via [`GeminiSemanticProvider`]
+//! - Cloud Gemini Interactions v1 REST API via [`CloudSemanticProvider`]
 //!
 //! Both providers expose the same non-blocking worker-thread async API and are unified behind
 //! [`SemanticBackend`] so `DaemonController` works seamlessly with either backend.
 
+mod child_guard;
 pub mod client;
 pub mod embedding;
+pub mod cloud;
 pub mod gemini;
 pub mod power;
 pub mod provider;
@@ -27,10 +29,11 @@ pub use embedding::{
     TurkishRagEngine, DEFAULT_BILGE_MINI_IQ4_MODEL_PATH, DEFAULT_BILGE_MINI_Q4_MODEL_PATH,
     DEFAULT_EMBEDDING_MODEL_PATH, DEFAULT_RAG_MIN_SIMILARITY, DEFAULT_RAG_QUERY_TIMEOUT_MS,
 };
+pub use cloud::{cloud_service, CloudApi, CloudService, CLOUD_SERVICES, CUSTOM_SERVICE_ID};
 pub use gemini::{
     build_gemini_input, extract_gemini_candidates, extract_gemini_response_text,
-    sanitize_gemini_completion, GeminiConfig, GeminiGenerationConfig, GeminiInteractionRequest,
-    GeminiSemanticProvider, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
+    sanitize_gemini_completion, CloudConfig, GeminiGenerationConfig, GeminiInteractionRequest,
+    CloudSemanticProvider, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MAX_OUTPUT_TOKENS,
     DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS, DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT_MS,
     GEMINI_SYSTEM_INSTRUCTION,
 };
@@ -50,11 +53,11 @@ pub use server::{
 };
 
 /// Unified Phase-2 semantic autocomplete backend wrapping either local [`KumruSemanticProvider`]
-/// or cloud [`GeminiSemanticProvider`].
+/// or cloud [`CloudSemanticProvider`].
 #[derive(Clone)]
 pub enum SemanticBackend {
     Kumru(Arc<KumruSemanticProvider>),
-    Gemini(Arc<GeminiSemanticProvider>),
+    Cloud(Arc<CloudSemanticProvider>),
 }
 
 impl SemanticBackend {
@@ -63,7 +66,7 @@ impl SemanticBackend {
     pub const fn backend_label_tr(&self) -> &'static str {
         match self {
             Self::Kumru(_) => "Kumru",
-            Self::Gemini(_) => "Gemini",
+            Self::Cloud(_) => "Bulut",
         }
     }
 
@@ -72,7 +75,7 @@ impl SemanticBackend {
     pub fn mode(&self) -> SemanticMode {
         match self {
             Self::Kumru(k) => k.mode(),
-            Self::Gemini(g) => g.mode(),
+            Self::Cloud(g) => g.mode(),
         }
     }
 
@@ -80,7 +83,7 @@ impl SemanticBackend {
     pub fn set_mode(&self, mode: SemanticMode) {
         match self {
             Self::Kumru(k) => k.set_mode(mode),
-            Self::Gemini(g) => g.set_mode(mode),
+            Self::Cloud(g) => g.set_mode(mode),
         }
     }
 
@@ -88,7 +91,7 @@ impl SemanticBackend {
     pub fn toggle_enabled(&self) -> bool {
         match self {
             Self::Kumru(k) => k.toggle_enabled(),
-            Self::Gemini(g) => g.toggle_enabled(),
+            Self::Cloud(g) => g.toggle_enabled(),
         }
     }
 
@@ -97,7 +100,7 @@ impl SemanticBackend {
     pub fn is_power_permitted(&self) -> bool {
         match self {
             Self::Kumru(k) => k.is_power_permitted(),
-            Self::Gemini(g) => g.is_power_permitted(),
+            Self::Cloud(g) => g.is_power_permitted(),
         }
     }
 
@@ -106,7 +109,7 @@ impl SemanticBackend {
     pub fn is_healthy(&self) -> bool {
         match self {
             Self::Kumru(k) => k.is_healthy(),
-            Self::Gemini(g) => g.is_healthy(),
+            Self::Cloud(g) => g.is_healthy(),
         }
     }
 
@@ -115,7 +118,7 @@ impl SemanticBackend {
     pub fn is_active(&self) -> bool {
         match self {
             Self::Kumru(k) => k.is_active(),
-            Self::Gemini(g) => g.is_active(),
+            Self::Cloud(g) => g.is_active(),
         }
     }
 
@@ -123,7 +126,7 @@ impl SemanticBackend {
     pub fn cancel_pending(&self) -> u64 {
         match self {
             Self::Kumru(k) => k.cancel_pending(),
-            Self::Gemini(g) => g.cancel_pending(),
+            Self::Cloud(g) => g.cancel_pending(),
         }
     }
 
@@ -131,7 +134,7 @@ impl SemanticBackend {
     pub fn clear_shortlist_cache(&self) {
         match self {
             Self::Kumru(k) => k.clear_shortlist_cache(),
-            Self::Gemini(g) => g.clear_shortlist_cache(),
+            Self::Cloud(g) => g.clear_shortlist_cache(),
         }
     }
 
@@ -139,7 +142,7 @@ impl SemanticBackend {
     pub fn suggest_from_cached_shortlist(&self, state: &InputState) -> Option<Suggestion> {
         match self {
             Self::Kumru(k) => k.suggest_from_cached_shortlist(state),
-            Self::Gemini(g) => g.suggest_from_cached_shortlist(state),
+            Self::Cloud(g) => g.suggest_from_cached_shortlist(state),
         }
     }
 
@@ -147,7 +150,7 @@ impl SemanticBackend {
     pub fn request_prediction(&self, state: &InputState) -> Option<u64> {
         match self {
             Self::Kumru(k) => k.request_prediction(state),
-            Self::Gemini(g) => g.request_prediction(state),
+            Self::Cloud(g) => g.request_prediction(state),
         }
     }
 
@@ -159,7 +162,7 @@ impl SemanticBackend {
     ) -> Option<u64> {
         match self {
             Self::Kumru(k) => k.request_prediction(state),
-            Self::Gemini(g) => g.request_prediction_for_app(state, app),
+            Self::Cloud(g) => g.request_prediction_for_app(state, app),
         }
     }
 
@@ -170,7 +173,7 @@ impl SemanticBackend {
     ) -> Option<SemanticPredictionResult> {
         match self {
             Self::Kumru(k) => k.poll_latest_result(current_state),
-            Self::Gemini(g) => g.poll_latest_result(current_state),
+            Self::Cloud(g) => g.poll_latest_result(current_state),
         }
     }
 
@@ -178,7 +181,7 @@ impl SemanticBackend {
     pub fn predict_sync(&self, state: &InputState) -> Option<SemanticPredictionResult> {
         match self {
             Self::Kumru(k) => k.predict_sync(state),
-            Self::Gemini(g) => g.predict_sync(state),
+            Self::Cloud(g) => g.predict_sync(state),
         }
     }
 
@@ -186,7 +189,7 @@ impl SemanticBackend {
     pub fn shutdown(&self) {
         match self {
             Self::Kumru(k) => k.shutdown(),
-            Self::Gemini(g) => g.shutdown(),
+            Self::Cloud(g) => g.shutdown(),
         }
     }
 }
@@ -200,7 +203,7 @@ impl SemanticProvider for SemanticBackend {
     ) -> SemanticFuture<'a> {
         match self {
             Self::Kumru(k) => k.suggest_async(state, app, deasciify_enabled),
-            Self::Gemini(g) => g.suggest_async(state, app, deasciify_enabled),
+            Self::Cloud(g) => g.suggest_async(state, app, deasciify_enabled),
         }
     }
 }

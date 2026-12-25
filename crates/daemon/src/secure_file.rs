@@ -106,25 +106,25 @@ pub fn remove(path: &Path) -> Result<(), String> {
     }
 }
 
-fn gemini_key_path() -> PathBuf {
-    crate::settings::app_data_dir().join("gemini_key.dat")
+fn api_key_path(service: &str) -> PathBuf {
+    crate::settings::app_data_dir().join(format!("{service}_key.dat"))
 }
 
-/// Loads the saved Gemini API key, if any.
+/// Loads the saved API key of a cloud service, if any.
 #[must_use]
-pub fn load_gemini_key() -> Option<String> {
-    load_key_from(&gemini_key_path())
+pub fn load_api_key(service: &str) -> Option<String> {
+    load_key_from(&api_key_path(service))
 }
 
 /// Returns `true` if a key file exists but holds no usable key (e.g. after a Windows password reset).
 #[must_use]
-pub fn gemini_key_unreadable() -> bool {
-    key_unreadable(&gemini_key_path())
+pub fn api_key_unreadable(service: &str) -> bool {
+    key_unreadable(&api_key_path(service))
 }
 
-/// Saves the Gemini API key encrypted; an empty key deletes the saved one.
-pub fn save_gemini_key(key: &str) -> Result<(), String> {
-    save_key_to(&gemini_key_path(), key)
+/// Saves the API key of a cloud service encrypted; an empty key deletes the saved one.
+pub fn save_api_key(service: &str, key: &str) -> Result<(), String> {
+    save_key_to(&api_key_path(service), key)
 }
 
 fn key_unreadable(path: &Path) -> bool {
@@ -133,7 +133,7 @@ fn key_unreadable(path: &Path) -> bool {
 
 fn load_key_from(path: &Path) -> Option<String> {
     read_key(path).unwrap_or_else(|err| {
-        warn!(error = %err, "Saved Gemini key cannot be read; it has to be entered again");
+        warn!(error = %err, "Saved API key cannot be read; it has to be entered again");
         None
     })
 }
@@ -157,7 +157,7 @@ fn save_key_to(path: &Path, key: &str) -> Result<(), String> {
     if key.is_empty() {
         return remove(path);
     }
-    if key.len() > 256 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+    if key.len() > 512 || !key.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("API anahtarı geçersiz karakter içeriyor".to_string());
     }
     write_encrypted(path, key.as_bytes())
@@ -213,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_key_is_validated_saved_and_cleared() {
+    fn api_key_is_validated_saved_and_cleared() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("k.dat");
         assert!(save_key_to(&p, "bad\r\nHeader: x").is_err());

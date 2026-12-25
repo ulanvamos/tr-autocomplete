@@ -85,47 +85,40 @@ pub struct ThemeColors {
 }
 
 impl ThemeColors {
-    /// Warm editorial light theme palette (Wispr Flow alabaster) with WCAG AA contrast.
+    /// Light palette: ink on paper with a marker-green key, WCAG AA contrast.
     #[must_use]
     pub const fn light() -> Self {
         Self {
             is_dark: false,
-            // Warm slate ghost gray (#6B6A65 @ 88% alpha) -> ~4.4:1 contrast over #FFFFFF.
-            ghost_text: ColorRgba::from_u8(107, 106, 101, 224),
-            // Translucent warm alabaster pill (#FAF9F6 @ 96% alpha).
-            pill_background: ColorRgba::from_u8(250, 249, 246, 245),
-            // Crisp warm hairline border (#D8D6CE @ 92% alpha).
-            pill_border: ColorRgba::from_u8(216, 214, 206, 235),
-            // Deep obsidian editorial ink (#171716).
-            pill_text: ColorRgba::from_u8(23, 23, 22, 255),
-            // Tactile warm keycap surface (#EEEDE8).
-            tab_badge_background: ColorRgba::from_u8(238, 237, 232, 255),
-            // Keycap rim (#CFCDC4).
-            tab_badge_border: ColorRgba::from_u8(207, 205, 196, 255),
-            // Keycap label (#52514D).
-            tab_badge_text: ColorRgba::from_u8(82, 81, 77, 255),
+            // Diluted ink (#64716A @ 88% alpha).
+            ghost_text: ColorRgba::from_u8(100, 113, 106, 224),
+            // White paper.
+            pill_background: ColorRgba::from_u8(255, 255, 255, 247),
+            pill_border: ColorRgba::from_u8(23, 33, 27, 255),
+            // Full-strength ink (#17211B).
+            pill_text: ColorRgba::from_u8(23, 33, 27, 255),
+            // Keycap.
+            tab_badge_background: ColorRgba::from_u8(185, 238, 31, 255),
+            tab_badge_border: ColorRgba::from_u8(23, 33, 27, 255),
+            tab_badge_text: ColorRgba::from_u8(23, 33, 27, 255),
         }
     }
 
-    /// Sleek matte obsidian dark theme palette (Wispr Flow dark) with WCAG AA contrast.
+    /// Dark palette: paper on ink with a marker-green key, WCAG AA contrast.
     #[must_use]
     pub const fn dark() -> Self {
         Self {
             is_dark: true,
-            // Warm silver-gray ghost text (#A8A7A0 @ 88% alpha) -> ~6.3:1 contrast over #1E1E1E.
-            ghost_text: ColorRgba::from_u8(168, 167, 160, 224),
-            // Translucent matte obsidian pill (#171716 @ 95% alpha).
-            pill_background: ColorRgba::from_u8(23, 23, 22, 242),
-            // Crisp specular dark rim (#42423E @ 92% alpha).
-            pill_border: ColorRgba::from_u8(66, 66, 62, 235),
-            // Warm porcelain ink (#F5F4F0).
-            pill_text: ColorRgba::from_u8(245, 244, 240, 255),
-            // Elevated obsidian keycap chip (#2A2A28).
-            tab_badge_background: ColorRgba::from_u8(42, 42, 40, 255),
-            // Subtle keycap rim (#4D4D48).
-            tab_badge_border: ColorRgba::from_u8(77, 77, 72, 255),
-            // Crisp keycap label (#D6D5CE).
-            tab_badge_text: ColorRgba::from_u8(214, 213, 206, 255),
+            // Diluted paper (#A8B4AA @ 88% alpha).
+            ghost_text: ColorRgba::from_u8(168, 180, 170, 224),
+            // Ink (#17211B).
+            pill_background: ColorRgba::from_u8(23, 33, 27, 247),
+            pill_border: ColorRgba::from_u8(84, 98, 88, 255),
+            pill_text: ColorRgba::from_u8(241, 246, 238, 255),
+            // Keycap.
+            tab_badge_background: ColorRgba::from_u8(185, 238, 31, 255),
+            tab_badge_border: ColorRgba::from_u8(185, 238, 31, 255),
+            tab_badge_text: ColorRgba::from_u8(23, 33, 27, 255),
         }
     }
 

@@ -14,8 +14,9 @@ use overlay_ui::{
     app_category_short_tr, Direct2DOverlayRenderer, DockState, FloatingDockWindow,
 };
 use semantic_llm::{
+    cloud_service, CloudService, CLOUD_SERVICES, CUSTOM_SERVICE_ID,
     delete_vector_cache, resolve_default_embedding_model_path, resolve_default_kumru_model_path, EmbeddingServerConfig,
-    GeminiConfig, GeminiSemanticProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
+    CloudConfig, CloudSemanticProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
     RagDocument, SemanticMode, TurkishRagEngine, DEFAULT_BATTERY_HARD_TIMEOUT_MS,
     DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH, DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS,
     DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_TIMEOUT_MS, DEFAULT_KUMRU_MINI_MODEL_PATH,
@@ -32,13 +33,13 @@ use crate::config::{
 };
 use crate::controller::{ActionOutcome, DaemonController};
 use crate::dashboard::{
-    DashboardCommand, DashboardServer, DashboardStateSnapshot, PreviewResponse,
+    CloudStatus, DashboardCommand, DashboardServer, DashboardStateSnapshot, PreviewResponse,
 };
 use crate::metrics::SessionMetrics;
 use crate::models::ModelManager;
 use crate::notes::PersonalNotesStore;
 use crate::runtime::runtime_uses_gpu;
-use crate::secure_file::{gemini_key_unreadable, load_gemini_key, save_gemini_key};
+use crate::secure_file::{api_key_unreadable, load_api_key, save_api_key};
 use crate::settings::{
     app_data_dir, clear_active_dashboard_url, friendly_model_label, is_windows_autostart_enabled,
     resolve_app_path, resolve_llm_dir, set_windows_autostart,
@@ -63,22 +64,7 @@ const MODEL_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 struct SnapshotExtras {
     usage: UsageSummary,
     update: UpdateStatus,
-    gemini_key: GeminiKeyStatus,
-}
-
-#[derive(Clone, Copy)]
-struct GeminiKeyStatus {
-    set: bool,
-    unreadable: bool,
-}
-
-impl GeminiKeyStatus {
-    fn check(args: &CliArgs) -> Self {
-        Self {
-            set: resolve_gemini_api_key(args).is_some(),
-            unreadable: gemini_key_unreadable(),
-        }
-    }
+    cloud: CloudStatus,
 }
 
 /// CLI value selector for the suggestion accept shortcut (`--accept-key`).
@@ -358,19 +344,118 @@ fn resolve_best_embedding_model(args: &CliArgs, settings: &UserSettings) -> Path
     resolve_default_embedding_model_path()
 }
 
-fn resolve_gemini_api_key(args: &CliArgs) -> Option<String> {
-    args.gemini_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            std::env::var("GEMINI_API_KEY")
-                .ok()
-                .map(|k| k.trim().to_string())
-                .filter(|k| !k.is_empty())
-        })
-        .or_else(load_gemini_key)
+/// Key for a cloud service. The command line and `GEMINI_API_KEY` only apply to Gemini.
+fn resolve_api_key(args: &CliArgs, service: &str) -> Option<String> {
+    let given = || {
+        args.gemini_api_key
+            .clone()
+            .filter(|k| !k.trim().is_empty())
+            .or_else(|| std::env::var("GEMINI_API_KEY").ok())
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+    };
+    if service == "gemini" {
+        given().or_else(|| load_api_key(service))
+    } else {
+        load_api_key(service)
+    }
+}
+
+/// The cloud service chosen in the settings.
+struct CloudChoice {
+    service: &'static CloudService,
+    model: String,
+    custom_url: String,
+    key: Option<String>,
+}
+
+impl CloudChoice {
+    fn from_settings(args: &CliArgs, settings: &UserSettings) -> Self {
+        let service = cloud_service(&settings.cloud_service).unwrap_or(&CLOUD_SERVICES[0]);
+        let model = settings.cloud_models.get(service.id).cloned().unwrap_or_else(|| {
+            if service.id == "gemini" {
+                args.gemini_model.clone()
+            } else {
+                service.default_model.to_string()
+            }
+        });
+        Self {
+            service,
+            model,
+            custom_url: settings.cloud_custom_url.clone(),
+            key: resolve_api_key(args, service.id),
+        }
+    }
+
+    /// A server on this computer may need no key; every other service does.
+    fn is_ready(&self) -> bool {
+        let keyless = self.service.id == CUSTOM_SERVICE_ID
+            && self.service.completion_url(&self.custom_url).starts_with("http://");
+        !self.model.is_empty()
+            && (self.key.is_some() || keyless)
+            && self.service.check_url(&self.custom_url).is_ok()
+    }
+
+    /// Name shown for the running engine.
+    fn label(&self) -> String {
+        if self.service.id == CUSTOM_SERVICE_ID {
+            self.model.clone()
+        } else {
+            self.service.name.to_string()
+        }
+    }
+
+    fn status(&self) -> CloudStatus {
+        CloudStatus {
+            service: self.service.id.to_string(),
+            model: self.model.clone(),
+            custom_url: self.custom_url.clone(),
+            key_set: self.key.is_some(),
+            key_unreadable: api_key_unreadable(self.service.id),
+            ready: self.is_ready(),
+        }
+    }
+
+    /// Returns `None` if a key, model or address is missing.
+    fn provider(&self, args: &CliArgs) -> Option<Arc<CloudSemanticProvider>> {
+        if !self.is_ready() {
+            return None;
+        }
+        let timeout_ms = args.semantic_timeout_ms.unwrap_or(DEFAULT_GEMINI_TIMEOUT_MS);
+        Some(Arc::new(CloudSemanticProvider::new(CloudConfig {
+            api: self.service.api,
+            api_key: self.key.clone().unwrap_or_default(),
+            model: self.model.clone(),
+            base_url: self.service.completion_url(&self.custom_url),
+            timeout: Duration::from_millis(timeout_ms),
+            min_request_interval: Duration::from_millis(args.gemini_min_interval_ms),
+            ..CloudConfig::default()
+        })))
+    }
+}
+
+/// Applies a dashboard change to the cloud settings; nothing is changed if it is invalid.
+fn update_cloud_settings(
+    settings: &mut UserSettings,
+    service: &str,
+    model: Option<String>,
+    custom_url: Option<String>,
+) -> Result<&'static CloudService, String> {
+    let service = cloud_service(service).ok_or("Bilinmeyen servis")?;
+    if let Some(url) = custom_url {
+        let url = url.trim().to_string();
+        if let Some(custom) = cloud_service(CUSTOM_SERVICE_ID).filter(|_| !url.is_empty()) {
+            custom.check_url(&url)?;
+        }
+        settings.cloud_custom_url = url;
+    }
+    if let Some(model) = model {
+        settings
+            .cloud_models
+            .insert(service.id.to_string(), model.trim().to_string());
+    }
+    settings.cloud_service = service.id.to_string();
+    Ok(service)
 }
 
 fn semantic_timeouts(args: &CliArgs, server_path: &Path) -> (u64, u64) {
@@ -412,24 +497,13 @@ fn build_local_provider(
     ))
 }
 
-/// Mode for the local provider when `selected` is chosen in the settings. With Gemini selected it
-/// must stay off, even if Gemini itself cannot run because no key is saved.
+/// Mode for the local provider when `selected` is chosen in the settings. With the cloud selected it
+/// must stay off, even if the cloud cannot run because no key is saved.
 fn local_provider_mode(selected: SemanticMode) -> SemanticMode {
     match selected {
         SemanticMode::Auto | SemanticMode::On => selected,
         SemanticMode::Off | SemanticMode::Gemini => SemanticMode::Off,
     }
-}
-
-fn build_gemini_provider(args: &CliArgs, api_key: String) -> Arc<GeminiSemanticProvider> {
-    let timeout_ms = args.semantic_timeout_ms.unwrap_or(DEFAULT_GEMINI_TIMEOUT_MS);
-    Arc::new(GeminiSemanticProvider::new(GeminiConfig {
-        api_key,
-        model: args.gemini_model.clone(),
-        timeout: Duration::from_millis(timeout_ms),
-        min_request_interval: Duration::from_millis(args.gemini_min_interval_ms),
-        ..GeminiConfig::default()
-    }))
 }
 
 /// Returns `true` once the file chosen in settings exists (or nothing specific was chosen).
@@ -581,8 +655,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let mut resolved_llm_model = resolve_best_local_llm(&args, &user_settings);
     let mut resolved_embedding_model = resolve_best_embedding_model(&args, &user_settings);
 
+    let mut cloud = CloudChoice::from_settings(&args, &user_settings);
     let mut active_model_display = if semantic_mode == SemanticMode::Gemini {
-        "Gemini".to_string()
+        cloud.label()
     } else if semantic_mode == SemanticMode::Off || !resolved_llm_model.is_file() {
         "Tier-1".to_string()
     } else {
@@ -591,12 +666,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
 
     let (ac_timeout_ms, battery_timeout_ms) = if semantic_mode == SemanticMode::Gemini {
         let gemini_timeout_ms = args.semantic_timeout_ms.unwrap_or(DEFAULT_GEMINI_TIMEOUT_MS);
-        let resolved_key = resolve_gemini_api_key(&args);
-
-        if let Some(api_key) = resolved_key {
-            controller = controller.with_gemini_provider(build_gemini_provider(&args, api_key));
+        if let Some(provider) = cloud.provider(&args) {
+            controller = controller.with_cloud_provider(provider);
         } else {
-            warn!("--semantic gemini requested without GEMINI_API_KEY; using Tier-1");
+            warn!("Cloud mode selected without a key or model; using Tier-1");
             config.semantic_mode = SemanticMode::Off;
             controller.set_semantic_mode(SemanticMode::Off);
             active_model_display = "Tier-1".to_string();
@@ -679,29 +752,28 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let mut last_reload_check = Instant::now();
 
     let mut usage = UsageStore::open(UsageStore::default_path());
-    let mut gemini_key = GeminiKeyStatus::check(&args);
     let update_checker = UpdateChecker::start();
-    let snapshot_extras = |usage: &UsageStore, gemini_key: GeminiKeyStatus| SnapshotExtras {
+    let snapshot_extras = |usage: &UsageStore, cloud: &CloudChoice| SnapshotExtras {
         usage: usage.summary(local_day()),
         update: update_checker.status(),
-        gemini_key,
+        cloud: cloud.status(),
     };
 
     let format_rag_status = |rag_opt: &Option<Arc<TurkishRagEngine>>| -> String {
         match rag_opt {
-            None => "Ulanvamos-Bilge-Mini-13L RAG bulunamadı (Modeller sekmesinden indir)".to_string(),
+            None => "Hafıza modeli kurulu değil".to_string(),
             Some(rag) => {
                 let st = rag.status();
                 if st.healthy {
                     format!(
-                        "{} aktif · {}/{} not indekslendi",
+                        "{} çalışıyor, {}/{} not hazır",
                         st.model_label, st.indexed_count, st.total_count
                     )
                 } else if st.total_count == 0 {
-                    format!("{} hazır · ilk notunu ekle", st.model_label)
+                    format!("{} hazır, ilk notunu ekle", st.model_label)
                 } else {
                     format!(
-                        "{} başlatılıyor · {}/{} not",
+                        "{} başlatılıyor, {}/{} not hazır",
                         st.model_label, st.indexed_count, st.total_count
                     )
                 }
@@ -753,7 +825,13 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             accept_key_id: accept_key_id(key).to_string(),
             accept_key_label: key.display_name_tr().to_string(),
             accept_badge: key.badge_label().to_string(),
-            semantic_mode_key: semantic_mode_key(ctrl.semantic_mode()).to_string(),
+            // While a key or model is missing the light engine runs, but the choice stays visible.
+            semantic_mode_key: if settings.semantic_mode == "gemini" && !extras.cloud.ready {
+                "gemini"
+            } else {
+                semantic_mode_key(ctrl.semantic_mode())
+            }
+            .to_string(),
             semantic_mode_label: ctrl.semantic_mode().display_name_tr().to_string(),
             semantic_backend_label: model_lbl.to_string(),
             active_app_category: app_category_short_tr(ctrl.focus_state().app_category).to_string(),
@@ -768,8 +846,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             chain_suggestions: ctrl.config().chain_suggestions,
             usage: extras.usage.clone(),
             update: extras.update.clone(),
-            gemini_key_set: extras.gemini_key.set,
-            gemini_key_unreadable: extras.gemini_key.unreadable,
+            cloud: extras.cloud.clone(),
         }
     };
 
@@ -799,7 +876,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             auto_rag_count_of(&notes_store),
             &user_settings,
             &active_model_display,
-            &snapshot_extras(&usage, gemini_key),
+            &snapshot_extras(&usage, &cloud),
         ),
         Arc::clone(&notes_store),
         Some(Arc::clone(&model_manager)),
@@ -858,7 +935,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             auto_rag_count_of(&notes_store),
                             &user_settings,
                             &active_model_display,
-                            &snapshot_extras(&usage, gemini_key),
+                            &snapshot_extras(&usage, &cloud),
                         ));
                         srv.open_window();
                     }
@@ -977,14 +1054,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                 SemanticMode::Gemini => {
                                     // Always rebuilt, so a changed or deleted key is never reused.
                                     controller.set_semantic_mode(SemanticMode::Off);
-                                    if let Some(api_key) = resolve_gemini_api_key(&args) {
-                                        controller = controller
-                                            .with_gemini_provider(build_gemini_provider(&args, api_key));
-                                        active_model_display = "Gemini".to_string();
+                                    if let Some(provider) = cloud.provider(&args) {
+                                        controller = controller.with_cloud_provider(provider);
+                                        active_model_display = cloud.label();
                                     } else {
-                                        warn!("Dashboard switched to Gemini mode without an API key; keeping Tier-1");
-                                        active_model_display =
-                                            "Tier-1 (Gemini anahtarı yok)".to_string();
+                                        active_model_display = "Tier-1".to_string();
                                     }
                                 }
                                 SemanticMode::Auto | SemanticMode::On => {
@@ -1106,28 +1180,42 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             rag.sync_documents(collect_rag_docs(&notes_store));
                         }
                     }
-                    DashboardCommand::SetGeminiKey { key, reply } => {
-                        let saved = save_gemini_key(&key.0);
-                        if saved.is_ok() {
-                            let resolved = resolve_gemini_api_key(&args);
-                            gemini_key = GeminiKeyStatus::check(&args);
-                            let wants_gemini = user_settings.semantic_mode == "gemini";
-                            match resolved {
-                                Some(api_key) if wants_gemini => {
-                                    controller = controller
-                                        .with_gemini_provider(build_gemini_provider(&args, api_key));
-                                    active_model_display = "Gemini".to_string();
-                                }
-                                None if controller.gemini_provider().is_some() => {
-                                    controller.set_semantic_mode(SemanticMode::Off);
-                                    active_model_display = "Tier-1".to_string();
-                                }
-                                _ => {}
+                    DashboardCommand::SetCloud {
+                        service,
+                        model,
+                        custom_url,
+                        key,
+                        reply,
+                    } => {
+                        let changed =
+                            update_cloud_settings(&mut user_settings, &service, model, custom_url)
+                                .and_then(|s| match key {
+                                    Some(key) => save_api_key(s.id, &key.0),
+                                    None => Ok(()),
+                                });
+                        persist_settings(&user_settings);
+                        cloud = CloudChoice::from_settings(&args, &user_settings);
+                        if user_settings.semantic_mode == "gemini" {
+                            // Always rebuilt, so a changed or deleted key is never reused.
+                            controller.set_semantic_mode(SemanticMode::Off);
+                            if let Some(provider) = cloud.provider(&args) {
+                                controller = controller.with_cloud_provider(provider);
+                                active_model_display = cloud.label();
+                            } else {
+                                active_model_display = "Tier-1".to_string();
                             }
                             tray.set_semantic_backend_label(&active_model_display);
                             tray.set_semantic_enabled(controller.is_semantic_enabled());
                         }
-                        let _ = reply.send(saved);
+                        let _ = reply.send(changed);
+                    }
+                    DashboardCommand::ListCloudModels { reply } => {
+                        let (service, url) = (cloud.service, cloud.custom_url.clone());
+                        let key = cloud.key.clone().unwrap_or_default();
+                        // Takes up to a few seconds; typing must not wait for it.
+                        std::thread::spawn(move || {
+                            let _ = reply.send(service.list_models(&url, &key));
+                        });
                     }
                     DashboardCommand::ExportAllData { reply } => {
                         usage.absorb(&metrics, local_day());
@@ -1177,11 +1265,13 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if let Err(e) = usage.clear(&mut metrics) {
                             errors.push(e);
                         }
-                        if let Err(e) = save_gemini_key("") {
-                            errors.push(e);
+                        for service in CLOUD_SERVICES {
+                            if let Err(e) = save_api_key(service.id, "") {
+                                errors.push(e);
+                            }
                         }
-                        gemini_key = GeminiKeyStatus::check(&args);
-                        if !gemini_key.set && controller.gemini_provider().is_some() {
+                        cloud = CloudChoice::from_settings(&args, &user_settings);
+                        if !cloud.is_ready() && controller.cloud_provider().is_some() {
                             controller.set_semantic_mode(SemanticMode::Off);
                             active_model_display = "Tier-1".to_string();
                             tray.set_semantic_backend_label(&active_model_display);
@@ -1358,7 +1448,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     auto_rag_count_of(&notes_store),
                     &user_settings,
                     &active_model_display,
-                    &snapshot_extras(&usage, gemini_key),
+                    &snapshot_extras(&usage, &cloud),
                 ));
                 last_dashboard_sync = Instant::now();
             }
@@ -1435,7 +1525,37 @@ mod tests {
     }
 
     #[test]
-    fn local_provider_stays_off_while_gemini_is_selected() {
+    fn cloud_settings_change_only_when_valid_and_keep_a_model_per_service() {
+        let mut s = UserSettings::default();
+        assert!(update_cloud_settings(&mut s, "yok", None, None).is_err());
+        let bad = Some("http://ornek.com/v1".to_string());
+        assert!(update_cloud_settings(&mut s, CUSTOM_SERVICE_ID, None, bad.clone()).is_err());
+        assert!(update_cloud_settings(&mut s, "openai", None, bad).is_err());
+        assert_eq!(s, UserSettings::default());
+
+        update_cloud_settings(&mut s, "openai", Some(" m1 ".into()), None).unwrap();
+        update_cloud_settings(&mut s, "groq", Some("m2".into()), None).unwrap();
+        assert_eq!(s.cloud_service, "groq");
+        assert_eq!(s.cloud_models["openai"], "m1");
+    }
+
+    #[test]
+    fn only_a_server_on_this_computer_works_without_a_key() {
+        let choice = |id, url: &str, key: Option<&str>| CloudChoice {
+            service: cloud_service(id).unwrap(),
+            model: "m".into(),
+            custom_url: url.into(),
+            key: key.map(ToOwned::to_owned),
+        };
+        assert!(choice(CUSTOM_SERVICE_ID, "http://localhost:11434/v1", None).is_ready());
+        assert!(!choice(CUSTOM_SERVICE_ID, "https://ornek.com/v1", None).is_ready());
+        assert!(choice(CUSTOM_SERVICE_ID, "https://ornek.com/v1", Some("k")).is_ready());
+        assert!(!choice("openai", "", None).is_ready());
+        assert!(choice("openai", "", Some("k")).is_ready());
+    }
+
+    #[test]
+    fn local_provider_stays_off_while_the_cloud_is_selected() {
         assert_eq!(local_provider_mode(SemanticMode::Gemini), SemanticMode::Off);
         assert_eq!(local_provider_mode(SemanticMode::Off), SemanticMode::Off);
         assert_eq!(local_provider_mode(SemanticMode::Auto), SemanticMode::Auto);

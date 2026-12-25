@@ -277,6 +277,7 @@ impl LlamaServerProcess {
             ))
         })?;
 
+        crate::child_guard::end_with_this_process(&child);
         let pid = child.id();
         self.child = Some(child);
         self.active_port = port;

@@ -1,6 +1,7 @@
 //! Persistent desktop user settings, executable-relative asset resolution,
 //! Windows Start-at-Login registry integration, and single-instance mutex guard.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +17,15 @@ pub const APP_DATA_SUBDIR: &str = "TrAutocomplete";
 pub struct UserSettings {
     /// Suggestion accept key identifier (`"right"`, `"ctrl-space"`, `"tab"`, `"tab-or-right"`).
     pub accept_key: String,
-    /// Semantic AI mode (`"auto"`, `"on"`, `"off"`, `"gemini"`).
+    /// Semantic AI mode (`"auto"`, `"on"`, `"off"`, or `"gemini"` for the user's own cloud API,
+    /// whichever service it is; the name predates the other services).
     pub semantic_mode: String,
+    /// Service used in the cloud mode, see [`semantic_llm::CLOUD_SERVICES`].
+    pub cloud_service: String,
+    /// Model picked for each service (missing = the service's default).
+    pub cloud_models: BTreeMap<String, String>,
+    /// Address of the `"custom"` service.
+    pub cloud_custom_url: String,
     /// Preferred local LLM model filename inside `artifacts/llm/` (empty = automatic best).
     pub selected_llm_file: String,
     /// Preferred local RAG embedding model filename inside `artifacts/llm/` (empty = automatic best).
@@ -47,6 +55,9 @@ impl Default for UserSettings {
         Self {
             accept_key: "right".to_string(),
             semantic_mode: "auto".to_string(),
+            cloud_service: "gemini".to_string(),
+            cloud_models: BTreeMap::new(),
+            cloud_custom_url: String::new(),
             selected_llm_file: String::new(),
             selected_rag_file: String::new(),
             settle_delay_ms: crate::config::DEFAULT_SETTLE_DELAY_MS,
@@ -440,6 +451,9 @@ mod tests {
             theme: "dark".to_string(),
             launch_at_startup: true,
             onboarding_dismissed: true,
+            cloud_service: "openai".to_string(),
+            cloud_models: BTreeMap::from([("openai".to_string(), "m1".to_string())]),
+            cloud_custom_url: "http://localhost:11434/v1".to_string(),
         };
         s.save(&path).expect("save settings");
         let loaded = UserSettings::load_or_default(&path);

@@ -1,4 +1,4 @@
-//! Generates TR Flow's original geometric brand icon (Caret-Flow monogram + warm ember spark)
+//! Generates TR Flow's original geometric brand icon (Caret-Flow monogram + marker-green completion)
 //! at 32x32 + 256x256 PNG-in-ICO and embeds it together with `app.manifest` directly into a
 //! standard x86_64 PE/COFF `.rsrc` object file with zero external `rc.exe`/`windres.exe` deps.
 
@@ -68,10 +68,10 @@ fn sd_rounded_box(u: f32, v: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) ->
 }
 
 /// Renders TR Flow's original geometric brand emblem:
-/// - Matte obsidian squircle with subtle directional sheen & hairline rim
-/// - Crisp warm-alabaster architectural `F`/`T` typing caret + sweeping forward top beam
-/// - Muted stone-gray mid completion bar (representing live ghost text)
-/// - Warm ember-terracotta spark dot at bottom-right (cursor spark / Turkish dot)
+/// - Ink squircle with a hairline rim
+/// - White architectural `F`/`T` typing caret + sweeping forward top beam
+/// - Marker-green mid bar (the text TR Flow completed)
+/// - Marker-green dot at bottom-right (the Turkish dot)
 fn render_trflow_brand_icon_png(size: u32) -> Vec<u8> {
     let s = size as f32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
@@ -100,11 +100,10 @@ fn render_trflow_brand_icon_png(size: u32) -> Vec<u8> {
                         continue;
                     }
 
-                    // Deep matte obsidian with subtle top-left directional warmth
-                    let diag = ((1.0 - u) * 0.45 + (1.0 - v) * 0.55).clamp(0.0, 1.0);
-                    let mut r = 18.0 + diag * 15.0;
-                    let mut g = 18.0 + diag * 14.0;
-                    let mut b = 17.0 + diag * 13.0;
+                    // Ink (#17211B)
+                    let mut r = 23.0;
+                    let mut g = 33.0;
+                    let mut b = 27.0;
 
                     // Subtle 1.2px inner specular rim
                     let rim = ((bg_sdf + 1.4 / s).abs() < 1.0 / s) as u8 as f32;
@@ -120,21 +119,21 @@ fn render_trflow_brand_icon_png(size: u32) -> Vec<u8> {
                     let primary_sdf = stem_sdf.min(top_sdf);
                     let primary_cov = ((-primary_sdf * s) + 0.5).clamp(0.0, 1.0);
                     if primary_cov > 0.0 {
-                        r = r * (1.0 - primary_cov) + 250.0 * primary_cov;
-                        g = g * (1.0 - primary_cov) + 248.0 * primary_cov;
-                        b = b * (1.0 - primary_cov) + 244.0 * primary_cov;
+                        r = r * (1.0 - primary_cov) + 255.0 * primary_cov;
+                        g = g * (1.0 - primary_cov) + 255.0 * primary_cov;
+                        b = b * (1.0 - primary_cov) + 255.0 * primary_cov;
                     }
 
-                    // 2. Mid Ghost-Text Completion Ribbon (soft warm stone)
+                    // 2. Mid Ghost-Text Completion Ribbon (marker green #B9EE1F)
                     let ghost_sdf = sd_rounded_box(u, v, 0.578, 0.510, 0.118, 0.052, 0.044);
                     let ghost_cov = ((-ghost_sdf * s) + 0.5).clamp(0.0, 1.0);
                     if ghost_cov > 0.0 {
-                        r = r * (1.0 - ghost_cov) + 178.0 * ghost_cov;
-                        g = g * (1.0 - ghost_cov) + 175.0 * ghost_cov;
-                        b = b * (1.0 - ghost_cov) + 168.0 * ghost_cov;
+                        r = r * (1.0 - ghost_cov) + 185.0 * ghost_cov;
+                        g = g * (1.0 - ghost_cov) + 238.0 * ghost_cov;
+                        b = b * (1.0 - ghost_cov) + 31.0 * ghost_cov;
                     }
 
-                    // 3. Signature Ember-Terracotta Cursor Spark / Turkish Dot (#E85D3F)
+                    // 3. Turkish dot, same green
                     let dot_cx = 0.672;
                     let dot_cy = 0.682;
                     let dot_r = 0.078;
@@ -142,9 +141,9 @@ fn render_trflow_brand_icon_png(size: u32) -> Vec<u8> {
                     let dot_cov = ((-dot_sdf * s) + 0.5).clamp(0.0, 1.0);
                     if dot_cov > 0.0 {
                         let sheen = ((dot_cx - u) + (dot_cy - v)).clamp(-0.08, 0.08) * 90.0;
-                        let dr = (232.0 + sheen).clamp(0.0, 255.0);
-                        let dg = (93.0 + sheen * 0.65).clamp(0.0, 255.0);
-                        let db = (63.0 + sheen * 0.45).clamp(0.0, 255.0);
+                        let dr = (185.0 + sheen).clamp(0.0, 255.0);
+                        let dg = (238.0 + sheen * 0.65).clamp(0.0, 255.0);
+                        let db = (31.0 + sheen * 0.45).clamp(0.0, 255.0);
                         r = r * (1.0 - dot_cov) + dr * dot_cov;
                         g = g * (1.0 - dot_cov) + dg * dot_cov;
                         b = b * (1.0 - dot_cov) + db * dot_cov;

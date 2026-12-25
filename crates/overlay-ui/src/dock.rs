@@ -397,39 +397,39 @@ impl DockPalette {
     fn for_state(is_dark: bool, state: &DockState) -> Self {
         let (dot_core, dot_glow) = if state.paused {
             (
-                ColorRgba::new(0.88, 0.56, 0.14, 0.95), // Warm muted amber
-                ColorRgba::new(0.88, 0.56, 0.14, 0.18),
+                ColorRgba::new(1.0, 0.72, 0.11, 0.95), // Paused
+                ColorRgba::new(1.0, 0.72, 0.11, 0.18),
             )
         } else if state.active_suggestion_text.is_some() {
             (
-                ColorRgba::new(0.20, 0.78, 0.54, 1.0), // Subtle emerald
-                ColorRgba::new(0.20, 0.78, 0.54, 0.22),
+                ColorRgba::new(0.73, 0.93, 0.12, 1.0), // Marker green: active
+                ColorRgba::new(0.73, 0.93, 0.12, 0.24),
             )
         } else if state.ai_active {
             (
-                ColorRgba::new(0.95, 0.95, 0.93, 0.92), // Clean warm white dot (Wispr Flow idle)
-                ColorRgba::new(0.95, 0.95, 0.93, 0.14),
+                ColorRgba::new(1.0, 1.0, 1.0, 0.92), // Idle
+                ColorRgba::new(1.0, 1.0, 1.0, 0.14),
             )
         } else {
             (
-                ColorRgba::new(0.68, 0.68, 0.65, 0.90),
-                ColorRgba::new(0.68, 0.68, 0.65, 0.12),
+                ColorRgba::new(0.65, 0.71, 0.67, 0.90),
+                ColorRgba::new(0.65, 0.71, 0.67, 0.12),
             )
         };
 
-        // Authentic Wispr Flow dock stays sleek matte obsidian in both themes for crisp contrast
+        // The capsule is the dashboard's ink in both themes, so it reads on any wallpaper.
         let _ = is_dark;
         Self {
-            bg: ColorRgba::new(0.09, 0.09, 0.088, 0.93),
-            border: ColorRgba::new(1.0, 1.0, 1.0, 0.12),
+            bg: ColorRgba::new(0.090, 0.129, 0.106, 0.96),
+            border: ColorRgba::new(1.0, 1.0, 1.0, 0.20),
             inner_highlight: ColorRgba::new(1.0, 1.0, 1.0, 0.04),
-            text_primary: ColorRgba::new(0.97, 0.97, 0.95, 0.98),
-            text_muted: ColorRgba::new(0.76, 0.76, 0.73, 0.90),
+            text_primary: ColorRgba::new(1.0, 1.0, 1.0, 0.98),
+            text_muted: ColorRgba::new(0.78, 0.83, 0.79, 0.92),
             badge_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.09),
             badge_border: ColorRgba::new(1.0, 1.0, 1.0, 0.15),
-            badge_text: ColorRgba::new(0.92, 0.92, 0.89, 0.94),
+            badge_text: ColorRgba::new(1.0, 1.0, 1.0, 0.94),
             source_bg: ColorRgba::new(1.0, 1.0, 1.0, 0.08),
-            source_text: ColorRgba::new(0.82, 0.82, 0.79, 0.92),
+            source_text: ColorRgba::new(0.82, 0.87, 0.83, 0.92),
             dot_core,
             dot_glow,
         }

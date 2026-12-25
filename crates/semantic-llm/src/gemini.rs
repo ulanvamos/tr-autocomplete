@@ -1,4 +1,4 @@
-//! Phase-2 cloud `GeminiSemanticProvider` backed by the Gemini Interactions v1 REST API.
+//! Phase-2 cloud `CloudSemanticProvider` backed by the Gemini Interactions v1 REST API.
 //!
 //! Uses Win32 WinHTTP (`WinHttpOpen` -> `WinHttpConnect` -> `WinHttpOpenRequest` ->
 //! `WinHttpSendRequest`) for persistent HTTPS/TLS keep-alive connections with zero OpenSSL or
@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::cloud::{CloudApi, RequestForm};
 use crate::client::{
     build_prompt_context, PromptContext, SemanticCandidate, DEFAULT_PROMPT_WINDOW_WORDS,
 };
@@ -67,8 +68,8 @@ const MAX_COMPLETION_CHARS: usize = 48;
 /// word-boundary n-grams while remaining below high-certainty Tier-1 deasciifier/exact matches.
 const GEMINI_COMPLETION_CONFIDENCE: f32 = 0.86;
 
-/// Maximum response body size read from the Gemini endpoint (256 KiB safety cap).
-const MAX_RESPONSE_BODY_BYTES: usize = 256 * 1024;
+/// Maximum response body size (safety cap; some model lists are larger than 1 MiB).
+const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Special/instruct markers that must never appear in autocomplete output.
 const SPECIAL_MARKERS: &[&str] = &[
@@ -87,12 +88,14 @@ const SPECIAL_MARKERS: &[&str] = &[
     "[/INST]",
 ];
 
-/// Configuration for [`GeminiSemanticProvider`].
+/// Configuration for [`CloudSemanticProvider`].
 ///
 /// Implements a custom [`fmt::Debug`] that redacts `api_key` so credentials never leak into logs.
 #[derive(Clone)]
-pub struct GeminiConfig {
-    /// Gemini API key sent in the `x-goog-api-key` header (never logged).
+pub struct CloudConfig {
+    /// API the endpoint speaks.
+    pub api: CloudApi,
+    /// API key (never logged). Only a server on this computer may work without one.
     pub api_key: String,
     /// Gemini model identifier (default: `gemini-3.5-flash-lite`).
     pub model: String,
@@ -110,8 +113,8 @@ pub struct GeminiConfig {
     pub min_confidence: f32,
 }
 
-impl GeminiConfig {
-    /// Creates a [`GeminiConfig`] with the given API key and recommended defaults.
+impl CloudConfig {
+    /// Creates a [`CloudConfig`] with the given API key and recommended defaults.
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
@@ -120,9 +123,18 @@ impl GeminiConfig {
     }
 }
 
-impl Default for GeminiConfig {
+impl CloudConfig {
+    /// Returns `true` if requests can be sent with this configuration.
+    fn is_usable(&self) -> bool {
+        !self.model.trim().is_empty()
+            && (!self.api_key.trim().is_empty() || self.base_url.starts_with("http://"))
+    }
+}
+
+impl Default for CloudConfig {
     fn default() -> Self {
         Self {
+            api: CloudApi::GeminiInteractions,
             api_key: String::new(),
             model: DEFAULT_GEMINI_MODEL.to_string(),
             base_url: DEFAULT_GEMINI_BASE_URL.to_string(),
@@ -135,14 +147,15 @@ impl Default for GeminiConfig {
     }
 }
 
-impl fmt::Debug for GeminiConfig {
+impl fmt::Debug for CloudConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let key_display = if self.api_key.is_empty() {
             ""
         } else {
             "[REDACTED]"
         };
-        f.debug_struct("GeminiConfig")
+        f.debug_struct("CloudConfig")
+            .field("api", &self.api)
             .field("api_key", &key_display)
             .field("model", &self.model)
             .field("base_url", &self.base_url)
@@ -542,6 +555,11 @@ impl ParsedEndpoint {
             }
             _ => (authority.to_string(), default_port),
         };
+        if !is_https && host != "localhost" && host != "127.0.0.1" {
+            return Err(CoreError::InvalidFormat(
+                "http:// is only allowed for a server on this computer; use https://".into(),
+            ));
+        }
 
         Ok(Self {
             is_https,
@@ -591,7 +609,7 @@ mod winhttp_transport {
         WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
     };
 
-    use super::{ParsedEndpoint, MAX_RESPONSE_BODY_BYTES};
+    use super::{Method, ParsedEndpoint, MAX_RESPONSE_BODY_BYTES};
 
     struct WinHttpHandle(*mut c_void);
 
@@ -671,9 +689,10 @@ mod winhttp_transport {
             })
         }
 
-        pub(super) fn post_json(
+        pub(super) fn send(
             &self,
-            api_key: &str,
+            method: Method,
+            headers: &str,
             body: &[u8],
             timeout: Duration,
         ) -> Result<(u16, Vec<u8>), CoreError> {
@@ -687,7 +706,10 @@ mod winhttp_transport {
             let req_raw = unsafe {
                 WinHttpOpenRequest(
                     self.connection.raw(),
-                    w!("POST"),
+                    match method {
+                        Method::Get => w!("GET"),
+                        Method::Post => w!("POST"),
+                    },
                     PCWSTR(self.path_wide.as_ptr()),
                     PCWSTR::null(),
                     PCWSTR::null(),
@@ -708,9 +730,7 @@ mod winhttp_transport {
                 WinHttpSetTimeouts(request.raw(), timeout_ms, timeout_ms, timeout_ms, timeout_ms)
             };
 
-            let headers_str =
-                format!("Content-Type: application/json\r\nx-goog-api-key: {api_key}\r\n");
-            let headers_wide: Vec<u16> = headers_str.encode_utf16().collect();
+            let headers_wide: Vec<u16> = headers.encode_utf16().collect();
             let body_len = u32::try_from(body.len())
                 .map_err(|_| CoreError::InvalidFormat("request body too large".into()))?;
 
@@ -719,7 +739,7 @@ mod winhttp_transport {
                 WinHttpSendRequest(
                     request.raw(),
                     Some(&headers_wide),
-                    Some(body.as_ptr() as *const c_void),
+                    (!body.is_empty()).then_some(body.as_ptr() as *const c_void),
                     body_len,
                     body_len,
                     0,
@@ -795,15 +815,21 @@ mod winhttp_transport {
     }
 }
 
-/// Transport state owned exclusively by the Gemini background worker thread.
-struct GeminiTransport {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Method {
+    Get,
+    Post,
+}
+
+/// HTTP(S) connection to one endpoint, owned by the thread that uses it.
+pub(crate) struct HttpTransport {
     endpoint: ParsedEndpoint,
     #[cfg(windows)]
     winhttp: Option<winhttp_transport::PersistentWinHttpClient>,
 }
 
-impl GeminiTransport {
-    fn new(base_url: &str) -> Result<Self, CoreError> {
+impl HttpTransport {
+    pub(crate) fn new(base_url: &str) -> Result<Self, CoreError> {
         let endpoint = ParsedEndpoint::parse(base_url)?;
         Ok(Self {
             endpoint,
@@ -812,9 +838,11 @@ impl GeminiTransport {
         })
     }
 
-    fn post_json(
+    /// Sends one request. `headers` is a list of `Name: value\r\n` lines.
+    pub(crate) fn send(
         &mut self,
-        api_key: &str,
+        method: Method,
+        headers: &str,
         body: &[u8],
         timeout: Duration,
     ) -> Result<(u16, Vec<u8>), CoreError> {
@@ -829,7 +857,7 @@ impl GeminiTransport {
                     .winhttp
                     .as_ref()
                     .unwrap()
-                    .post_json(api_key, body, timeout);
+                    .send(method, headers, body, timeout);
                 if res.is_err() {
                     // Drop persistent handle on error so next request reconnects cleanly.
                     self.winhttp = None;
@@ -838,21 +866,22 @@ impl GeminiTransport {
             }
             #[cfg(not(windows))]
             {
-                let _ = (api_key, body, timeout);
+                let _ = (method, headers, body, timeout);
                 return Err(CoreError::Platform(
                     "HTTPS WinHTTP transport is only supported on Windows".into(),
                 ));
             }
         }
 
-        // Plain HTTP transport (used for local `http://127.0.0.1` fake-server unit tests).
-        send_plain_http_post(&self.endpoint, api_key, body, timeout)
+        // Plain HTTP is only ever used for a server on this computer (see `ParsedEndpoint::parse`).
+        send_plain_http(&self.endpoint, method, headers, body, timeout)
     }
 }
 
-fn send_plain_http_post(
+fn send_plain_http(
     endpoint: &ParsedEndpoint,
-    api_key: &str,
+    method: Method,
+    request_headers: &str,
     body: &[u8],
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), CoreError> {
@@ -877,8 +906,9 @@ fn send_plain_http_post(
                 .and_then(|map| map.get(&endpoint.port).cloned());
             if let Some(handler) = handler_opt {
                 let mut headers = HashMap::new();
-                headers.insert("content-type".to_string(), "application/json".to_string());
-                headers.insert("x-goog-api-key".to_string(), api_key.to_string());
+                for (name, value) in request_headers.lines().filter_map(|l| l.split_once(':')) {
+                    headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+                }
                 let body_str = String::from_utf8_lossy(body);
                 let (status, resp_body, delay) = handler(&endpoint.path, &headers, &body_str);
                 if !delay.is_zero() {
@@ -903,11 +933,15 @@ fn send_plain_http_post(
     stream.set_read_timeout(Some(timeout))?;
 
     let header = format!(
-        "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nx-goog-api-key: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}:{}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        match method {
+            Method::Get => "GET",
+            Method::Post => "POST",
+        },
         endpoint.path,
         endpoint.host,
         endpoint.port,
-        api_key,
+        request_headers,
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -966,10 +1000,39 @@ fn send_plain_http_post(
     let raw_body = &raw_resp[h_end..];
     let body_bytes = match expected_content_len {
         Some(c_len) => raw_body[..c_len.min(raw_body.len())].to_vec(),
+        None if is_chunked(&header_str) => decode_chunked(raw_body),
         None => raw_body.to_vec(),
     };
 
     Ok((status_code, body_bytes))
+}
+
+fn is_chunked(header_str: &str) -> bool {
+    header_str.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+        })
+    })
+}
+
+/// Joins the chunks of a `Transfer-Encoding: chunked` body, stopping at the first damaged one.
+fn decode_chunked(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    while let Some(eol) = raw.windows(2).position(|w| w == b"\r\n") {
+        let size = std::str::from_utf8(&raw[..eol])
+            .ok()
+            .and_then(|s| usize::from_str_radix(s.split(';').next()?.trim(), 16).ok());
+        let rest = &raw[eol + 2..];
+        match size {
+            Some(n) if n > 0 && n <= rest.len() => {
+                out.extend_from_slice(&rest[..n]);
+                raw = rest.get(n + 2..).unwrap_or_default();
+            }
+            _ => break,
+        }
+    }
+    out
 }
 
 fn parse_http_status(header_str: &str) -> Result<u16, CoreError> {
@@ -1019,8 +1082,8 @@ enum GeminiWorkerCommand {
 /// Non-blocking Phase-2 Gemini Interactions v1 semantic autocomplete provider.
 ///
 /// Works on both battery and AC power with zero local GPU load.
-pub struct GeminiSemanticProvider {
-    config: GeminiConfig,
+pub struct CloudSemanticProvider {
+    config: CloudConfig,
     mode: Arc<AtomicU8>,
     generation_id: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
@@ -1030,9 +1093,9 @@ pub struct GeminiSemanticProvider {
     worker_handle: Mutex<Option<JoinHandle<()>>>,
 }
 
-impl fmt::Debug for GeminiSemanticProvider {
+impl fmt::Debug for CloudSemanticProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GeminiSemanticProvider")
+        f.debug_struct("CloudSemanticProvider")
             .field("config", &self.config)
             .field("mode", &self.mode())
             .field("healthy", &self.is_healthy())
@@ -1041,13 +1104,13 @@ impl fmt::Debug for GeminiSemanticProvider {
     }
 }
 
-impl GeminiSemanticProvider {
-    /// Spawns a new [`GeminiSemanticProvider`] with a dedicated background worker thread.
-    pub fn new(config: GeminiConfig) -> Self {
+impl CloudSemanticProvider {
+    /// Spawns a new [`CloudSemanticProvider`] with a dedicated background worker thread.
+    pub fn new(config: CloudConfig) -> Self {
         let (cmd_tx, cmd_rx) = unbounded::<GeminiWorkerCommand>();
         let (res_tx, res_rx) = unbounded::<SemanticPredictionResult>();
 
-        let has_key = !config.api_key.trim().is_empty();
+        let has_key = config.is_usable();
         let initial_mode = if has_key {
             SemanticMode::Gemini
         } else {
@@ -1324,13 +1387,13 @@ impl GeminiSemanticProvider {
     }
 }
 
-impl Drop for GeminiSemanticProvider {
+impl Drop for CloudSemanticProvider {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-impl SemanticProvider for GeminiSemanticProvider {
+impl SemanticProvider for CloudSemanticProvider {
     fn suggest_async<'a>(
         &'a self,
         state: &'a InputState,
@@ -1354,7 +1417,7 @@ const fn rate_limit_backoff_for_step(step: u32) -> Duration {
 }
 
 fn run_gemini_worker_loop(
-    config: GeminiConfig,
+    config: CloudConfig,
     mode: Arc<AtomicU8>,
     generation_id: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
@@ -1362,7 +1425,7 @@ fn run_gemini_worker_loop(
     cmd_rx: Receiver<GeminiWorkerCommand>,
     res_tx: Sender<SemanticPredictionResult>,
 ) {
-    let mut transport = match GeminiTransport::new(&config.base_url) {
+    let mut transport = match HttpTransport::new(&config.base_url) {
         Ok(t) => t,
         Err(err) => {
             warn!(error = %err, base_url = %config.base_url, "Invalid Gemini base_url; worker exiting");
@@ -1375,6 +1438,8 @@ fn run_gemini_worker_loop(
     let mut last_request_at: Option<Instant> = None;
     let mut rate_limit_until: Option<Instant> = None;
     let mut rate_limit_step: u32 = 0;
+    let headers = config.api.headers(&config.api_key);
+    let mut request_form = RequestForm::default();
 
     loop {
         let first_cmd = match cmd_rx.recv_timeout(idle_tick) {
@@ -1420,7 +1485,7 @@ fn run_gemini_worker_loop(
         };
 
         if SemanticMode::from_u8(mode.load(Ordering::Acquire)) == SemanticMode::Off
-            || config.api_key.trim().is_empty()
+            || !config.is_usable()
         {
             if let Some(tx) = req.reply_tx {
                 let _ = tx.send(None);
@@ -1468,15 +1533,15 @@ fn run_gemini_worker_loop(
         }
 
         let input_text = build_gemini_input(&req.context, req.app);
-        let payload_obj = GeminiInteractionRequest::for_autocomplete(
+        let payload = match config.api.request_body(
             &config.model,
-            input_text,
+            &input_text,
             config.max_output_tokens,
-        );
-        let payload = match serde_json::to_vec(&payload_obj) {
+            request_form,
+        ) {
             Ok(p) => p,
             Err(err) => {
-                warn!(error = %err, "Failed to serialize Gemini interaction request");
+                warn!(error = %err, "Failed to serialize the completion request");
                 if let Some(tx) = req.reply_tx {
                     let _ = tx.send(None);
                 }
@@ -1486,7 +1551,7 @@ fn run_gemini_worker_loop(
 
         let start = Instant::now();
         last_request_at = Some(start);
-        let resp_res = transport.post_json(&config.api_key, &payload, config.timeout);
+        let resp_res = transport.send(Method::Post, &headers, &payload, config.timeout);
         let elapsed = start.elapsed();
 
         if elapsed > config.timeout {
@@ -1542,8 +1607,16 @@ fn run_gemini_worker_loop(
             warn!(
                 status,
                 model = %config.model,
-                "Gemini Interactions v1 returned non-200 HTTP status"
+                "Completion API returned a non-200 HTTP status"
             );
+            // Models differ in which optional fields they accept; the next request uses the
+            // following form until one works.
+            if matches!(status, 400 | 422) {
+                if let Some(next) = request_form.next() {
+                    request_form = next;
+                    last_request_at = None;
+                }
+            }
             if status == 401 || status == 403 {
                 healthy.store(false, Ordering::Release);
             }
@@ -1570,10 +1643,10 @@ fn run_gemini_worker_loop(
             continue;
         }
 
-        let raw_text = match extract_gemini_response_text(&body) {
+        let raw_text = match config.api.response_text(&body) {
             Ok(t) => t,
             Err(err) => {
-                warn!(error = %err, "Failed to parse Gemini Interactions v1 response");
+                warn!(error = %err, "Failed to parse the completion response");
                 if let Some(tx) = req.reply_tx {
                     let _ = tx.send(None);
                 }
@@ -1827,12 +1900,12 @@ mod tests {
             )
         });
 
-        let cfg = GeminiConfig {
+        let cfg = CloudConfig {
             api_key: "secret-test-key-xyz".to_string(),
             base_url: server.base_url(),
-            ..GeminiConfig::default()
+            ..CloudConfig::default()
         };
-        let provider = GeminiSemanticProvider::new(cfg);
+        let provider = CloudSemanticProvider::new(cfg);
 
         let state = InputState::from_text("Çok teşekkür ");
         let res = provider
@@ -1920,11 +1993,11 @@ mod tests {
         });
 
         // 1. Timeout drops slow response
-        let timeout_provider = GeminiSemanticProvider::new(GeminiConfig {
+        let timeout_provider = CloudSemanticProvider::new(CloudConfig {
             api_key: "test-key".into(),
             base_url: server.base_url(),
             timeout: Duration::from_millis(40),
-            ..GeminiConfig::default()
+            ..CloudConfig::default()
         });
         let state1 = InputState::from_text("Bugün hava çok ");
         assert!(
@@ -1933,11 +2006,11 @@ mod tests {
         );
 
         // 2. Stale generation_id dropped after cancel_pending()
-        let async_provider = GeminiSemanticProvider::new(GeminiConfig {
+        let async_provider = CloudSemanticProvider::new(CloudConfig {
             api_key: "test-key".into(),
             base_url: server.base_url(),
             timeout: Duration::from_millis(400),
-            ..GeminiConfig::default()
+            ..CloudConfig::default()
         });
         let gen1 = async_provider.request_prediction(&state1).unwrap();
         let gen2 = async_provider.cancel_pending();
@@ -1947,14 +2020,56 @@ mod tests {
     }
 
     #[test]
+    fn chat_service_falls_back_when_a_model_rejects_optional_fields() {
+        let server = FakeGeminiServer::spawn(|path, headers, body| {
+            assert_eq!(path, "/v1/chat/completions");
+            assert_eq!(headers["authorization"], "Bearer k");
+            if body.contains("reasoning_effort") {
+                (400, "{}".to_string(), Duration::ZERO)
+            } else {
+                let answer = serde_json::json!({
+                    "choices": [{ "message": { "content": "ederim" } }]
+                });
+                (200, answer.to_string(), Duration::ZERO)
+            }
+        });
+        let provider = CloudSemanticProvider::new(CloudConfig {
+            api: CloudApi::ChatCompletions,
+            api_key: "k".into(),
+            model: "m".into(),
+            base_url: server.base_url().replace("/v1/interactions", "/v1/chat/completions"),
+            min_request_interval: Duration::ZERO,
+            ..CloudConfig::default()
+        });
+        let state = InputState::from_text("Çok teşekkür ");
+        assert!(provider.predict_sync(&state).is_none());
+        assert!(provider.predict_sync(&state).is_none());
+        let res = provider.predict_sync(&state).expect("third form is accepted");
+        assert!(matches!(
+            res.suggestion,
+            Some(Suggestion::AppendSuffix { ref suffix, .. }) if suffix == "ederim"
+        ));
+        // The accepted form is remembered.
+        assert!(provider.predict_sync(&InputState::from_text("Yine teşekkür ")).is_some());
+        assert_eq!(server.calls(), 4);
+    }
+
+    #[test]
+    fn chunked_bodies_are_joined() {
+        assert!(is_chunked("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"));
+        assert_eq!(decode_chunked(b"3\r\nabc\r\n2;x=1\r\nde\r\n0\r\n\r\n"), b"abcde");
+        assert_eq!(decode_chunked(b"3\r\nabc\r\nff\r\nkes"), b"abc");
+    }
+
+    #[test]
     fn api_key_never_leaks_in_debug_output() {
         let secret = "AIzaSySUPER_SECRET_TEST_KEY_987654321";
-        let cfg = GeminiConfig::new(secret);
+        let cfg = CloudConfig::new(secret);
         let cfg_dbg = format!("{cfg:?}");
         assert!(!cfg_dbg.contains(secret));
         assert!(cfg_dbg.contains("[REDACTED]"));
 
-        let provider = GeminiSemanticProvider::new(cfg);
+        let provider = CloudSemanticProvider::new(cfg);
         let prov_dbg = format!("{provider:?}");
         assert!(!prov_dbg.contains(secret));
         assert!(prov_dbg.contains("[REDACTED]"));
@@ -1965,11 +2080,11 @@ mod tests {
         let server = FakeGeminiServer::spawn(|_path, _headers, _body| {
             (200, steps_response_json("harika bir gün"), Duration::ZERO)
         });
-        let provider: Box<dyn SemanticProvider> = Box::new(GeminiSemanticProvider::new(
-            GeminiConfig {
+        let provider: Box<dyn SemanticProvider> = Box::new(CloudSemanticProvider::new(
+            CloudConfig {
                 api_key: "test-key".into(),
                 base_url: server.base_url(),
-                ..GeminiConfig::default()
+                ..CloudConfig::default()
             },
         ));
         let state = InputState::from_text("Bugün gerçekten ");
@@ -1987,7 +2102,7 @@ mod tests {
                     })
                 );
             }
-            std::task::Poll::Pending => panic!("GeminiSemanticProvider::suggest_async must resolve ready"),
+            std::task::Poll::Pending => panic!("CloudSemanticProvider::suggest_async must resolve ready"),
         }
     }
 
@@ -2006,11 +2121,11 @@ mod tests {
             )
         });
 
-        let provider = GeminiSemanticProvider::new(GeminiConfig {
+        let provider = CloudSemanticProvider::new(CloudConfig {
             api_key: "test-key".into(),
             base_url: server.base_url(),
             min_request_interval: Duration::ZERO,
-            ..GeminiConfig::default()
+            ..CloudConfig::default()
         });
 
         let state1 = InputState::from_text("Merhaba bugün ");
@@ -2034,11 +2149,11 @@ mod tests {
             (200, steps_response_json("devam ediyor"), Duration::ZERO)
         });
 
-        let provider = GeminiSemanticProvider::new(GeminiConfig {
+        let provider = CloudSemanticProvider::new(CloudConfig {
             api_key: "test-key".into(),
             base_url: server.base_url(),
             min_request_interval: Duration::from_millis(120),
-            ..GeminiConfig::default()
+            ..CloudConfig::default()
         });
 
         let state1 = InputState::from_text("İlk cümle ");

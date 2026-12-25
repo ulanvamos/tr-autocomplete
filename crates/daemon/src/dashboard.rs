@@ -24,11 +24,12 @@ use crate::models::{pick_local_gguf_dialog, ModelManager, ModelRole};
 use crate::notes::PersonalNotesStore;
 use crate::update::UpdateStatus;
 use crate::usage::UsageSummary;
+use semantic_llm::CLOUD_SERVICES;
 
 const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const FAVICON_PNG_256: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trflow_brand_256.png"));
 const FAVICON_PNG_32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trflow_tray.png"));
-const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#22211F"/><stop offset="100%" stop-color="#121211"/></linearGradient></defs><rect x="3" y="3" width="58" height="58" rx="15" fill="url(#bg)" stroke="#34322F" stroke-width="1.5"/><rect x="17" y="16" width="8.5" height="32" rx="3.4" fill="#FAF8F4"/><rect x="17" y="16" width="31" height="8" rx="3.4" fill="#FAF8F4"/><rect x="29.5" y="29" width="15.5" height="6.8" rx="3.4" fill="#B2AFA8"/><circle cx="43.5" cy="43.5" r="5.2" fill="#E85D3F"/></svg>"##;
+const FAVICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="3" y="3" width="58" height="58" rx="14" fill="#17211b"/><rect x="17" y="16" width="8.5" height="32" rx="2" fill="#fff"/><rect x="17" y="16" width="31" height="8" rx="2" fill="#fff"/><rect x="29.5" y="29" width="15.5" height="6.8" rx="2" fill="#b9ee1f"/><circle cx="43.5" cy="43.5" r="5.2" fill="#b9ee1f"/></svg>"##;
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 const SESSION_TOKEN_PLACEHOLDER: &str = "__TRFLOW_TOKEN__";
@@ -96,9 +97,20 @@ pub struct DashboardStateSnapshot {
     pub chain_suggestions: bool,
     pub usage: UsageSummary,
     pub update: UpdateStatus,
-    pub gemini_key_set: bool,
+    pub cloud: CloudStatus,
+}
+
+/// The user's own cloud API as chosen in the settings (never contains a key).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudStatus {
+    pub service: String,
+    pub model: String,
+    pub custom_url: String,
+    pub key_set: bool,
     /// A key is saved but cannot be decrypted.
-    pub gemini_key_unreadable: bool,
+    pub key_unreadable: bool,
+    /// Everything needed to send requests is there.
+    pub ready: bool,
 }
 
 impl Default for DashboardStateSnapshot {
@@ -137,8 +149,7 @@ impl Default for DashboardStateSnapshot {
             chain_suggestions: true,
             usage: UsageSummary::default(),
             update: UpdateStatus::default(),
-            gemini_key_set: false,
-            gemini_key_unreadable: false,
+            cloud: CloudStatus::default(),
         }
     }
 }
@@ -195,10 +206,18 @@ pub enum DashboardCommand {
     ResetAllData {
         reply: Sender<Result<(), String>>,
     },
-    /// Saves the Gemini API key; an empty key deletes it.
-    SetGeminiKey {
-        key: SecretString,
+    /// Selects a cloud service and changes its model, address or key; `None` leaves a value as it
+    /// is, an empty key deletes the saved one.
+    SetCloud {
+        service: String,
+        model: Option<String>,
+        custom_url: Option<String>,
+        key: Option<SecretString>,
         reply: Sender<Result<(), String>>,
+    },
+    /// Asks the selected cloud service which models the saved key can use.
+    ListCloudModels {
+        reply: Sender<Result<Vec<String>, String>>,
     },
 }
 
@@ -224,8 +243,11 @@ struct PreviewBody {
 }
 
 #[derive(Deserialize)]
-struct GeminiKeyBody {
-    key: String,
+struct CloudBody {
+    service: String,
+    model: Option<String>,
+    custom_url: Option<String>,
+    key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1308,17 +1330,47 @@ fn handle_connection(
             let _ = cmd_tx.send(DashboardCommand::ResetAllData { reply: tx });
             write_result(&mut stream, wait_reply(&rx))
         }
-        ("POST", "/api/gemini-key") => match serde_json::from_str::<GeminiKeyBody>(&body_str) {
+        ("GET", "/api/cloud/services") => {
+            let services: Vec<_> = CLOUD_SERVICES
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "default_model": s.default_model,
+                        "key_page": s.key_page,
+                    })
+                })
+                .collect();
+            let json = serde_json::json!({ "services": services }).to_string();
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
+        }
+        ("POST", "/api/cloud") => match serde_json::from_str::<CloudBody>(&body_str) {
             Ok(body) => {
                 let (tx, rx) = bounded(1);
-                let _ = cmd_tx.send(DashboardCommand::SetGeminiKey {
-                    key: SecretString(body.key),
+                let _ = cmd_tx.send(DashboardCommand::SetCloud {
+                    service: body.service,
+                    model: body.model,
+                    custom_url: body.custom_url,
+                    key: body.key.map(SecretString),
                     reply: tx,
                 });
                 write_result(&mut stream, wait_reply(&rx))
             }
             Err(_) => write_result(&mut stream, Err("Geçersiz istek".to_string())),
         },
+        ("POST", "/api/cloud/models") => {
+            let (tx, rx) = bounded(1);
+            let _ = cmd_tx.send(DashboardCommand::ListCloudModels { reply: tx });
+            match rx.recv_timeout(Duration::from_secs(12)) {
+                Ok(Ok(models)) => {
+                    let json = serde_json::json!({ "models": models }).to_string();
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &json)
+                }
+                Ok(Err(err)) => write_result(&mut stream, Err(err)),
+                Err(_) => write_result(&mut stream, Err("Sunucu zamanında yanıt vermedi".into())),
+            }
+        }
         ("POST", "/api/profile/reset") => {
             let _ = cmd_tx.send(DashboardCommand::ResetProfile);
             write_response(
@@ -1551,9 +1603,19 @@ mod tests {
         let worker = thread::spawn(move || {
             while let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_secs(3)) {
                 match cmd {
-                    DashboardCommand::SetGeminiKey { key, reply } => {
-                        assert_eq!(key.0, "abc");
+                    DashboardCommand::SetCloud {
+                        service,
+                        model,
+                        key,
+                        reply,
+                        ..
+                    } => {
+                        assert_eq!((service.as_str(), model), ("openai", None));
+                        assert_eq!(key.unwrap().0, "abc");
                         reply.send(Ok(())).unwrap();
+                    }
+                    DashboardCommand::ListCloudModels { reply } => {
+                        reply.send(Err("OpenAI bu anahtarı kabul etmedi".into())).unwrap();
                     }
                     DashboardCommand::ResetAllData { reply } => {
                         reply.send(Err("dosya kilitli".into())).unwrap();
@@ -1572,7 +1634,9 @@ mod tests {
                 ),
             )
         };
-        assert!(post("/api/gemini-key", r#"{"key":"abc"}"#).starts_with("HTTP/1.1 200"));
+        assert!(post("/api/cloud", r#"{"service":"openai","key":"abc"}"#).starts_with("HTTP/1.1 200"));
+        let models = post("/api/cloud/models", "{}");
+        assert!(models.starts_with("HTTP/1.1 400") && models.contains("kabul etmedi"));
         let reset = post("/api/data/reset", "{}");
         assert!(reset.starts_with("HTTP/1.1 400") && reset.contains("dosya kilitli"));
         worker.join().unwrap();

@@ -420,6 +420,7 @@ impl EmbeddingServerProcess {
 
         match cmd.spawn() {
             Ok(child) => {
+                crate::child_guard::end_with_this_process(&child);
                 info!(
                     model = %self.config.model_path.display(),
                     port = self.config.port,

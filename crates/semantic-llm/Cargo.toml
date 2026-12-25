@@ -20,7 +20,7 @@ thiserror.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
 unicode-segmentation.workspace = true
-windows = { workspace = true, features = ["Win32_Networking_WinHttp"] }
+windows = { workspace = true, features = ["Win32_Networking_WinHttp", "Win32_Security", "Win32_System_JobObjects"] }
 
 [dev-dependencies]
 tempfile.workspace = true
