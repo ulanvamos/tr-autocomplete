@@ -79,6 +79,7 @@
     @keyframes pulse { to { opacity: 0.25; } }
     .end { display: flex; align-items: center; gap: 14px; min-width: 0; margin-left: auto; }
     #engine-name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+    header.stacked .nav { order: 3; width: 100%; }
 
     /* TR Flow's own window has no title bar; the page provides the buttons and is dragged by its top. */
     #window-buttons { position: fixed; top: 24px; right: 16px; z-index: 115; display: none; gap: 2px; }
@@ -357,6 +358,9 @@
       #tab-notes > .col { min-height: 420px; }
       .see { display: none; }
       .models-top { flex-direction: column; align-items: flex-start; }
+    }
+    @media (max-width: 760px) {
+      .end { gap: 8px; }
     }
     @media (max-height: 660px) {
       .view { padding-top: 26px; padding-bottom: 22px; }
@@ -869,6 +873,17 @@
     document.querySelectorAll(".nav-item").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
+    /** When one line is not enough, the menu moves down and the buttons stay beside the name. */
+    function fitHeader() {
+      const header = document.querySelector("header");
+      const logo = header.querySelector(".logo");
+      header.classList.remove("stacked");
+      header.classList.toggle("stacked", header.querySelector(".end").offsetTop >= logo.offsetTop + logo.offsetHeight);
+    }
+    const headerFit = new ResizeObserver(fitHeader);
+    headerFit.observe(document.body);
+    headerFit.observe(document.querySelector(".end"));
+
     window.addEventListener("resize", () => {
       moveNavMark(null);
       renderSandboxMirror();
@@ -2234,7 +2249,7 @@
       const full = upd.installing
         ? (upd.progress_pct < 95 ? "İndiriliyor, %" + upd.progress_pct : "Kuruluyor…")
         : upd.can_install ? upd.latest_version + " sürümüne güncelle" : upd.latest_version + " sürümünü indir";
-      setTextIfChanged(btn, upd.installing ? full : upd.can_install ? "Güncelle" : "İndir");
+      setTextIfChanged(btn, upd.installing ? full.replace("İndiriliyor,", "İniyor") : upd.can_install ? "Güncelle" : "İndir");
       btn.title = full;
       btn.setAttribute("aria-label", full);
       if (upd.error && upd.error !== updateError) toast("Güncellenemedi: " + upd.error);
