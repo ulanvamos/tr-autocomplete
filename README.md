@@ -130,4 +130,5 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -SkipBuild
 - **KVKK, Gizlilik ve Kullanım Koşulları:** TR Flow hiçbir kullanıcı verisi veya telemetri toplamaz — detaylar için [PRIVACY.md](./PRIVACY.md).
 - **TR Flow & Kumru-2B Tabanı:** Apache-2.0 ([LICENSE](./LICENSE)).
 - **Yerel AI motoru:** [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), kurulum sırasında resmî sürümünden indirilir.
+- **Pencere:** Microsoft [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/) yükleyicisi ([lisans](./crates/daemon/assets/WebView2Loader-LICENSE.txt)).
 - **Bilge Türev Modelleri:** **Bilge ile geliştirilmiştir / Built with Bilge** — [TÜBİTAK Bilge Community License (`bilge-community-1.0`)](https://www.bilge.gov.tr/license/). Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.

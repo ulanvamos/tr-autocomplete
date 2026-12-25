@@ -88,18 +88,18 @@ checksum = "c3e64b0cc0439b12df2fa678eae89a1c56a529fd067a9115f7827f1fffd22b32"
 
 [[package]]
 name = "core-types"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.21",
  "unicode-normalization",
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "corpus-builder"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "clap",
  "core-types",
@@ -107,7 +107,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
 ]
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "daemon"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "clap",
  "core-types",
@@ -162,9 +162,10 @@ dependencies = [
  "sha2",
  "style-profile",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
+ "webview2-com",
  "win-platform",
  "windows",
 ]
@@ -284,26 +285,26 @@ dependencies = [
 
 [[package]]
 name = "model-format"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "core-types",
  "fst",
  "memmap2",
  "serde",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "nlp-engine"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "core-types",
  "fst",
  "model-format",
  "serde",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -325,11 +326,11 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "overlay-ui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "core-types",
  "crossbeam-channel",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "windows",
  "windows-core",
@@ -420,7 +421,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "replay_eval"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "clap",
  "core-types",
@@ -432,7 +433,7 @@ dependencies = [
  "serde_json",
  "style-profile",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
 ]
@@ -452,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-llm"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "clap",
  "core-types",
@@ -462,7 +463,7 @@ dependencies = [
  "serde_json",
  "style-profile",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "unicode-normalization",
  "unicode-segmentation",
@@ -546,7 +547,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "style-profile"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "bincode",
  "core-types",
@@ -554,7 +555,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "windows",
 ]
@@ -597,11 +598,31 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 2.0.21",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -737,13 +758,49 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
+name = "webview2-com"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "823e7ebcfaea51e78f72c87fc3b65a1e602c321f407a0b36dbb327d7bb7cd921"
+dependencies = [
+ "webview2-com-macros",
+ "webview2-com-sys",
+ "windows",
+ "windows-core",
+ "windows-implement",
+ "windows-interface",
+]
+
+[[package]]
+name = "webview2-com-macros"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67a921c1b6914c367b2b823cd4cde6f96beec77d30a939c8199bb377cf9b9b54"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "webview2-com-sys"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a82bce72db6e5ee83c68b5de1e2cd6ea195b9fbff91cb37df5884cbe3222df4"
+dependencies = [
+ "thiserror 1.0.69",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "win-platform"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "core-types",
  "crossbeam-channel",
  "tempfile",
- "thiserror",
+ "thiserror 2.0.21",
  "tracing",
  "windows",
  "windows-core",

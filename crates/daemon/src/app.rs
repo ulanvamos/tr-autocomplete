@@ -883,6 +883,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     ) {
         Ok((srv, rx)) => {
             write_active_dashboard_url(&srv.url());
+            let url = srv.url();
+            crate::panel_window::listen_for_open_requests(move || {
+                crate::dashboard::open_dashboard_window(&url);
+            });
             if should_open_dashboard {
                 srv.open_window();
             }

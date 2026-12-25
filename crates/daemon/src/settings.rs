@@ -400,12 +400,21 @@ fn wait_for_dashboard_url_file(
     None
 }
 
+/// Shows the window of the running instance; versions before 1.2.1 only have the page to open.
+fn open_running_instance(url: &str) {
+    #[cfg(windows)]
+    if crate::panel_window::request_open() {
+        return;
+    }
+    crate::dashboard::open_browser_window(url);
+}
+
 /// If another instance is already running, opens its live dashboard URL and returns `true`.
 #[must_use]
 pub fn wake_existing_instance_dashboard() -> bool {
     let path = active_dashboard_url_file();
     if let Some(url) = read_valid_dashboard_url(&path) {
-        crate::dashboard::open_dashboard_window(&url);
+        open_running_instance(&url);
         return true;
     }
     false
@@ -420,7 +429,7 @@ pub fn wait_for_existing_instance_dashboard(
 ) -> bool {
     let path = active_dashboard_url_file();
     if let Some(url) = wait_for_dashboard_url_file(&path, timeout, poll_interval) {
-        crate::dashboard::open_dashboard_window(&url);
+        open_running_instance(&url);
         return true;
     }
     false

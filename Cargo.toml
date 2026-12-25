@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -37,6 +37,7 @@ tempfile = "=3.15.0"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_System_Com",
+    "Win32_System_WinRT",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_Registry",
@@ -59,6 +60,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dwm",
 ] }
 windows-core = "0.58"
+webview2-com = "0.34"
 
 # Internal workspace crates
 core-types = { path = "crates/core-types" }

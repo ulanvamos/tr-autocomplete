@@ -11,6 +11,8 @@ use windows::Win32::UI::Shell::{
 /// Covers IDEs, terminals, password managers, spreadsheets, remote desktop clients, and
 /// common game/anti-cheat executables.
 const DENYLISTED_PROCESSES: &[&str] = &[
+    // TR Flow's own window completes text by itself.
+    "trflow.exe",
     // IDEs & code editors
     "code.exe",
     "code - insiders.exe",

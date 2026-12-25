@@ -8,6 +8,8 @@ pub mod hardware;
 pub mod metrics;
 pub mod models;
 pub mod notes;
+#[cfg(windows)]
+pub mod panel_window;
 pub mod runtime;
 pub mod secure_file;
 pub mod settings;

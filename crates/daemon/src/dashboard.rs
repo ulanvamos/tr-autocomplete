@@ -386,10 +386,30 @@ impl Drop for DashboardServer {
     }
 }
 
+/// Opens the dashboard in TR Flow's own window, or in a browser window if WebView2 is missing.
+pub fn open_dashboard_window(url: &str) {
+    #[cfg(windows)]
+    {
+        let (.., width, height, x, y) = compute_centered_window_geometry();
+        let settings =
+            crate::settings::UserSettings::load_or_default(&crate::settings::UserSettings::default_path());
+        let browser_url = url.to_string();
+        crate::panel_window::open(
+            url,
+            crate::panel_window::Placement { x, y, width, height },
+            settings.theme == "dark",
+            FAVICON_PNG_256,
+            move || open_browser_window(&browser_url),
+        );
+    }
+    #[cfg(not(windows))]
+    open_browser_window(url);
+}
+
 /// Launches the dashboard URL in a centered Edge/Chrome `--app` desktop window with a clean
 /// ~16:10 aspect ratio, dedicated profile dir (so window geometry & favicon stick), and a
 /// post-launch Win32 centering + custom icon polisher.
-pub fn open_dashboard_window(url: &str) {
+pub fn open_browser_window(url: &str) {
     let (w_dip, h_dip, x_dip, y_dip, w_px, h_px, x_px, y_px) = compute_centered_window_geometry();
     let app_arg = format!("--app={url}");
     let size_arg = format!("--window-size={w_dip},{h_dip}");

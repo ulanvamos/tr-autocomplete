@@ -80,6 +80,15 @@
     .end { display: flex; align-items: center; gap: 14px; min-width: 0; margin-left: auto; }
     #engine-name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 
+    /* TR Flow's own window has no title bar; the page provides the buttons and is dragged by its top. */
+    #window-buttons { position: fixed; top: 24px; right: 16px; z-index: 115; display: none; gap: 2px; }
+    .own-window #window-buttons { display: flex; }
+    .own-window header { padding-right: 112px; }
+    #window-buttons button { display: grid; place-items: center; width: 38px; height: 40px; border-radius: 10px; transition: background-color 0.16s, color 0.16s; }
+    #window-buttons button:hover { background: var(--fill); }
+    #window-buttons #btn-window-close:hover { background: var(--ink); color: var(--on-ink); }
+    #window-buttons button:active { transform: scale(0.92); }
+
     /* ---------- Buttons and fields ---------- */
     .btn-primary, .btn-secondary, .btn-danger-quiet {
       display: inline-flex;
@@ -293,6 +302,7 @@
 
     @media (max-width: 1080px) {
       header { gap: 14px; padding: 20px 28px 0; }
+      #window-buttons { top: 20px; right: 10px; }
       .nav-item { padding: 7px 9px; font-size: 16px; }
       #engine-name { max-width: 130px; }
       .view { padding: 30px 28px 26px; }
@@ -322,6 +332,14 @@
 </head>
 <body>
   <div id="paint" aria-hidden="true"></div>
+  <div id="window-buttons">
+    <button id="btn-window-minimize" title="Simge durumuna küçült" aria-label="Simge durumuna küçült">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M3 8h10"/></svg>
+    </button>
+    <button id="btn-window-close" title="Kapat (TR Flow arka planda çalışmaya devam eder)" aria-label="Pencereyi kapat">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/></svg>
+    </button>
+  </div>
   <header>
     <div class="logo">TR Flow</div>
     <nav class="nav" aria-label="Bölümler">
@@ -610,6 +628,22 @@
     // Theme persistence (light by default)
     const savedTheme = localStorage.getItem("trflow-theme") || "light";
     document.documentElement.dataset.theme = savedTheme;
+
+    // ==================== WINDOW ====================
+    // Set only in TR Flow's own window; a browser window brings its own title bar.
+    const ownWindow = window.chrome && window.chrome.webview;
+    if (ownWindow) {
+      document.documentElement.classList.add("own-window");
+      document.getElementById("btn-window-minimize").addEventListener("click", (e) => {
+        e.currentTarget.blur();
+        ownWindow.postMessage("minimize");
+      });
+      document.getElementById("btn-window-close").addEventListener("click", () => ownWindow.postMessage("close"));
+      document.addEventListener("mousedown", (e) => {
+        const top = e.clientY < 72 && !e.target.closest("button, a, input, textarea, .modal-shell");
+        if (e.button === 0 && top) ownWindow.postMessage("drag");
+      });
+    }
 
     // ==================== MARKER ====================
     const MARKERS = { flow: "#b9ee1f", notes: "#ff7cc4", models: "#34dbe6", style: "#ffb71c", privacy: "#959dff" };
