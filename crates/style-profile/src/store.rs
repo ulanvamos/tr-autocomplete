@@ -658,6 +658,16 @@ impl LocalStyleProfile {
         )
     }
 
+    /// Takes one rejection of a word that is not learned yet back, now that it was accepted.
+    fn forgive<K: Eq + std::hash::Hash>(rejects: &mut HashMap<K, u32>, key: &K) {
+        if let Some(count) = rejects.get_mut(key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                rejects.remove(key);
+            }
+        }
+    }
+
     /// Observes a single key against promoted/staging maps + salted cross-session hash counters,
     /// enforcing the 3-session gate even across process restarts without writing unpromoted plaintext.
     #[allow(clippy::too_many_arguments)]
@@ -794,13 +804,15 @@ impl StyleProfileStore for LocalStyleProfile {
 
         // Unigram: enforce 3-session promotion gate; boost accepted counter directly on hit.
         let uni_hash = hash_unigram(&salt, app, &norm_word);
+        let uni_key = UnigramKey((app, norm_word.clone()));
+        Self::forgive(&mut self.staging.unpromoted_unigram_rejects, &uni_key);
         if let Some(entry) = Self::observe_key(
             &mut self.promoted.unigrams,
             &mut self.staging.unigrams,
             &mut self.staging_uni_hashes,
             MAX_STAGING_UNI_HASHES,
             &mut self.staging.unpromoted_unigram_rejects,
-            UnigramKey((app, norm_word.clone())),
+            uni_key,
             uni_hash,
             session,
             &self.dirty,
@@ -819,13 +831,15 @@ impl StyleProfileStore for LocalStyleProfile {
         };
 
         let bi_hash = hash_bigram(&salt, app, &prev1, &norm_word);
+        let bi_key = BigramKey((app, prev1.clone(), norm_word.clone()));
+        Self::forgive(&mut self.staging.unpromoted_bigram_rejects, &bi_key);
         if let Some(entry) = Self::observe_key(
             &mut self.promoted.bigrams,
             &mut self.staging.bigrams,
             &mut self.staging_ngram_hashes,
             MAX_STAGING_NGRAM_HASHES,
             &mut self.staging.unpromoted_bigram_rejects,
-            BigramKey((app, prev1.clone(), norm_word.clone())),
+            bi_key,
             bi_hash,
             session,
             &self.dirty,
@@ -839,13 +853,15 @@ impl StyleProfileStore for LocalStyleProfile {
             let prev2_raw = &prev_words[prev_words.len() - 2];
             if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
                 let tri_hash = hash_trigram(&salt, app, &prev2, &prev1, &norm_word);
+                let tri_key = TrigramKey((app, prev2, prev1, norm_word));
+                Self::forgive(&mut self.staging.unpromoted_trigram_rejects, &tri_key);
                 if let Some(entry) = Self::observe_key(
                     &mut self.promoted.trigrams,
                     &mut self.staging.trigrams,
                     &mut self.staging_ngram_hashes,
                     MAX_STAGING_NGRAM_HASHES,
                     &mut self.staging.unpromoted_trigram_rejects,
-                    TrigramKey((app, prev2, prev1, norm_word)),
+                    tri_key,
                     tri_hash,
                     session,
                     &self.dirty,
@@ -2095,5 +2111,19 @@ mod tests {
         assert_eq!(profile.promoted.unigrams[&UnigramKey((APP, "kerem'in".into()))].count, 15);
         assert!(profile.forget_word("Kerem\u{2019}in"));
         assert_eq!(profile.promoted_counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn accepting_a_word_makes_up_for_rejecting_it() {
+        let mut p = LocalStyleProfile::in_memory().unwrap();
+        let prev = ["bu".to_string(), "senin".to_string()];
+        for _ in 0..3 {
+            p.record_rejected(APP, &prev, "için");
+        }
+        assert!(p.score_boost(APP, &prev, "için") < 0.0);
+        for _ in 0..3 {
+            p.record_accepted(APP, &prev, "için");
+        }
+        assert_eq!(p.score_boost(APP, &prev, "için"), 0.0);
     }
 }

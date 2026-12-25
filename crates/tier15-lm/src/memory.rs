@@ -249,6 +249,35 @@ impl MemoryState {
         self.index.valid = false;
     }
 
+    /// Takes one rejection of a word back. Returns `true` if there was one.
+    fn forgive(&mut self, key: &(u8, String), hash_key: &[u8; 16]) -> bool {
+        let mut changed = false;
+        if let Some(count) = self.session_rejects.get_mut(key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.session_rejects.remove(key);
+            }
+            changed = true;
+        }
+        if let Some((count, _)) = self.persisted_rejects.get_mut(hash_key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.persisted_rejects.remove(hash_key);
+            }
+            changed = true;
+        }
+        for map in [&mut self.promoted, &mut self.staging] {
+            if let Some(entry) = map.get_mut(key).filter(|e| e.rejected > 0) {
+                entry.rejected -= 1;
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_index();
+        }
+        changed
+    }
+
     fn rebuild_index(&mut self) {
         let mut entries: Vec<FlatEntry> =
             Vec::with_capacity(self.promoted.len() + self.staging.len());
@@ -454,15 +483,18 @@ impl WordMemory {
         let Some((clean_word, lower)) = sanitize_memory_word(raw_word) else {
             return false;
         };
-        if is_common_word(&lower) {
-            return false;
-        }
         let Ok(mut guard) = self.state.write() else {
             return false;
         };
         let session = guard.current_session;
         let key = (app_tag, lower.clone());
         let hash_key = keyed_hash(&guard.salt, app_tag, &lower);
+        if accepted && guard.forgive(&key, &hash_key) {
+            self.dirty.store(true, Ordering::Release);
+        }
+        if is_common_word(&lower) {
+            return false;
+        }
 
         if let Some(entry) = guard.promoted.get_mut(&key) {
             entry.count = entry.count.saturating_add(1);
@@ -506,11 +538,10 @@ impl WordMemory {
         if ready {
             guard.staging_hashes.remove(&hash_key);
             if let Some(mut promoted_entry) = guard.staging.remove(&key) {
+                // The kept count includes this session's, which the entry has counted as well.
+                guard.session_rejects.remove(&key);
                 if let Some((r, _)) = guard.persisted_rejects.remove(&hash_key) {
-                    promoted_entry.rejected = promoted_entry.rejected.saturating_add(r);
-                }
-                if let Some(r) = guard.session_rejects.remove(&key) {
-                    promoted_entry.rejected = promoted_entry.rejected.saturating_add(r);
+                    promoted_entry.rejected = promoted_entry.rejected.max(r);
                 }
                 guard.promoted.insert(key, promoted_entry);
                 prune_map(&mut guard.promoted, MAX_PROMOTED_ENTRIES, |e| {
@@ -1375,5 +1406,45 @@ mod tests {
         );
         assert!(pref_ms[100] < 0.5, "prefix P50 too slow: {:.3}ms", pref_ms[100]);
         assert!(next_ms[100] < 0.5, "next-word P50 too slow: {:.3}ms", next_ms[100]);
+    }
+
+    #[test]
+    fn accepting_a_word_makes_up_for_rejecting_it() {
+        // A common word is never stored, a rare one is staged, a pinned or old one is promoted.
+        for (word, promote) in [("için", false), ("zorbukale", false), ("zorbukale", true)] {
+            let mem = WordMemory::new();
+            if promote {
+                for _ in 0..3 {
+                    mem.observe_word(word, None, 1, false);
+                    mem.start_new_session();
+                }
+            }
+            for _ in 0..5 {
+                mem.record_rejected(word, 1);
+            }
+            let rejected = mem.rejection_factor_for(word, 1);
+            assert!(rejected < 0.3, "{word}: {rejected}");
+            mem.observe_word(word, None, 1, true);
+            assert!(mem.rejection_factor_for(word, 1) > rejected, "{word}");
+            for _ in 0..5 {
+                mem.observe_word(word, None, 1, true);
+            }
+            assert_eq!(mem.rejection_factor_for(word, 1), 1.0, "{word}");
+            let again = WordMemory::new();
+            again.load_bytes(&mem.to_bytes().unwrap()).unwrap();
+            assert_eq!(again.rejection_factor_for(word, 1), 1.0, "{word} after a restart");
+        }
+    }
+
+    #[test]
+    fn a_rejection_counts_once_when_the_word_is_promoted() {
+        let mem = WordMemory::new();
+        mem.observe_word("zorbukale", None, 1, false);
+        mem.record_rejected("zorbukale", 1);
+        for _ in 0..2 {
+            mem.start_new_session();
+            mem.observe_word("zorbukale", None, 1, false);
+        }
+        assert_eq!(mem.snapshot(|_| false).promoted[0].rejected, 1);
     }
 }
