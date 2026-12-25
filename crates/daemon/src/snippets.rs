@@ -8,7 +8,7 @@ use core_types::snippet::{SnippetMap, TRIGGER};
 use core_types::tr_to_lowercase;
 use tracing::warn;
 
-use crate::secure_file::{self, Stored};
+use crate::secure_file::{self, ReadError, Stored};
 
 const MAX_KEY_CHARS: usize = 24;
 const MAX_TEXT_CHARS: usize = 1000;
@@ -19,6 +19,8 @@ const MAX_SNIPPETS: usize = 200;
 pub struct SnippetStore {
     path: PathBuf,
     shared: SnippetMap,
+    /// The file is there but could not be opened. Saving would destroy what it holds.
+    blocked: bool,
 }
 
 impl SnippetStore {
@@ -28,7 +30,8 @@ impl SnippetStore {
         crate::settings::app_data_dir().join("snippets.dat")
     }
 
-    /// Opens the store. An unreadable file is kept aside and the store starts empty.
+    /// Opens the store. It starts empty if the file cannot be used: a damaged one is moved aside,
+    /// one that cannot be opened stays and is not written over.
     #[must_use]
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
@@ -37,15 +40,21 @@ impl SnippetStore {
             Ok(Some(Stored::Encrypted(bytes) | Stored::Plain(bytes))) => {
                 serde_json::from_slice(&bytes).map_err(|e| e.to_string())
             }
-            Err(e) => Err(e.to_string()),
+            Err(ReadError::Damaged(e)) => Err(e),
+            Err(ReadError::Unreadable(e)) => {
+                warn!(error = %e, "Text shortcuts could not be opened");
+                return Self { path, shared: SnippetMap::default(), blocked: true };
+            }
         };
+        let mut blocked = false;
         let items = loaded.unwrap_or_else(|err| {
             warn!(error = %err, "Text shortcuts could not be loaded");
-            let _ = secure_file::set_aside(&path);
+            blocked = secure_file::set_aside(&path).is_err();
             BTreeMap::new()
         });
         Self {
             path,
+            blocked,
             shared: Arc::new(RwLock::new(items)),
         }
     }
@@ -83,6 +92,7 @@ impl SnippetStore {
 
     /// Deletes a shortcut; returns whether it existed.
     pub fn remove(&mut self, key: &str) -> Result<bool, String> {
+        self.check_writable()?;
         let mut items = self.list();
         let existed = items.remove(key).is_some();
         if existed {
@@ -96,11 +106,23 @@ impl SnippetStore {
         if let Ok(mut live) = self.shared.write() {
             live.clear();
         }
-        secure_file::remove(&self.path).and(secure_file::remove_set_aside(&self.path))
+        let removed = secure_file::remove(&self.path);
+        self.blocked &= removed.is_err();
+        removed.and(secure_file::remove_set_aside(&self.path))
+    }
+
+    fn check_writable(&self) -> Result<(), String> {
+        if self.blocked {
+            return Err(
+                "Kısayol dosyası açılamadı, üzerine yazılmadı. TR Flow'u yeniden başlat.".into()
+            );
+        }
+        Ok(())
     }
 
     /// Saves first, so what is offered while typing is always what is on disk.
     fn replace(&mut self, items: BTreeMap<String, String>) -> Result<(), String> {
+        self.check_writable()?;
         let json = serde_json::to_vec(&items).map_err(|e| format!("Kısayollar yazılamadı: {e}"))?;
         secure_file::write_encrypted(&self.path, &json)?;
         *self
@@ -145,5 +167,46 @@ mod tests {
         again.set("a1", "x").unwrap();
         again.clear_all().unwrap();
         assert!(!path.exists() && again.shared().read().unwrap().is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_is_left_alone_and_changes_say_so() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_DELETE: u32 = 4;
+        // The second kind of lock forbids reading but would allow renaming.
+        for share in [0, SHARE_DELETE] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("snippets.dat");
+            SnippetStore::open(&path).set("adres", "Cadde 12").unwrap();
+            let lock =
+                std::fs::OpenOptions::new().read(true).share_mode(share).open(&path).unwrap();
+            let mut store = SnippetStore::open(&path);
+            drop(lock);
+            assert!(store.set("yeni", "x").is_err());
+            assert!(store.remove("adres").is_err());
+            assert!(store.list().is_empty(), "what was not saved is not offered");
+            assert_eq!(SnippetStore::open(&path).list()["adres"], "Cadde 12");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+            // Deleting everything is what the user asked for, and starts afresh.
+            store.clear_all().unwrap();
+            store.set("yeni", "x").unwrap();
+            assert_eq!(SnippetStore::open(&path).list().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippets.dat");
+        std::fs::write(&path, b"TRFLOW-DPAPI-1\nbozuk").unwrap();
+        let mut store = SnippetStore::open(&path);
+        store.set("yeni", "x").unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.len() == 2 && names.iter().any(|n| n.contains("bozuk-")), "{names:?}");
     }
 }
