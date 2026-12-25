@@ -47,6 +47,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GUITHREADINFO, GWL_STYLE,
 };
 
+use crate::classic_edit;
 use crate::policy::{
     classify_app_category, is_chromium_or_electron, is_fullscreen_game, is_process_denylisted,
     is_sensitive_window_title, normalize_process_basename,
@@ -397,7 +398,8 @@ impl UiaWorker {
         Ok(query_caret_win32_fallback(&stage1))
     }
 
-    /// Up to `chars` characters in front of the caret and the one behind it. `None` if the
+    /// Up to `chars` characters in front of the caret and the one behind it, from UI Automation or
+    /// else from the window itself. `None` if the
     /// application does not tell, or not in time. Only for a field that passed the focus gate.
     pub fn read_around_caret(&self, chars: usize) -> Option<(String, String)> {
         let (reply, answer) = bounded(1);
@@ -511,9 +513,7 @@ fn uia_worker_loop(
                             let _ = reply.send(ctx);
                         }
                         UiaRequest::ReadAroundCaret { chars, reply } => {
-                            let _ = reply.send(
-                                automation.as_ref().and_then(|uia| read_around_caret(uia, chars)),
-                            );
+                            let _ = reply.send(read_around_caret(automation.as_ref(), chars));
                         }
                         UiaRequest::Shutdown => return,
                     }
@@ -571,8 +571,7 @@ fn uia_worker_loop(
                 let _ = reply.send(ctx);
             }
             UiaRequest::ReadAroundCaret { chars, reply } => {
-                let _ = reply
-                    .send(automation.as_ref().and_then(|uia| read_around_caret(uia, chars)));
+                let _ = reply.send(read_around_caret(automation.as_ref(), chars));
             }
         }
     }
@@ -769,7 +768,16 @@ fn query_caret_tier1_uia(uia: &IUIAutomation, fg_hwnd: HWND) -> Option<Tier1Care
     })
 }
 
-fn read_around_caret(uia: &IUIAutomation, chars: usize) -> Option<(String, String)> {
+fn read_around_caret(automation: Option<&IUIAutomation>, chars: usize) -> Option<(String, String)> {
+    automation.and_then(|uia| read_around_caret_uia(uia, chars)).or_else(|| {
+        let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        // SAFETY: Fills a local value for the thread in front.
+        unsafe { GetGUIThreadInfo(0, &mut gui) }.ok()?;
+        classic_edit::read_around_caret(gui.hwndFocus, chars)
+    })
+}
+
+fn read_around_caret_uia(uia: &IUIAutomation, chars: usize) -> Option<(String, String)> {
     // SAFETY: Called exclusively on the MTA COM UIA worker thread.
     unsafe {
         let caret = get_caret_text_range(&uia.GetFocusedElement().ok()?)?;
