@@ -19,12 +19,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
 };
 
-/// When presses are listened to. Changed on the hook thread only, except for `unneeded`.
+/// When presses are listened to. `unneeded` and `forbidden` are also set by the
+/// daemon, the rest only by the hook thread.
 #[derive(Default)]
 pub(crate) struct ClickWatch {
     on: AtomicBool,
     /// Nothing typed here is remembered, e.g. in a game.
     unneeded: AtomicBool,
+    /// TR Flow is paused or switched off for this program. Unlike `unneeded` this stays until the
+    /// opposite is known, whatever comes to the front.
+    forbidden: AtomicBool,
     /// Windows refused, so a press may have been missed.
     blind: AtomicBool,
 }
@@ -32,7 +36,7 @@ pub(crate) struct ClickWatch {
 impl ClickWatch {
     /// Listens from this key on. Returns `false` if a press before it may have been missed.
     pub(crate) fn key(&self, listen: impl FnOnce() -> bool) -> bool {
-        if self.is_on() || self.unneeded.load(Ordering::Acquire) {
+        if self.is_on() || !self.is_needed() {
             return true;
         }
         let on = listen();
@@ -57,8 +61,13 @@ impl ClickWatch {
         self.unneeded.swap(!needed, Ordering::AcqRel) == needed
     }
 
+    /// Returns whether this is news.
+    pub(crate) fn set_allowed(&self, allowed: bool) -> bool {
+        self.forbidden.swap(!allowed, Ordering::AcqRel) == allowed
+    }
+
     pub(crate) fn is_needed(&self) -> bool {
-        !self.unneeded.load(Ordering::Acquire)
+        !self.unneeded.load(Ordering::Acquire) && !self.forbidden.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_on(&self) -> bool {
@@ -234,6 +243,22 @@ mod tests {
         let mut stopped = false;
         watch.focus_changed(|| stopped = true);
         assert!(stopped && !watch.is_on());
+    }
+
+    #[test]
+    fn does_not_listen_while_paused_whatever_comes_to_the_front() {
+        let watch = ClickWatch::default();
+        assert!(watch.set_allowed(false));
+        assert!(!watch.set_allowed(false));
+        watch.focus_changed(|| {});
+        assert!(watch.key(|| panic!("paused")));
+        assert!(!watch.is_needed());
+        watch.set_needed(true);
+        assert!(!watch.is_needed());
+        assert!(watch.set_allowed(true));
+        assert!(watch.is_needed());
+        watch.key(|| true);
+        assert!(watch.is_on());
     }
 
     #[test]

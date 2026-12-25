@@ -46,11 +46,21 @@ pub(crate) fn judge(before: &str, after: &str, typed: &str) -> Place {
 pub(crate) struct AfterClick {
     typed: Option<String>,
     asked: usize,
+    forbidden: bool,
 }
 
 impl AfterClick {
     pub(crate) fn clicked(&mut self) {
-        *self = Self { typed: Some(String::new()), asked: 0 };
+        self.typed = (!self.forbidden).then(String::new);
+        self.asked = 0;
+    }
+
+    /// While reading is not allowed no click is followed, so that nothing is asked.
+    pub(crate) fn set_allowed(&mut self, allowed: bool) {
+        self.forbidden = !allowed;
+        if self.forbidden {
+            self.forget();
+        }
     }
 
     pub(crate) fn forget(&mut self) {
@@ -138,6 +148,23 @@ mod tests {
         word.not_yet();
         word.not_yet();
         assert_eq!(word.follow(&letter("a")), None);
+    }
+
+    #[test]
+    fn nothing_is_asked_while_reading_is_not_allowed() {
+        let mut word = AfterClick::default();
+        word.clicked();
+        word.follow(&letter("m"));
+        word.set_allowed(false);
+        assert_eq!(word.follow(&letter("e")), None);
+        word.clicked();
+        word.follow(&letter("m"));
+        assert_eq!(word.follow(&letter("e")), None);
+        word.set_allowed(true);
+        assert_eq!(word.follow(&letter("r")), None, "the click was not followed");
+        word.clicked();
+        word.follow(&letter("m"));
+        assert_eq!(word.follow(&letter("e")), Some("me"));
     }
 
     #[test]

@@ -42,6 +42,10 @@ pub trait PlatformAdapter: Send {
         false
     }
 
+    /// Tells whether the user lets TR Flow follow what is typed in the window in front. While it is
+    /// paused or switched off for that program, not even the text around the caret is asked for.
+    fn set_reading_allowed(&mut self, _allowed: bool) {}
+
     /// Returns `true` if Windows Hardware Keyboard Text Prediction is enabled in the registry.
     fn is_hwkb_text_prediction_enabled(&self) -> bool;
 }

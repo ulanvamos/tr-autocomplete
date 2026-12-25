@@ -643,6 +643,7 @@ where
     /// Sets global pause state. Pausing immediately hides the overlay and disarms Tab swallow.
     pub fn set_paused(&mut self, paused: bool) -> Result<(), CoreError> {
         self.config.paused = paused;
+        self.share_reading_allowed();
         if paused {
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -776,6 +777,7 @@ where
     /// Sets per-application override enablement (`false` disables autocomplete for that process).
     pub fn set_app_enabled(&mut self, process_name: &str, enabled: bool) -> Result<(), CoreError> {
         self.config.set_process_enabled(process_name, enabled);
+        self.share_reading_allowed();
         if !enabled && self.config.is_process_disabled(&self.focus.process_name) {
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -786,6 +788,7 @@ where
     /// Toggles per-application enablement for `process_name` and returns the new enabled state.
     pub fn toggle_app_enabled(&mut self, process_name: &str) -> Result<bool, CoreError> {
         let now_enabled = self.config.toggle_process_enabled(process_name);
+        self.share_reading_allowed();
         if !now_enabled && self.config.is_process_disabled(&self.focus.process_name) {
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -1461,6 +1464,18 @@ where
         Ok(None)
     }
 
+    /// Tells the platform whether it may read in the window in front. What happens there while it may
+    /// not goes unseen, so what is remembered of the text no longer counts.
+    fn share_reading_allowed(&mut self) {
+        let allowed =
+            !self.config.paused && !self.config.is_process_disabled(&self.focus.process_name);
+        if !allowed {
+            self.input_state.mark_desync();
+            self.last_accepted_meta = None;
+        }
+        self.platform.set_reading_allowed(allowed);
+    }
+
     /// Queries `platform.query_focus()` and enforces hard fail-closed security gates
     /// (`hwnd != 0`, `focus_verified`, `is_editable`, `!is_password`, `!is_denylisted`,
     /// `!is_fullscreen_game`). If any hard gate fails, wipes `InputState` immediately so
@@ -1488,6 +1503,7 @@ where
         }
 
         self.focus = queried;
+        self.share_reading_allowed();
 
         let hard_safe = self.focus.hwnd != 0
             && self.focus.focus_verified
@@ -2188,6 +2204,7 @@ mod tests {
         injections: Vec<InjectionCall>,
         cut_short: bool,
         undo_key_deletes: bool,
+        reading_allowed: Option<bool>,
         hwkb_enabled: bool,
     }
 
@@ -2222,6 +2239,7 @@ mod tests {
                 injections: Vec::new(),
                 cut_short: false,
                 undo_key_deletes: false,
+                reading_allowed: None,
                 hwkb_enabled: false,
             }
         }
@@ -2265,6 +2283,10 @@ mod tests {
 
         fn undo_key_deletes(&self) -> bool {
             self.undo_key_deletes
+        }
+
+        fn set_reading_allowed(&mut self, allowed: bool) {
+            self.reading_allowed = Some(allowed);
         }
 
         fn is_hwkb_text_prediction_enabled(&self) -> bool {
@@ -2774,6 +2796,33 @@ mod tests {
             // Sentences are only remembered whole, and a space at the front says that this one is not.
             assert_eq!(ctrl.input_state().buffer(), buffer);
         }
+    }
+
+    #[test]
+    fn the_platform_knows_when_it_may_not_read() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "m", 100);
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+        ctrl.set_paused(true).unwrap();
+        assert_eq!(ctrl.platform().reading_allowed, Some(false), "at once, not with the next key");
+        type_text(&mut ctrl, "e", 200);
+        assert_eq!(ctrl.platform().reading_allowed, Some(false));
+        ctrl.set_paused(false).unwrap();
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+        assert!(ctrl.input_state().is_desynced(), "nobody saw what happened meanwhile");
+
+        let program = ctrl.focus_state().process_name.clone();
+        ctrl.set_app_enabled(&program, false).unwrap();
+        assert_eq!(ctrl.platform().reading_allowed, Some(false));
+        // Another program comes to the front, and later the first one again.
+        ctrl.platform_mut().focus.process_name = "baska.exe".into();
+        type_text(&mut ctrl, "m", 300);
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+        ctrl.platform_mut().focus.process_name = program.clone();
+        type_text(&mut ctrl, "m", 400);
+        assert_eq!(ctrl.platform().reading_allowed, Some(false));
+        assert!(ctrl.toggle_app_enabled(&program).unwrap());
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
     }
 
     #[test]

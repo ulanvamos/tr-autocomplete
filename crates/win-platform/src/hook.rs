@@ -788,9 +788,20 @@ impl HookThread {
     /// matter.
     pub fn set_clicks_needed(&self, needed: bool) {
         if self.shared.clicks.set_needed(needed) {
-            let window = HWND(self.hwnd.load(Ordering::Acquire));
-            let _ = unsafe { PostMessageW(window, WM_APP_CLICKS_NEEDED, WPARAM(0), LPARAM(0)) };
+            self.clicks_needed_changed();
         }
+    }
+
+    /// Mouse presses are not listened to at all while TR Flow is paused or switched off.
+    pub fn set_reading_allowed(&self, allowed: bool) {
+        if self.shared.clicks.set_allowed(allowed) {
+            self.clicks_needed_changed();
+        }
+    }
+
+    fn clicks_needed_changed(&self) {
+        let window = HWND(self.hwnd.load(Ordering::Acquire));
+        let _ = unsafe { PostMessageW(window, WM_APP_CLICKS_NEEDED, WPARAM(0), LPARAM(0)) };
     }
 
     /// Returns a reference to the bounded receiver of raw hook events.
