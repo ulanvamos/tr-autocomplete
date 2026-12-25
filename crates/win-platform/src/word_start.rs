@@ -3,12 +3,16 @@
 //! After a click nobody knows what is in front of the caret, so nothing is offered until the next
 //! space. Most clicks go into an empty box or behind a space, though, and the application can tell.
 
+use std::collections::VecDeque;
+
 use core_types::{is_apostrophe, EditAction};
 
 /// Nothing is offered for a single letter, and two are harder to mistake for older text.
 const ASK_FROM: usize = 2;
 /// Who does not show the letters by then is not asked again before the next click.
 const ASK_LETTERS: usize = 3;
+/// How often it is asked about the same letters, since it may be about to show them.
+const ASK_TIMES: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
@@ -24,7 +28,7 @@ pub(crate) enum Place {
 
 /// Judges what was typed since the click by the text around the caret. `before` holds one character
 /// more than `typed` if there is one.
-pub(crate) fn judge(before: &str, after: &str, typed: &str) -> Place {
+fn judge(before: &str, after: &str, typed: &str) -> Place {
     // Letters such as "ş" can also be written as a plain letter and a mark that follows it.
     let is_mark = |ch| matches!(ch, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}');
     let in_word = |ch: char| ch.is_alphanumeric() || is_apostrophe(ch) || is_mark(ch);
@@ -39,6 +43,27 @@ pub(crate) fn judge(before: &str, after: &str, typed: &str) -> Place {
         Some(ch) if in_word(ch) => Place::InsideWord,
         Some(_) => Place::WordStart,
     }
+}
+
+/// Where `typed` stands. `read` returns up to so many characters in front of the caret and the one
+/// behind it. `None` if the application does not tell, or not in time.
+pub(crate) fn place_of(
+    typed: &str,
+    read: impl Fn(usize) -> Option<(String, String)>,
+    pause: impl Fn(),
+) -> Option<Place> {
+    let chars = typed.chars().count() + 1;
+    for ask in 0..ASK_TIMES {
+        if ask > 0 {
+            pause();
+        }
+        let (before, after) = read(chars)?;
+        let place = judge(&before, &after, typed);
+        if place != Place::NotYetTyped {
+            return Some(place);
+        }
+    }
+    Some(Place::NotYetTyped)
 }
 
 /// The letters typed since the last click, while it matters.
@@ -67,8 +92,41 @@ impl AfterClick {
         self.typed = None;
     }
 
+    /// Follows the actions of one key, which start at `from`. If the letters since the click turn
+    /// out to be a word of their own, the daemon gets them all at once in place of the last one.
+    pub(crate) fn resume(
+        &mut self,
+        actions: &mut VecDeque<EditAction>,
+        from: usize,
+        more_keys: bool,
+        place_of: impl Fn(&str) -> Option<Place>,
+    ) {
+        for at in from..actions.len() {
+            let timestamp_ms = actions[at].timestamp_ms();
+            let Some(text) = self.follow(&actions[at]).map(str::to_owned) else {
+                continue;
+            };
+            // The application may already show the keys that are waiting here.
+            if more_keys {
+                continue;
+            }
+            match place_of(&text) {
+                // A browser may take long for its first answer only.
+                Some(Place::NotYetTyped) | None => self.not_yet(),
+                Some(Place::InsideWord) => self.forget(),
+                Some(place @ (Place::TextStart | Place::WordStart)) => {
+                    self.forget();
+                    let behind_text = place == Place::WordStart;
+                    actions[at] = EditAction::InsertText { text, timestamp_ms };
+                    actions.insert(at, EditAction::CaretAtWordStart { behind_text, timestamp_ms });
+                    return;
+                }
+            }
+        }
+    }
+
     /// The application was asked and does not show the letters yet, or did not answer.
-    pub(crate) fn not_yet(&mut self) {
+    fn not_yet(&mut self) {
         self.asked += 1;
         if self.asked == ASK_LETTERS {
             self.forget();
@@ -76,7 +134,7 @@ impl AfterClick {
     }
 
     /// Follows a key. Returns the letters since the click if the application should be asked.
-    pub(crate) fn follow(&mut self, action: &EditAction) -> Option<&str> {
+    fn follow(&mut self, action: &EditAction) -> Option<&str> {
         let typed = self.typed.as_mut()?;
         match action {
             EditAction::InsertText { text, .. } => typed.push_str(text),
@@ -148,6 +206,83 @@ mod tests {
         word.not_yet();
         word.not_yet();
         assert_eq!(word.follow(&letter("a")), None);
+    }
+
+    /// Types `keys` one after the other and returns what the daemon gets, with the places the
+    /// application answers in turn.
+    fn typed(word: &mut AfterClick, keys: &str, answers: &[Option<Place>]) -> Vec<String> {
+        let answers = std::cell::RefCell::new(answers.iter());
+        let mut got = Vec::new();
+        for (i, key) in keys.chars().enumerate() {
+            // Something older that is still waiting must stay as it is.
+            let mut actions = VecDeque::from([letter("eski"), letter(&key.to_string())]);
+            word.resume(&mut actions, 1, false, |_| *answers.borrow_mut().next().expect("asked too often"));
+            assert_eq!(actions.pop_front(), Some(letter("eski")));
+            got.extend(actions.into_iter().map(|action| match action {
+                EditAction::InsertText { text, .. } => text,
+                EditAction::CaretAtWordStart { behind_text, .. } => format!("start({behind_text})"),
+                EditAction::NavigationOrMouseDesync { .. } => format!("lost at {i}"),
+                other => format!("{other:?}"),
+            }));
+        }
+        assert_eq!(answers.borrow().len(), 0, "asked too seldom");
+        got
+    }
+
+    #[test]
+    fn the_letters_of_a_new_word_are_handed_over_together() {
+        let mut word = AfterClick::default();
+        assert_eq!(typed(&mut word, "me", &[]), ["m", "e"]);
+        word.clicked();
+        assert_eq!(typed(&mut word, "me", &[Some(Place::WordStart)]), ["m", "start(true)", "me"]);
+        word.clicked();
+        assert_eq!(typed(&mut word, "me", &[Some(Place::TextStart)]), ["m", "start(false)", "me"]);
+        // Late, but not too late.
+        word.clicked();
+        let late = [None, Some(Place::NotYetTyped), Some(Place::WordStart)];
+        assert_eq!(typed(&mut word, "merh", &late), ["m", "e", "r", "start(true)", "merh"]);
+    }
+
+    #[test]
+    fn inside_a_word_or_without_an_answer_the_daemon_gets_what_was_typed() {
+        let mut word = AfterClick::default();
+        word.clicked();
+        assert_eq!(typed(&mut word, "mer", &[Some(Place::InsideWord)]), ["m", "e", "r"]);
+        word.clicked();
+        assert_eq!(typed(&mut word, "merhaba", &[None; ASK_LETTERS]), ["m", "e", "r", "h", "a", "b", "a"]);
+    }
+
+    #[test]
+    fn keys_that_are_waiting_are_asked_about_together() {
+        let mut word = AfterClick::default();
+        word.clicked();
+        for key in ["m", "e", "r"] {
+            word.resume(&mut VecDeque::from([letter(key)]), 0, true, |_| panic!("more keys are waiting"));
+        }
+        assert_eq!(typed(&mut word, "h", &[Some(Place::WordStart)]), ["start(true)", "merh"]);
+    }
+
+    #[test]
+    fn an_application_is_asked_again_until_it_shows_the_letters() {
+        let shown = std::cell::Cell::new(0);
+        let pauses = std::cell::Cell::new(0);
+        let read = |chars: usize| {
+            assert_eq!(chars, 3);
+            shown.set(shown.get() + 1);
+            let before = ["a ", "a m", " me"][shown.get() - 1];
+            Some((before.to_string(), String::new()))
+        };
+        assert_eq!(place_of("me", read, || pauses.set(pauses.get() + 1)), Some(Place::WordStart));
+        assert_eq!((shown.get(), pauses.get()), (3, 2));
+
+        let asked = std::cell::Cell::new(0);
+        let never = |_| {
+            asked.set(asked.get() + 1);
+            Some(("a ".to_string(), String::new()))
+        };
+        assert_eq!(place_of("me", never, || {}), Some(Place::NotYetTyped));
+        assert_eq!(asked.get(), ASK_TIMES);
+        assert_eq!(place_of("me", |_| None, || panic!("no answer")), None);
     }
 
     #[test]

@@ -40,10 +40,9 @@ pub use uia::{evaluate_focus_gate, UiaElementInfo, UiaFocusProbe};
 
 use hook::{HookThread, RawHookEvent};
 use uia::{foreground_thread_id, UiaWorker};
-use word_start::{judge, AfterClick, Place};
+use word_start::{place_of, AfterClick};
 
-/// How often an application is asked for letters it does not show yet, and the pause in between.
-const ASK_TIMES: usize = 4;
+/// Pause before an application is asked again for letters it does not show yet.
 const ASK_PAUSE: Duration = Duration::from_millis(10);
 
 /// Live Windows [`PlatformAdapter`] backed by a dedicated lock-free hook thread and an
@@ -180,51 +179,20 @@ impl WinPlatformAdapter {
         }
     }
 
-    /// If the letters since a click turn out to be a word of their own, the daemon gets them all at
-    /// once in place of the last one. `from` is the first action of this key.
+    /// Asks the application about the letters since a click, if there was one.
     fn resume_after_click(&mut self, from: usize) {
-        for at in from..self.pending_actions.len() {
-            let action = &self.pending_actions[at];
-            let timestamp_ms = action.timestamp_ms();
-            let Some(text) = self.after_click.follow(action).map(str::to_owned) else {
-                continue;
-            };
-            // More keys are waiting, and the application may already show them.
-            if !self.hook_thread.receiver().is_empty() {
-                continue;
+        let more_keys = !self.hook_thread.receiver().is_empty();
+        let mut after_click = std::mem::take(&mut self.after_click);
+        let mut actions = std::mem::take(&mut self.pending_actions);
+        after_click.resume(&mut actions, from, more_keys, |typed| {
+            if !self.query_focus().is_ok_and(|focus| is_remembered(&focus)) {
+                return None;
             }
-            match self.place_of(&text) {
-                // A browser may take long for its first answer only.
-                Some(Place::NotYetTyped) | None => self.after_click.not_yet(),
-                Some(place @ (Place::TextStart | Place::WordStart)) => {
-                    self.after_click.forget();
-                    let behind_text = place == Place::WordStart;
-                    self.pending_actions[at] = EditAction::InsertText { text, timestamp_ms };
-                    self.pending_actions.insert(at, EditAction::CaretAtWordStart { behind_text, timestamp_ms });
-                    return;
-                }
-                Some(Place::InsideWord) => self.after_click.forget(),
-            }
-        }
-    }
-
-    /// Where `typed` stands. `None` if the application does not tell, or not in time.
-    fn place_of(&self, typed: &str) -> Option<Place> {
-        if !self.query_focus().is_ok_and(|focus| is_remembered(&focus)) {
-            return None;
-        }
-        let chars = typed.chars().count() + 1;
-        for ask in 0..ASK_TIMES {
-            if ask > 0 {
-                std::thread::sleep(ASK_PAUSE);
-            }
-            let (before, after) = self.uia_worker.read_around_caret(chars)?;
-            let place = judge(&before, &after, typed);
-            if place != Place::NotYetTyped {
-                return Some(place);
-            }
-        }
-        Some(Place::NotYetTyped)
+            let read = |chars| self.uia_worker.read_around_caret(chars);
+            place_of(typed, read, || std::thread::sleep(ASK_PAUSE))
+        });
+        self.after_click = after_click;
+        self.pending_actions = actions;
     }
 
     fn translate_key_down(
