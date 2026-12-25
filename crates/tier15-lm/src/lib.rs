@@ -13,6 +13,8 @@ pub mod memory;
 pub mod model;
 mod pool;
 pub mod rag;
+#[doc(hidden)]
+pub mod test_support;
 pub mod tokenizer;
 
 pub use gguf::{GgmlDtype, GgufError, GgufFile};

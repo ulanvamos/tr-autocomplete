@@ -29,6 +29,8 @@ pub use client::{
 };
 pub use builtin::{BuiltinProvider, BUILTIN_RULES};
 pub use tier15_lm::{MemoryConfig, WordMemorySnapshot, WordMemorySummaryItem};
+#[doc(hidden)]
+pub use tier15_lm::test_support;
 pub use gguf::space_style;
 pub use embedding::{
     cosine_similarity, delete_vector_cache, l2_normalize, parse_embedding_response,
