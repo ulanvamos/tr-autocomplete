@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>TR Flow: Windows için Türkçe otomatik tamamlama</title>
+  <meta name="description" content="TR Flow, Windows'ta yazdığın her yerde Türkçe cümlenin devamını önerir. Bilgisayarında çalışır, yazdıklarını dışarı göndermez." />
+  <meta name="theme-color" content="#dcf8b0" />
+  <meta property="og:type" content="website" />
+  <meta property="og:locale" content="tr_TR" />
+  <meta property="og:title" content="TR Flow: Yarısını yaz, gerisi gelsin" />
+  <meta property="og:description" content="Windows'ta yazdığın her yerde Türkçe cümlenin devamını önerir. Bilgisayarında çalışır." />
+  <meta property="og:url" content="https://trflow.dev/" />
+  <meta property="og:image" content="https://trflow.dev/paylasim.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="TR Flow: Yarısını yaz, gerisi gelsin" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <link rel="canonical" href="https://trflow.dev/" />
+  <link rel="icon" type="image/svg+xml" href="favicon.svg" />
+  <script>document.documentElement.className = "js";</script>
+  <style>
+    /*
+      Same idea as the app's own window (crates/daemon/src/dashboard.html): a page and a highlighter.
+      A marker stroke means "TR Flow wrote this" or "this is on", nothing else. Each section uses
+      the pen of the app section it describes. --stroke is replaced by a real stroke in the script.
+    */
+    :root {
+      --ink: #17211b;
+      --soft: #3b473f;
+      --mark: #b9ee1f;
+      --page: color-mix(in oklab, var(--mark) 46%, #fff);
+      --stroke: linear-gradient(var(--mark), var(--mark));
+      --line: color-mix(in oklab, var(--ink) 20%, transparent);
+      --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+      --text: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+      --sweep: cubic-bezier(0.5, 0, 0.15, 1);
+      --side: clamp(20px, 5vw, 72px);
+      color-scheme: light;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { scroll-behavior: smooth; -webkit-text-size-adjust: 100%; }
+    body { background: #fff; color: var(--ink); font: 18px/1.55 var(--text); overflow-x: hidden; }
+    button, input, textarea { font: inherit; color: inherit; letter-spacing: inherit; }
+    button { border: 0; background: none; cursor: pointer; }
+    a { color: inherit; font-weight: 600; text-underline-offset: 4px; text-decoration-thickness: 2px; }
+    :focus-visible { outline: 3px solid var(--ink); outline-offset: 3px; border-radius: 8px; }
+    h2 { max-width: 17ch; font: 700 clamp(40px, 6.2vw, 84px)/1.06 var(--display); letter-spacing: -0.038em; text-wrap: balance; }
+    h3 { font: 600 24px/1.3 var(--display); letter-spacing: -0.02em; }
+    .soft { color: var(--soft); }
+    .lead { max-width: 52ch; font-size: 20px; }
+
+    .lime { --mark: #b9ee1f; }
+    .pink { --mark: #ff7cc4; }
+    .cyan { --mark: #34dbe6; }
+    .amber { --mark: #ffb71c; }
+    .violet { --mark: #959dff; }
+    .band { --page: color-mix(in oklab, var(--mark) 46%, #fff); position: relative; padding: clamp(72px, 10vw, 136px) var(--side); background: var(--page); }
+    .band.white { --page: #fff; }
+    /* The next pen starts with an uneven edge over the previous page. */
+    .band:not(.first)::before {
+      content: ""; position: absolute; inset: -21px 0 auto; height: 22px; background: var(--page);
+      clip-path: polygon(0 62%, 7% 40%, 16% 52%, 29% 18%, 41% 34%, 54% 8%, 66% 30%, 78% 14%, 90% 38%, 100% 20%, 100% 100%, 0 100%);
+    }
+    .wrap { max-width: 1240px; margin: 0 auto; }
+
+    .m { padding: 0 0.12em; margin: 0 -0.12em; background: var(--stroke) no-repeat 0 72% / 100% 78%; -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+    /* Headings are half typed; the rest is a suggestion until you reach it. */
+    .js h2 .m { transition: background-size 0.6s var(--sweep) 0.35s, color 0.25s 0.35s; }
+    .js h2:not(.in) .m { background-size: 0 78%; color: color-mix(in oklab, var(--ink) 42%, transparent); }
+
+    .key {
+      display: inline-grid; place-items: center; height: 1.5em; min-width: 1.5em; padding: 0 0.45em;
+      border: 1.5px solid var(--ink); border-bottom-width: 3.5px; border-radius: 0.34em;
+      background: #fff; font: 700 0.82em/1 var(--text); letter-spacing: 0;
+    }
+    .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 58px; padding: 0 28px; border-radius: 15px; background: var(--ink); color: #fff; font: 600 20px/1.2 var(--display); text-decoration: none; transition: transform 0.16s; }
+    .btn:active { transform: scale(0.96); }
+    .btn.small { min-height: 44px; padding: 0 20px; border-radius: 12px; font-size: 17px; }
+
+    /* ---------- Header and the writing page ---------- */
+    header { display: flex; align-items: center; gap: 32px; padding: 22px 0; }
+    .logo { font: 700 22px/1 var(--display); letter-spacing: -0.02em; text-decoration: none; }
+    nav { display: flex; gap: 26px; }
+    nav a { padding: 8px 0; color: var(--soft); font-size: 17px; text-decoration: none; }
+    nav a:hover { color: var(--ink); text-decoration: underline; text-decoration-thickness: 2px; }
+    header .btn { margin-left: auto; }
+    .first { display: flex; flex-direction: column; min-height: 100svh; padding-top: 0; padding-bottom: 56px; }
+    .first .wrap { display: flex; flex: 1; flex-direction: column; width: 100%; }
+    h1 { max-width: 46ch; text-wrap: balance; margin-top: clamp(12px, 5vh, 56px); font: 600 clamp(23px, 2.5vw, 32px)/1.3 var(--display); letter-spacing: -0.02em; }
+    .paper { flex: 1; min-height: clamp(250px, 40vh, 430px); max-height: 520px; margin: 14px 0; display: grid; align-content: center; cursor: text; }
+    .pad { display: grid; font: 600 clamp(46px, 8.6vw, 116px)/1.16 var(--display); letter-spacing: -0.04em; }
+    .pad[data-size="1"] { font-size: clamp(38px, 6.6vw, 88px); }
+    .pad[data-size="2"] { font-size: clamp(30px, 4.6vw, 60px); }
+    .pad[data-size="3"] { font-size: clamp(22px, 3vw, 38px); letter-spacing: -0.02em; }
+    /* The mirror sizes the cell and carries the strokes; the textarea lies exactly on top of it. */
+    .pad > * { grid-area: 1 / 1; min-width: 0; padding-bottom: 0.18em; font: inherit; letter-spacing: inherit; white-space: pre-wrap; overflow-wrap: break-word; }
+    #mirror { min-height: 1.34em; color: transparent; }
+    #write { z-index: 1; width: 100%; height: 100%; border: 0; border-radius: 0; outline: none; background: none; resize: none; overflow: hidden; caret-color: var(--ink); }
+    #write::placeholder { color: var(--ink); opacity: 0.45; }
+    .paper:focus-within { box-shadow: inset 0 -3px var(--ink); }
+    .ghost { color: color-mix(in oklab, var(--ink) 46%, transparent); }
+    .ghost .key { margin-left: 0.5em; color: var(--ink); font-size: 0.3em; vertical-align: 0.7em; letter-spacing: 0; }
+    .under { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 32px; padding-bottom: 16px; border-bottom: 2px solid var(--ink); font-size: 16px; }
+    .under > div { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 20px; }
+    .try { min-height: 32px; font-weight: 600; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 4px; }
+    #accept { display: none; }
+    @media (pointer: coarse) { #accept { display: inline-flex; } .under .keys, .pad .key { display: none; } }
+    #accept:disabled { opacity: 0.35; }
+    .foot { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 24px 56px; padding-top: 24px; }
+    #count { font: 600 clamp(22px, 2.2vw, 28px)/1.3 var(--display); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+    .foot small, .get small { display: block; color: var(--soft); font-size: 15px; }
+    .get { display: grid; gap: 8px; justify-items: start; }
+
+    /* ---------- Turkish ---------- */
+    .fixes { margin-top: clamp(36px, 5vw, 64px); list-style: none; }
+    .fixes li { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); align-items: center; gap: 8px 56px; padding: 24px 0; border-top: 1.5px solid var(--line); }
+    .fixes .say { font: 600 clamp(28px, 3.7vw, 50px)/1.2 var(--display); letter-spacing: -0.03em; overflow-wrap: anywhere; }
+    .fixes s { color: color-mix(in oklab, var(--ink) 60%, transparent); text-decoration-thickness: 3px; }
+
+    /* ---------- Apps ---------- */
+    .apps { margin-top: clamp(32px, 4vw, 52px); }
+    .set { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 54px minmax(0, 1.15fr); align-items: center; gap: 14px 28px; padding: 16px 0; border-top: 1.5px solid var(--line); cursor: pointer; }
+    .set input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+    .set:has(:focus-visible) { outline: 3px solid var(--ink); outline-offset: 2px; border-radius: 8px; }
+    .set .t { font: 600 clamp(24px, 2.7vw, 34px)/1.3 var(--display); letter-spacing: -0.025em; }
+    .verb { position: relative; z-index: 0; white-space: nowrap; }
+    .verb::before { content: ""; position: absolute; z-index: -1; inset: 0.08em -0.18em 0; background: var(--stroke) 0 0 / 100% 100%; transform: scaleX(0); transform-origin: 0 50%; transition: transform 0.34s var(--sweep); }
+    .set:has(:checked) .verb::before { transform: none; }
+    /* Off adds the Turkish negative suffix: öner, önerme. */
+    .set:has(:checked) .neg { display: none; }
+    .sw { position: relative; width: 54px; height: 31px; border: 2.5px solid var(--ink); border-radius: 16px; transition: background-color 0.2s; }
+    .sw::after { content: ""; position: absolute; left: 4px; top: 4px; width: 18px; height: 18px; border-radius: 50%; background: var(--ink); transition: transform 0.25s, background-color 0.2s; }
+    .set:has(:checked) .sw { background: var(--ink); }
+    .set:has(:checked) .sw::after { background: var(--mark); transform: translateX(23px); }
+    .line { min-height: 56px; padding: 13px 18px; border-radius: 12px; background: #fff; font-size: 19px; }
+    .line .key { margin-left: 6px; font-size: 13px; vertical-align: 2px; }
+    .set .ghost { white-space: nowrap; transition: opacity 0.2s; }
+    .set:not(:has(:checked)) .ghost { opacity: 0; }
+    .after { padding: 22px max(0px, 100% - 60ch) 0 0; border-top: 1.5px solid var(--line); }
+
+    /* ---------- Memory ---------- */
+    .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 32px clamp(32px, 6vw, 88px); margin-top: clamp(28px, 4vw, 48px); }
+    .shot { margin-top: clamp(40px, 5vw, 64px); padding: 14px; border-radius: 20px; background: var(--ink); }
+    .shot img { display: block; width: 100%; height: auto; border-radius: 9px; }
+    figcaption { margin-top: 12px; color: var(--soft); font-size: 15px; }
+
+    /* ---------- Models ---------- */
+    table { width: 100%; margin-top: clamp(36px, 5vw, 60px); border-collapse: collapse; text-align: left; }
+    th, td { padding: 20px 28px 20px 0; border-top: 1.5px solid var(--line); vertical-align: baseline; font-weight: 400; }
+    tbody th { width: 33%; font: 600 clamp(22px, 2.2vw, 28px)/1.3 var(--display); letter-spacing: -0.02em; }
+    thead th { padding: 0 28px 10px 0; border: 0; color: var(--soft); font-size: 16px; }
+    td:last-child, th:last-child { padding-right: 0; white-space: nowrap; }
+    .note { max-width: 76ch; margin-top: 24px; color: var(--soft); font-size: 16px; }
+
+    /* ---------- Privacy ---------- */
+    .two ul { margin-top: 12px; padding-left: 1.1em; }
+    .two li { margin-top: 8px; }
+    .two p + p { margin-top: 14px; }
+
+    /* ---------- Download ---------- */
+    .last { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 48px clamp(32px, 6vw, 88px); }
+    .last .get { margin-top: 32px; gap: 14px; }
+    details { border-top: 1.5px solid var(--line); }
+    details:last-of-type { border-bottom: 1.5px solid var(--line); }
+    summary { padding: 18px 0; font: 600 21px/1.35 var(--display); letter-spacing: -0.02em; cursor: pointer; }
+    details p { padding: 0 0 20px; max-width: 58ch; }
+    footer { margin-top: clamp(64px, 8vw, 104px); padding-top: 24px; border-top: 2px solid var(--ink); font-size: 15px; }
+    footer p { max-width: 92ch; color: var(--soft); }
+    footer p:first-child { display: flex; flex-wrap: wrap; gap: 6px 26px; margin-bottom: 14px; color: var(--ink); }
+
+    @media (max-width: 860px) {
+      nav { display: none; }
+      .foot, .two, .last, .fixes li { grid-template-columns: minmax(0, 1fr); }
+      .set { grid-template-columns: minmax(0, 1fr) 54px; }
+      .set .line { grid-column: 1 / -1; }
+      .shot { padding: 7px; border-radius: 12px; }
+      thead { display: none; }
+      tr { display: block; padding: 18px 0; border-top: 1.5px solid var(--line); }
+      tbody th, td { display: block; width: auto; padding: 2px 0; border: 0; }
+      td:last-child { white-space: normal; }
+      td:last-child::before { content: "Ek indirme: "; }
+      .paper { flex: none; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="band first lime" id="yaz">
+      <div class="wrap">
+        <header>
+          <a class="logo" href="#yaz">TR Flow</a>
+          <nav aria-label="Bölümler">
+            <a href="#turkce">Türkçe</a>
+            <a href="#uygulamalar">Uygulamalar</a>
+            <a href="#hafiza">Hafıza</a>
+            <a href="#modeller">Modeller</a>
+            <a href="#gizlilik">Gizlilik</a>
+          </nav>
+          <a class="btn small" href="#indir">İndir</a>
+        </header>
+
+        <h1>TR Flow, Windows’ta yazdığın her yerde Türkçe cümlenin devamını önerir. Burada dene.</h1>
+
+        <div class="paper" id="paper">
+          <div class="pad" id="pad">
+            <div id="mirror" aria-hidden="true"></div>
+            <textarea id="write" rows="1" maxlength="160" spellcheck="false" autocomplete="off" autocapitalize="sentences" autocorrect="off" placeholder="Bir cümle yaz" aria-label="Deneme alanı: Türkçe bir cümle yaz" aria-describedby="hint"></textarea>
+          </div>
+        </div>
+
+        <div class="under">
+          <div>
+            <button class="try" type="button" data-text="Ekteki raporu bil">Ekteki raporu bil</button>
+            <button class="try" type="button" data-text="cok guzel">cok guzel</button>
+            <button class="try" type="button" data-text="Kargoyu şuraya gönder: ;adres">;adres</button>
+          </div>
+          <div id="hint">
+            <span class="keys"><span class="key">→</span> kabul eder</span>
+            <span class="keys"><span class="key">⌫</span> geri alır</span>
+            <button class="btn small" id="accept" type="button" disabled>Kabul et</button>
+          </div>
+        </div>
+        <p id="said" role="status" style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)"></p>
+
+        <div class="foot">
+          <div>
+            <p id="count">Boyanan yerleri TR Flow yazar.</p>
+            <small>Bu deneme küçük bir örnek listeyle çalışır, yazdığın sayfadan çıkmaz. Uygulamada dil modeli var.</small>
+          </div>
+          <div class="get">
+            <a class="btn" href="https://github.com/ulanvamos/tr-autocomplete/releases/download/v1.3.0/TRFlow-v1.3.0-Kurulum.exe">Windows için indir</a>
+            <small>Windows 10 ve 11, 58 MB. Ticari olmayan kullanımda ücretsiz.</small>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band white lime" id="turkce">
+      <div class="wrap">
+        <h2>Türkçenin eklerini <span class="m">de bilir</span></h2>
+        <ul class="fixes">
+          <li><p class="say">İstanbul’<span class="m">da</span></p><p class="soft">Özel ada gelen eki ses uyumuna göre, kesme işaretinden sonra önerir.</p></li>
+          <li><p class="say"><s>cok guzel olmus</s> <span class="m">çok güzel olmuş</span></p><p class="soft">Türkçe harfleri atlayarak hızlı yazarsan kelimeyi düzeltmeyi önerir.</p></li>
+          <li><p class="say">Teşekkür <span class="m">ederim</span> <span class="m">iyi çalışmalar</span></p><p class="soft">Bir kelimeyi kabul edince sıradaki gelir. Aynı tuşa basarak cümleyi bitirebilirsin.</p></li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="band amber" id="uygulamalar">
+      <div class="wrap">
+        <h2>Yazdığın her yerde, <span class="m">istediğin kadar</span></h2>
+        <div class="apps" id="apps">
+          <label class="set"><input type="checkbox" checked /><span class="t">WhatsApp’ta <span class="verb">öner<span class="neg">me</span></span></span><span class="sw"></span><span class="line" aria-hidden="true">Akşam yemeğe geliyor <span class="ghost">musun<span class="key">→</span></span></span></label>
+          <label class="set"><input type="checkbox" checked /><span class="t">Outlook’ta <span class="verb">öner<span class="neg">me</span></span></span><span class="sw"></span><span class="line" aria-hidden="true">Ekteki raporu bilgilerinize <span class="ghost">sunarım<span class="key">→</span></span></span></label>
+          <label class="set"><input type="checkbox" checked /><span class="t">Word’de <span class="verb">öner<span class="neg">me</span></span></span><span class="sw"></span><span class="line" aria-hidden="true">Bu çalışmanın amacı, <span class="ghost">öncelikle<span class="key">→</span></span></span></label>
+          <label class="set"><input type="checkbox" /><span class="t">Tarayıcıda <span class="verb">öner<span class="neg">me</span></span></span><span class="sw"></span><span class="line" aria-hidden="true">Bu filmi daha önce <span class="ghost">izlemiştim<span class="key">→</span></span></span></label>
+          <p class="after">Uygulamada da böyle: istemediğin programda kapatırsın, gerisi çalışmaya devam eder. Parola alanlarında, kod editörlerinde ve terminalde kendiliğinden susar.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="band pink" id="hafiza">
+      <div class="wrap">
+        <h2>Kullandıkça <span class="m">sana benzer</span></h2>
+        <div class="two">
+          <div><h3>Senin kelimelerin</h3><p>Sık kullandığın kelimeleri ve kalıpları öğrenir. Proje adlarını, terimleri ya da kişileri not olarak da ekleyebilirsin.</p></div>
+          <div><h3>Senin kısayolların</h3><p>Adresini “adres” adıyla kaydet. Sonra nerede olursan ol <strong>;adres</strong> yaz, tamamı önerilir.</p></div>
+        </div>
+        <figure>
+          <div class="shot"><img src="hafiza.webp" width="944" height="584" loading="lazy" alt="TR Flow’un Hafıza bölümü: solda yeni not alanı, sağda kayıtlı notlar ve her birinin yanında Sil düğmesi" /></div>
+          <figcaption>Hafıza bölümü, örnek verilerle. Kaydettiği her şeyi okuyabilir, notları ve cümleleri tek tek silebilirsin.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="band cyan" id="modeller">
+      <div class="wrap">
+        <h2>Kurduğun anda <span class="m">hazır</span></h2>
+        <p class="lead" style="margin-top:28px">Türkçe dil modeli uygulamanın içinde gelir. Ekran kartı, hesap ya da ek indirme istemez. Daha güçlüsünü istersen bilgisayarına uygun olanı önerir, tek tıkla kurarsın.</p>
+        <table>
+          <thead><tr><th scope="col">Öneriyi kim üretsin?</th><th scope="col">Kime göre</th><th scope="col">Ek indirme</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><span class="m">Hafif motor</span></th><td>Her bilgisayar. İki işlemci çekirdeğiyle, yaklaşık 13 ms’de önerir.</td><td>Yok</td></tr>
+            <tr><th scope="row">Kumru-Mini-15L</th><td>Ekran kartı zayıf bilgisayarlar. Yaklaşık 50 ms.</td><td>1,05 GB</td></tr>
+            <tr><th scope="row">Kumru-2B</th><td>Hız ve kalite dengesi isteyenler. Yaklaşık 60 ms.</td><td>1,36 GB</td></tr>
+            <tr><th scope="row">Ulanvamos-Bilge-5B</th><td>En yüksek kalite. İyi bir ekran kartı ister.</td><td>2,75 GB</td></tr>
+            <tr><th scope="row">Kendi API’n</th><td>Gemini, OpenAI, Claude ve diğerleri. Cümle, seçtiğin servise gönderilir.</td><td>Yok</td></tr>
+          </tbody>
+        </table>
+        <p class="note">Hafif motor, daha önce görmediği 300 web, haber ve sohbet cümlesinde tuşların %17,8’ini kazandırdı. Kalıp ifadelerin sık geçtiği 24 mesaj ve e-postada kazanç yaklaşık %34-38 oldu. Süreler RTX 4050 Laptop ve Core i5-13420H ile ölçülen ortanca değerlerdir.</p>
+      </div>
+    </section>
+
+    <section class="band violet" id="gizlilik">
+      <div class="wrap">
+        <h2>Yazdıkların bu <span class="m">bilgisayarda kalır</span></h2>
+        <div class="two">
+          <div>
+            <h3>Ne saklar?</h3>
+            <p>Öğrendiği kelimeleri, notlarını ve öneriler sana uysun diye en fazla 500 cümleni. Hepsi şifrelidir ve yalnızca senin Windows oturumunla açılır. Cümle hatırlamayı kapatabilir, her şeyi tek tıkla silebilirsin.</p>
+            <p>Parola, T.C. kimlik numarası, IBAN, kart numarası ve doğrulama kodlarını ayıklar, kaydetmez.</p>
+          </div>
+          <div>
+            <h3>Ne zaman internete bağlanır?</h3>
+            <ul>
+              <li>Açılışta model listesine ve yeni sürüme bakar. Yazdıklarından hiçbir şey göndermez.</li>
+              <li>Sen istersen model ya da güncelleme indirir.</li>
+              <li>Kendi API anahtarını eklersen cümleyi seçtiğin servise gönderir.</li>
+            </ul>
+            <p style="margin-top:16px"><a href="https://github.com/ulanvamos/tr-autocomplete/blob/main/PRIVACY.md">KVKK ve gizlilik metninin tamamı</a></p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band lime" id="indir">
+      <div class="wrap">
+        <div class="last">
+          <div>
+            <h2>Yarısını yaz, <span class="m">gerisi gelsin</span></h2>
+            <div class="get">
+              <a class="btn" href="https://github.com/ulanvamos/tr-autocomplete/releases/download/v1.3.0/TRFlow-v1.3.0-Kurulum.exe">Windows için indir</a>
+              <p>Sürüm 1.3.0, 58 MB. Yönetici izni gerekmez.<br />Kurmadan denemek için <a href="https://github.com/ulanvamos/tr-autocomplete/releases/download/v1.3.0/TRFlow-v1.3.0-win64.zip">zip paketini indir</a>.</p>
+            </div>
+          </div>
+          <div>
+            <details open><summary>Windows uyarı gösterirse ne yapayım?</summary><p>Kurulum dosyası henüz dijital imzalı değil, bu yüzden SmartScreen uyarısı çıkabilir. “Ek bilgi”ye, ardından “Yine de çalıştır”a bas. Dosyanın SHA-256 özeti <a href="https://github.com/ulanvamos/tr-autocomplete/releases/tag/v1.3.0">sürüm sayfasında</a>.</p></details>
+            <details><summary>Ücretli mi?</summary><p>Hayır, ticari olmayan her kullanımda ücretsiz. Ticari kullanım için <a href="https://github.com/ulanvamos/tr-autocomplete">proje sayfasından</a> izin istemen gerekir. Kaynak kodu da orada, herkes okuyabilir.</p></details>
+            <details><summary>İnternetsiz çalışır mı?</summary><p>Evet. Kurduktan sonra öneriler bilgisayarında üretilir. Yalnızca kendi API anahtarını kullanırsan bağlantı gerekir.</p></details>
+            <details><summary>Bilgisayarımı yavaşlatır mı?</summary><p>Hafif motorla boşta yaklaşık 93 MB, yazarken yaklaşık 130 MB bellek kullanır. Büyük modeller daha fazlasını ister. Otomatik ayarda büyük model pildeyken kapanır, hafif motor sürer.</p></details>
+            <details><summary>Mac ya da telefonda var mı?</summary><p>Hayır, TR Flow yalnızca Windows 10 ve 11’de çalışır.</p></details>
+          </div>
+        </div>
+        <footer>
+          <p><a href="https://github.com/ulanvamos/tr-autocomplete">GitHub</a><a href="https://github.com/ulanvamos/tr-autocomplete/releases">Sürümler</a><a href="https://github.com/ulanvamos/tr-autocomplete/blob/main/LICENSE">Lisans</a><a href="https://github.com/ulanvamos/tr-autocomplete/blob/main/PRIVACY.md">Gizlilik</a></p>
+          <p>© 2026 Abdullah Kasım Özkan. TR Flow, PolyForm Noncommercial 1.0.0 ile lisanslıdır. Kumru tabanı Apache-2.0, llama.cpp MIT lisanslıdır. Hafif motorun modeli FineWeb-2 (ODC-BY 1.0) ve OPUS-100 metinleriyle eğitildi. Ulanvamos-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong> (<a href="https://bilge.gov.tr/license">bilge.gov.tr/license</a>), resmî bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir. Bu sayfa çerez ve izleme kullanmaz.</p>
+        </footer>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+
+    // ---------- Marker strokes: the same shape the app draws ----------
+    for (const el of document.querySelectorAll(".band")) {
+      const svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 60' preserveAspectRatio='none'>" +
+        "<path fill='" + getComputedStyle(el).getPropertyValue("--mark").trim() + "' d='M5 7C40 2 90 6 150 3S262 5 296 2L299 12 294 20 300 31 295 41 298 55C250 60 200 54 140 58S50 55 3 59L6 47 0 38 5 27 1 17Z'/>" +
+        "<path stroke='#fff' stroke-opacity='.28' stroke-width='2.2' fill='none' d='M8 17C90 13 190 20 292 14M20 43C120 47 200 40 288 45'/></svg>";
+      el.style.setProperty("--stroke", 'url("data:image/svg+xml,' + encodeURIComponent(svg) + '")');
+    }
+    const seen = new IntersectionObserver((entries) => {
+      for (const e of entries) if (e.isIntersecting) { e.target.classList.add("in"); seen.unobserve(e.target); }
+    }, { rootMargin: "0px 0px -18% 0px" });
+    document.querySelectorAll("h2").forEach((h) => seen.observe(h));
+
+    // ---------- Demo: a tiny next-word table built from these sentences ----------
+    const SENTENCES = `merhaba nasılsın bugün ne yapıyorsun
+merhaba toplantı için teşekkür ederim
+merhaba toplantı saat kaçta başlıyor
+merhaba umarım iyisindir
+ekteki raporu bilgilerinize sunarım iyi çalışmalar dilerim
+ekteki dosyayı inceleyip bana dönebilir misiniz
+ekteki belgeyi imzalayıp gönderebilir misiniz
+teşekkür ederim iyi çalışmalar dilerim
+teşekkür ederim görüşmek üzere
+çok teşekkür ederim iyi günler
+çok teşekkürler görüşürüz
+çok güzel olmuş eline sağlık
+bu çok güzel olmuş
+bugün hava çok güzel
+bugün biraz yoğunum yarın konuşalım
+bugün akşam yemeğe geliyor musun
+akşam yemeğe geliyor musun
+akşam eve geç geleceğim
+akşam için bir planın var mı
+yarın saat kaçta buluşalım
+yarın sabah erkenden yola çıkıyoruz
+yarın görüşürüz iyi geceler
+yarın hava nasıl olacak
+iyi akşamlar nasılsınız
+iyi geceler yarın görüşürüz
+iyi günler dilerim
+iyi hafta sonları dilerim
+iyi bayramlar dilerim
+günaydın nasılsın bugün
+günaydın herkese iyi çalışmalar
+sayın yetkili başvurum hakkında bilgi almak istiyorum
+sipariş hakkında bilgi almak istiyorum
+konu hakkında bilgi verebilir misiniz
+bana yardımcı olabilir misiniz
+bu konuda yardımcı olursanız sevinirim
+bu hafta sonu ne yapıyorsun
+bu akşam ne yapıyorsun
+bu işi yarına kadar bitirebiliriz
+en kısa sürede dönüş yapacağım
+en kısa sürede size dönüş yapacağız
+geri dönüşünüzü bekliyorum
+cevabınızı bekliyorum iyi çalışmalar
+müsait olunca beni arar mısın
+müsait misin bir şey soracağım
+sana bir şey sormak istiyorum
+seni çok özledim
+seni yarın ararım
+size nasıl yardımcı olabilirim
+ben de seni çok özledim
+ben de öyle düşünüyorum
+ben şimdi çıkıyorum birazdan oradayım
+birazdan oradayım beni bekle
+birazdan ararım seni
+şimdi yola çıktım birazdan oradayım
+şu an toplantıdayım sonra arayayım
+şu an müsait değilim
+ne zaman geliyorsun
+ne zaman müsait olursun
+ne yapıyorsun bugün
+nasıl gidiyor her şey yolunda mı
+her şey için teşekkür ederim
+her zaman beklerim
+tamam görüşürüz kendine iyi bak
+tamam yarın konuşuruz
+tabii ki yardımcı olurum
+evet haklısın ben de öyle düşünüyorum
+hayır bugün gelemiyorum
+özür dilerim biraz geciktim
+kusura bakma geç cevap verdim
+doğum günün kutlu olsun nice mutlu yıllara
+geçmiş olsun umarım kısa sürede iyileşirsin
+kolay gelsin iyi çalışmalar
+rica ederim ne demek
+kahve içelim mi
+hafta sonu buluşalım mı
+kargoyu bugün gönderdim yarın elinde olur
+ödevi yarına kadar bitirmem lazım
+İstanbul'da hava nasıl
+İstanbul'dan Ankara'ya gidiyorum
+Türkiye'nin en güzel şehirlerinden biri
+Ankara'da hava çok soğuk
+öğretmenim ödevi ne zaman teslim edeceğiz
+bilgisayarım bozuldu yardımcı olur musun`.split("\n");
+    const SNIPPETS = { ";adres": "Lale Sok. No: 7, Örnek Mahallesi" };
+
+    const lower = (s) => s.replace(/’/g, "'").toLocaleLowerCase("tr");
+    const PLAIN = { ç: "c", ğ: "g", ı: "i", ö: "o", ş: "s", ü: "u" };
+    const plain = (s) => lower(s).replace(/[çğıöşü]/g, (c) => PLAIN[c]);
+    const next = new Map(), vocab = new Map();
+    const bump = (key, word) => {
+      if (!next.has(key)) next.set(key, new Map());
+      next.get(key).set(word, (next.get(key).get(word) || 0) + 1);
+    };
+    for (const s of SENTENCES) {
+      const w = s.split(" ");
+      w.forEach((word, i) => {
+        vocab.set(word, (vocab.get(word) || 0) + 1);
+        if (i) bump(lower(w[i - 1]), word);
+        if (i > 1) bump(lower(w[i - 2] + " " + w[i - 1]), word);
+      });
+    }
+    const known = new Set([...vocab.keys()].map(lower));
+    const best = (map, test) => {
+      let top = null, n = 0;
+      if (map) for (const [w, c] of map) if (c > n && test(w)) { top = w; n = c; }
+      return top;
+    };
+
+    const cased = (word, typed) => typed[0] === lower(typed[0]) ? word : word[0].toLocaleUpperCase("tr") + word.slice(1);
+
+    /** What to show after `text`: { cut, add } replaces the last `cut` characters with `add`. */
+    function suggest(text) {
+      const part = text.match(/\S*$/)[0];
+      if (SNIPPETS[part]) return { cut: part.length, add: SNIPPETS[part] };
+      if (/[.,!?:;]$/.test(part)) return null;
+      const before = text.slice(0, text.length - part.length).trimEnd();
+      const words = /[.!?:]$/.test(before) ? [] : lower(before).replace(/[.,!?:;]/g, " ").split(/\s+/).filter(Boolean);
+      const maps = [next.get(words.slice(-2).join(" ")), next.get(words[words.length - 1])];
+      const find = (test, wide) => best(maps[0], test) || best(maps[1], test) || (wide ? best(vocab, test) : null);
+      if (!part) {
+        const w = words.length ? find(() => true, false) : null;
+        return w && { cut: 0, add: w };
+      }
+      const p = lower(part);
+      if (!known.has(p)) {
+        const w = find((x) => lower(x).startsWith(p), p.length > 1);
+        if (w) return { cut: 0, add: w.slice(p.length) };
+        const q = plain(part);
+        const fix = q.length > 2 && (find((x) => plain(x) === q, true) || find((x) => plain(x).startsWith(q), true));
+        if (fix) {
+          // Words before it that miss their Turkish letters are corrected along with it.
+          let cut = part.length, add = cased(fix, part);
+          for (let rest = text.slice(0, -cut), m; (m = rest.match(/(\S+) $/)); rest = rest.slice(0, -m[0].length)) {
+            const w = known.has(lower(m[1])) ? null : best(vocab, (x) => plain(x) === plain(m[1]));
+            if (!w) break;
+            cut += m[0].length;
+            add = cased(w, m[1]) + " " + add;
+          }
+          return { cut, add };
+        }
+      }
+      return null;
+    }
+
+    const box = $("write"), mirror = $("mirror"), pad = $("pad");
+    let marks = [];      // [start, end, characters saved]
+    let offer = null;
+    let undo = null;     // state before the last accepted suggestion
+    let last = "";
+
+    const node = (tag, cls, text) => {
+      const n = document.createElement(tag);
+      n.className = cls;
+      n.textContent = text;
+      return n;
+    };
+
+    function render() {
+      const text = box.value;
+      const parts = [];
+      let at = 0;
+      for (const [a, b] of marks) {
+        parts.push(text.slice(at, a), node("span", "m", text.slice(a, b)));
+        at = b;
+      }
+      parts.push(text.slice(at));
+      if (offer) {
+        const ghost = node("span", "ghost", (offer.cut ? " " : "") + offer.add);
+        ghost.append(node("span", "key", "→"));
+        parts.push(ghost);
+      }
+      mirror.replaceChildren(...parts);
+      const room = $("paper").clientHeight - 8;
+      for (let size = 0; size < 4; size++) {
+        pad.dataset.size = size;
+        if (mirror.offsetHeight <= room) break;
+      }
+      $("accept").disabled = !offer;
+      const saved = marks.reduce((n, m) => n + m[2], 0);
+      $("count").textContent = saved
+        ? "Bu cümledeki " + text.length + " karakterin " + saved + " tanesini TR Flow yazdı."
+        : "Boyanan yerleri TR Flow yazar.";
+    }
+
+    function changed() {
+      const text = box.value;
+      let same = 0;
+      while (same < text.length && text[same] === last[same]) same++;
+      marks = marks.filter((m) => m[1] <= same);
+      last = text;
+      undo = null;
+      offer = box.selectionStart === text.length ? suggest(text) : null;
+      render();
+    }
+
+    function accept() {
+      if (!offer) return;
+      const text = box.value;
+      undo = { text, marks: marks.slice(), offer };
+      const start = text.length - offer.cut;
+      box.value = last = text.slice(0, start) + offer.add;
+      const from = start + (offer.add[0] === " " ? 1 : 0);
+      marks.push([from, last.length, Math.max(0, offer.add.length - offer.cut)]);
+      $("said").textContent = offer.add.trim() + " eklendi";
+      // Chain: the word after an accepted one is offered straight away.
+      const more = suggest(last + " ");
+      offer = more && { cut: 0, add: " " + more.add };
+      box.setSelectionRange(last.length, last.length);
+      render();
+    }
+
+    box.addEventListener("input", () => { stopShow(); changed(); });
+    box.addEventListener("keydown", (e) => {
+      stopShow();
+      if (e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+      const atEnd = box.selectionStart === box.value.length;
+      if (e.key === "ArrowRight" && offer && atEnd) { e.preventDefault(); accept(); }
+      else if (e.key === "Enter") e.preventDefault();
+      else if (e.key === "Escape" && offer) { offer = null; render(); }
+      else if (e.key === "Backspace" && undo && atEnd) {
+        e.preventDefault();
+        box.value = last = undo.text;
+        ({ marks, offer } = undo);
+        undo = null;
+        render();
+      }
+    });
+    $("accept").addEventListener("click", () => { stopShow(); accept(); });
+    $("paper").addEventListener("click", () => { stopShow(); box.focus(); });
+    for (const b of document.querySelectorAll(".try")) b.addEventListener("click", () => {
+      stopShow();
+      box.value = b.dataset.text;
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+      changed();
+    });
+    addEventListener("resize", render);
+
+    // ---------- Opening: one sentence writes itself, then the page is yours ----------
+    let show = 0;
+    function stopShow() { clearTimeout(show); show = 0; }
+    const LINE = "Merhaba, toplantı için teşekkür ederim";
+    function step() {
+      const text = box.value;
+      if (text === LINE) { show = 0; return; }
+      const fits = offer && !offer.cut && LINE.startsWith(text + offer.add);
+      const typed = text.length - (marks.length ? marks[marks.length - 1][1] : 0);
+      if (fits && typed > 2) {
+        show = setTimeout(() => { accept(); show = setTimeout(step, 520); }, 420);
+        return;
+      }
+      if (fits && marks.length && !typed && text.length + offer.add.length === LINE.length) {
+        show = setTimeout(() => { accept(); show = setTimeout(step, 520); }, 260);
+        return;
+      }
+      box.value = LINE.slice(0, text.length + 1);
+      box.setSelectionRange(box.value.length, box.value.length);
+      changed();
+      show = setTimeout(step, 62);
+    }
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      box.value = "Ekteki raporu bil";
+      changed();
+    } else {
+      render();
+      show = setTimeout(step, 700);
+    }
+  </script>
+</body>
+</html>
