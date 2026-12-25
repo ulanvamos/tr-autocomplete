@@ -1464,13 +1464,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             {
                 if let EditAction::WordBoundary { ch, .. } = &action {
                     if matches!(ch, '.' | '!' | '?' | '\n' | '\r') {
-                        let raw_buf = controller.input_state().buffer();
-                        let last_sentence = raw_buf
-                            .rsplit(['\n', '\r', '.', '!', '?'])
-                            .find(|s| !s.trim().is_empty())
-                            .unwrap_or("")
-                            .trim();
-                        if !last_sentence.is_empty() {
+                        let sentence = crate::notes::last_sentence(controller.input_state().buffer());
+                        if let Some(last_sentence) = sentence {
                             let cat = app_category_short_tr(controller.focus_state().app_category);
                             let added = notes_store
                                 .lock()

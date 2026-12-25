@@ -1488,7 +1488,8 @@ where
 
         if !hard_safe {
             // Never retain password or unverified keystrokes in the shadow buffer or semantic cache.
-            self.input_state.clear();
+            // What follows this key is not a word of its own, so nothing is read until the next one.
+            self.input_state.mark_desync();
             self.last_accepted_meta = None;
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -2612,6 +2613,20 @@ mod tests {
         ctrl.handle_action(EditAction::Backspace { timestamp_ms: 600 })
             .unwrap();
         assert_eq!(ctrl.input_state().buffer(), "teşekkür");
+    }
+
+    #[test]
+    fn the_rest_of_a_word_whose_beginning_was_not_read_is_ignored() {
+        let mut ctrl = make_controller();
+        ctrl.platform_mut().focus.focus_verified = false;
+        type_text(&mut ctrl, "m", 10);
+        ctrl.platform_mut().focus.focus_verified = true;
+        type_text(&mut ctrl, "erhaba", 20);
+        assert_eq!(ctrl.input_state().buffer(), "");
+        ctrl.handle_action(EditAction::WordBoundary { ch: ' ', timestamp_ms: 30 }).unwrap();
+        assert!(ctrl.style().recorded_words.is_empty(), "\"erhaba\" must not be learned");
+        type_text(&mut ctrl, "merh", 40);
+        assert_eq!(ctrl.active_suggestion().unwrap().display_text(), "aba");
     }
 
     fn arrow(ctrl: &mut TestController, up: bool, ts: u64) -> ActionOutcome {

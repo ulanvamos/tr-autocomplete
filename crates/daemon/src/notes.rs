@@ -313,6 +313,17 @@ impl PersonalNotesStore {
     }
 }
 
+/// The last sentence in the typing buffer, unless its beginning is missing. After the caret has
+/// moved, the buffer starts with the space behind the first word it did not read.
+#[must_use]
+pub fn last_sentence(buffer: &str) -> Option<&str> {
+    let piece = buffer
+        .rsplit(['\n', '\r', '.', '!', '?'])
+        .find(|s| !s.trim().is_empty())?;
+    let cut_off = piece.as_ptr() == buffer.as_ptr() && piece.starts_with(char::is_whitespace);
+    (!cut_off).then(|| piece.trim())
+}
+
 /// Loads a notes file; the flag is `true` when it was still plaintext. An unreadable file is
 /// moved aside instead of being overwritten by the next save.
 fn load_payload(path: &Path) -> Option<(NotesFilePayload, bool)> {
@@ -405,6 +416,15 @@ mod tests {
         assert!(kept.file_name().to_string_lossy().contains("bozuk-"));
         store.clear_all().unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_sentence_without_its_beginning_is_not_captured() {
+        assert_eq!(last_sentence("Yarın gel"), Some("Yarın gel"));
+        assert_eq!(last_sentence("Olur. Yarın gel"), Some("Yarın gel"));
+        assert_eq!(last_sentence(" sabah gel"), None);
+        assert_eq!(last_sentence(" sabah gel. Sonra ara"), Some("Sonra ara"));
+        assert_eq!(last_sentence(""), None);
     }
 
     #[test]
