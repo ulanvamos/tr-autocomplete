@@ -1225,7 +1225,12 @@
       const installed = new Set(((modelsSnap && modelsSnap.models) || []).filter((m) => m.installed).map((m) => m.id));
       const isReady = (card) => [card.llm_id, card.rag_id].every((id) => !id || installed.has(id));
       const runtime = modelsSnap && !modelsSnap.llama_server_present && modelsSnap.runtime;
-      const download = (card) => isReady(card) ? "" : fmtSize(card.total_mb + (card.llm_id && runtime ? runtime.package_mb : 0));
+      // The engine that runs the models comes with the first one.
+      const download = (card) => {
+        const engine = runtime && (card.llm_id || card.rag_id) ? runtime.package_mb : 0;
+        const mb = (isReady(card) ? 0 : card.total_mb) + engine;
+        return mb > 0 ? fmtSize(mb) : "";
+      };
       const family = (card) => {
         const model = findModelById(card.llm_id);
         return model ? model.family_id : "";
@@ -1242,7 +1247,7 @@
         ? "Notlarını hatırlayan küçük hafıza modeliyle birlikte kurulur. "
         : "") + "İnerken yazmaya başlayabilirsin.";
       const bestBtn = document.getElementById("btn-hw-best");
-      bestBtn.textContent = isReady(best) ? "Bunu kullan" : "Kur (" + download(best) + " iner)";
+      bestBtn.textContent = download(best) ? "Kur (" + download(best) + " iner)" : "Bunu kullan";
       bestBtn.onclick = () => applyChoice(best, name(best));
 
       const others = document.getElementById("hw-others");
@@ -1256,7 +1261,7 @@
           "</b><p>" + escapeHtml(note(card) + (size ? " " + size + " iner." : "")) + "</p></div>";
         const btn = document.createElement("button");
         btn.className = "btn-secondary sm";
-        btn.textContent = isReady(card) ? "Bunu kullan" : "Bunu kur";
+        btn.textContent = download(card) ? "Bunu kur" : "Bunu kullan";
         btn.addEventListener("click", () => applyChoice(card, name(card)));
         row.appendChild(btn);
         return row;
@@ -1446,6 +1451,7 @@
 
       if (rtBadge) {
         const rt = snap.runtime || {};
+        const hasModel = !!snap.custom_llm_path || !!snap.custom_rag_path || (snap.models || []).some((m) => m.installed);
         const rtText = snap.llama_server_present
           ? "Yerel AI motoru kurulu"
           : rt.installing
@@ -1454,11 +1460,13 @@
               ? "Motor kurulamadı: " + rt.error
               : rt.update_needed
                 ? "Yerel AI motoru eski, Bilge modelleri için güncellenmeli"
-                : "Yerel AI motoru kurulu değil";
+                : hasModel
+                  ? "Yerel AI motoru kurulu değil"
+                  : "Yerel AI motoru ilk modelle birlikte iner (" + fmtSize(rt.package_mb) + ")";
         setTextIfChanged(rtBadge, rtText);
         rtBadge.title = rtText;
         const rtBtn = document.getElementById("btn-install-runtime");
-        setDisplayIfChanged(rtBtn, snap.llama_server_present || rt.installing ? "none" : "inline-flex");
+        setDisplayIfChanged(rtBtn, snap.llama_server_present || rt.installing || !(hasModel || rt.error) ? "none" : "inline-flex");
         setTextIfChanged(rtBtn, (rt.error ? "Tekrar dene" : rt.update_needed ? "Motoru güncelle" : "Motoru kur") + " (" + fmtSize(rt.package_mb) + ")");
       }
       if (customChip) {
@@ -2626,7 +2634,19 @@
     });
 
     document.querySelectorAll("#seg-ai .seg-btn").forEach((b) => {
-      b.addEventListener("click", () => patchSettings({ semantic_mode: b.dataset.ai }, "Tahmin motoru değişti"));
+      b.addEventListener("click", () => {
+        const local = b.dataset.ai === "auto" || b.dataset.ai === "on";
+        if (local && modelsSnap && !modelsSnap.custom_llm_path && !modelsSnap.models.some((m) => m.role === "llm" && m.installed)) {
+          // Nothing to run yet: offer the model that suits this computer.
+          openScannerModal(true, false);
+          return;
+        }
+        patchSettings({ semantic_mode: b.dataset.ai }, "Tahmin motoru değişti");
+        if (local && modelsSnap && !modelsSnap.llama_server_present) {
+          switchTab("models");
+          toast("Modelin hazır ama motoru eksik: Motoru kur düğmesine bas");
+        }
+      });
     });
     document.querySelectorAll("#seg-key .seg-btn").forEach((b) => {
       b.addEventListener("click", () => patchSettings({ accept_key: b.dataset.key }, "Kabul tuşu değişti"));

@@ -820,13 +820,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         &resolved_embedding_model,
     ));
 
-    // A model without the engine (e.g. after updating from v1.0): fetch the engine right away.
-    let uses_local_ai = local_provider_mode(semantic_mode) != SemanticMode::Off;
-    if uses_local_ai && (resolved_llm_model.is_file() || resolved_embedding_model.is_file()) {
-        if let Err(err) = model_manager.runtime().ensure_installed() {
-            warn!(error = %err, "Could not start the local AI runtime installation");
-        }
-    }
+    // The engine is only downloaded together with a model or on request, never at startup.
     let mut reload_pending = !model_manager.runtime().is_present();
     let mut last_reload_check = Instant::now();
 
@@ -1175,9 +1169,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                 }
                                 SemanticMode::Auto | SemanticMode::On => {
                                     if resolved_llm_model.is_file() && !llm_server_path.is_file() {
-                                        if let Err(err) = model_manager.runtime().ensure_installed() {
-                                            warn!(error = %err, "Could not start the local AI runtime installation");
-                                        }
+                                        // Starts by itself once the user has installed the engine.
                                         reload_pending = true;
                                     }
                                     if controller.kumru_provider().is_some() {

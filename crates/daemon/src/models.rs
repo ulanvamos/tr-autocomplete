@@ -360,6 +360,19 @@ impl ModelManager {
 
     /// Resolves the on-disk path (checking canonical filename first, then optional legacy alias).
     /// Rejects truncated or partial files by validating against `spec.expected_bytes`.
+    /// Whether a model of this kind is in use or has been chosen already.
+    pub fn has_model(&self, role: ModelRole) -> bool {
+        let (active, pending) = match role {
+            ModelRole::Llm => (&self.active_llm_file, &self.pending_llm_file),
+            ModelRole::Rag => (&self.active_rag_file, &self.pending_rag_file),
+        };
+        let chosen = pending.lock().is_ok_and(|g| g.is_some());
+        let active = active.lock().map(|g| g.clone()).unwrap_or_default();
+        chosen
+            || (!active.trim().is_empty()
+                && (Path::new(&active).is_file() || self.llm_dir.join(&active).is_file()))
+    }
+
     fn resolve_installed_file(&self, spec: &ModelCatalogSpec) -> Option<(PathBuf, String, u64)> {
         if validate_catalog_filename(&spec.filename).is_ok() {
             let primary = self.llm_dir.join(&spec.filename);
@@ -1344,6 +1357,23 @@ fn set_dl_error(downloads: &Arc<Mutex<HashMap<String, DownloadState>>>, id: &str
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn only_the_first_model_is_chosen_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = ModelManager::new(
+            dir.path().to_path_buf(),
+            dir.path().join("llama-server.exe"),
+            &dir.path().join("yok.gguf"),
+            Path::new(""),
+        );
+        assert!(!mgr.has_model(ModelRole::Llm) && !mgr.has_model(ModelRole::Rag));
+        mgr.set_pending_llm_file("inen.gguf".into());
+        assert!(mgr.has_model(ModelRole::Llm) && !mgr.has_model(ModelRole::Rag));
+        fs::write(dir.path().join("var.gguf"), b"x").unwrap();
+        mgr.set_active_rag_file("var.gguf".into());
+        assert!(mgr.has_model(ModelRole::Rag));
+    }
 
     #[test]
     fn catalog_exposes_all_llm_and_rag_quantizations_and_detects_active_pending_and_custom() {

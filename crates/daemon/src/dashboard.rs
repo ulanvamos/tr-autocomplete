@@ -20,7 +20,7 @@ use tracing::{debug, info, warn};
 
 use crate::hardware::scan_system_and_recommend;
 use crate::metrics::MetricsSnapshot;
-use crate::models::{pick_local_gguf_dialog, ModelManager, ModelRole};
+use crate::models::{pick_local_gguf_dialog, ModelCatalogSpec, ModelManager, ModelRole};
 use crate::notes::PersonalNotesStore;
 use crate::update::UpdateStatus;
 use crate::apps::AppInfo;
@@ -932,8 +932,17 @@ fn handle_connection(
                 );
             };
             match models.map(|m| {
-                m.runtime().ensure_installed()?;
-                m.start_download(&body.id)
+                let spec = m
+                    .find_spec(&body.id)
+                    .ok_or_else(|| format!("Bilinmeyen model kimliği: {}", body.id))?;
+                let first = !m.has_model(spec.role);
+                m.start_download(&body.id)?;
+                // The first model of its kind is put to use without another click.
+                if first {
+                    select_model(m, cmd_tx, &spec);
+                }
+                // One click brings the engine that runs the model along with it.
+                m.runtime().ensure_installed()
             }) {
                 Some(Ok(())) => write_response(
                     &mut stream,
@@ -980,24 +989,8 @@ fn handle_connection(
                     r#"{"error":"Geçersiz model isteği"}"#,
                 );
             };
-            if let Some(spec) = models.and_then(|mgr| mgr.find_spec(&body.id)) {
-                let effective = models
-                    .and_then(|mgr| mgr.effective_filename_for(&body.id))
-                    .unwrap_or_else(|| spec.filename.clone());
-                match spec.role {
-                    ModelRole::Llm => {
-                        if let Some(mgr) = models {
-                            mgr.set_pending_llm_file(effective.clone());
-                        }
-                        let _ = cmd_tx.send(DashboardCommand::SelectLlmModel(effective));
-                    }
-                    ModelRole::Rag => {
-                        if let Some(mgr) = models {
-                            mgr.set_pending_rag_file(effective.clone());
-                        }
-                        let _ = cmd_tx.send(DashboardCommand::SelectRagModel(effective));
-                    }
-                }
+            if let Some((mgr, spec)) = models.and_then(|m| m.find_spec(&body.id).map(|s| (m, s))) {
+                select_model(mgr, cmd_tx, &spec);
                 write_response(
                     &mut stream,
                     "200 OK",
@@ -1494,6 +1487,24 @@ fn is_loopback_host(host: &str) -> bool {
 fn wait_reply(rx: &Receiver<Result<(), String>>) -> Result<(), String> {
     rx.recv_timeout(Duration::from_secs(5))
         .unwrap_or_else(|_| Err("Uygulama zamanında yanıt vermedi".to_string()))
+}
+
+/// Puts a model to use; one that is still downloading starts when it is complete.
+fn select_model(mgr: &ModelManager, cmd_tx: &Sender<DashboardCommand>, spec: &ModelCatalogSpec) {
+    let file = mgr
+        .effective_filename_for(&spec.id)
+        .unwrap_or_else(|| spec.filename.clone());
+    let command = match spec.role {
+        ModelRole::Llm => {
+            mgr.set_pending_llm_file(file.clone());
+            DashboardCommand::SelectLlmModel(file)
+        }
+        ModelRole::Rag => {
+            mgr.set_pending_rag_file(file.clone());
+            DashboardCommand::SelectRagModel(file)
+        }
+    };
+    let _ = cmd_tx.send(command);
 }
 
 fn write_result(stream: &mut TcpStream, res: Result<(), String>) -> std::io::Result<()> {
