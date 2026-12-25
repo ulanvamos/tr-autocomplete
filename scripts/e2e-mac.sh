@@ -18,7 +18,7 @@ text() { events 'get value of text area 1 of scroll area 1 of window 1 of proces
 type_text() { events "keystroke \"$1\""; }
 press() { events "key code $1"; }
 start() {
-    open --stdout "$out/$1.log" --stderr "$out/$1.log" --env RUST_LOG=info /Applications/TRFlow.app --args "${@:2}"
+    open --stdout "$out/$1.log" --stderr "$out/$1.log" --env RUST_LOG=info,mac_platform=debug,daemon::controller=debug /Applications/TRFlow.app --args "${@:2}"
 }
 quit() { pkill -TERM -x TRFlow; sleep 2; }
 
@@ -71,9 +71,8 @@ undone=$(text)
 echo "undone: [$undone]"
 test "$undone" = "$before" || { echo "FAILED: the word was not taken back"; status=1; }
 
-press 51
-sleep 1
-type_text "s"
+# Another word: the one just taken back is not offered again.
+type_text " topla"
 sleep 2
 press 126
 sleep 1
@@ -85,7 +84,7 @@ sleep 1
 listed=$(text)
 echo "from the list: [$listed]"
 case "$listed" in
-    "Merhaba nas"?*) ;;
+    "Merhaba nas topla"?*) ;;
     *) echo "FAILED: nothing was taken from the list"; status=1 ;;
 esac
 
@@ -95,11 +94,11 @@ cat > /tmp/parola.html <<'HTML'
 HTML
 open -a Safari /tmp/parola.html
 sleep 15
-type_text "Merhaba nas"
+type_text "Bugun topla"
 sleep 2
 shot 5-safari
 press 48
-type_text "Merhaba nas"
+type_text "Bugun topla"
 sleep 2
 shot 6-password
 open /Applications/TRFlow.app

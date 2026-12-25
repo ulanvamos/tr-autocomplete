@@ -575,6 +575,8 @@ impl FocusReader {
         }
         probe.hwnd = self.front.window();
         let state = evaluate_focus_gate(&probe);
+        debug!(program = %state.process_name, watched, field = ?probe.uia_verified,
+            verified = state.focus_verified, "looked at the focus");
         let element = element.filter(|_| state.focus_verified);
         *known = Some(Known {
             moment: now,
@@ -599,7 +601,9 @@ impl FocusReader {
             is_end_of_line: true,
             ..CaretContext::default()
         };
-        if let Some(caret) = element.and_then(|e| e.caret()) {
+        let caret = element.and_then(|e| e.caret());
+        debug!(caret = ?caret.as_ref().map(|c| (c.rect, c.bounds, c.is_end_of_line)), "looked for the caret");
+        if let Some(caret) = caret {
             ctx.rect = Some(caret.rect);
             ctx.control_bounds = caret.bounds;
             ctx.is_end_of_line = caret.is_end_of_line;
