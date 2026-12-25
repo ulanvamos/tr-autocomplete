@@ -90,6 +90,18 @@ h1 { max-width: 46ch; text-wrap: balance; margin-top: clamp(12px, 5vh, 56px); fo
 .foot small, .get small { display: block; color: var(--soft); font-size: 15px; }
 .get { display: grid; gap: 8px; justify-items: start; }
 
+/* ---------- Recording ---------- */
+.film { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 696px); align-items: center; gap: 40px clamp(32px, 5vw, 72px); }
+.film h2 { font-size: clamp(38px, 4.6vw, 64px); }
+.film ul { margin-top: 28px; list-style: none; }
+.film li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 14px; margin-top: 12px; font-size: 20px; }
+.film .key { min-width: 2em; margin-top: 0.15em; }
+.film .shot { margin-top: 0; }
+.film video { display: block; width: 100%; height: auto; border-radius: 9px; }
+.film figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 24px; }
+.film figcaption button { color: var(--ink); }
+#kullanim + .band { padding-top: 0; }
+
 /* ---------- Turkish ---------- */
 .fixes { margin-top: clamp(36px, 5vw, 64px); list-style: none; }
 .fixes li { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); align-items: center; gap: 8px 56px; padding: 24px 0; border-top: 1.5px solid var(--line); }
@@ -194,7 +206,7 @@ footer p:first-child { display: flex; flex-wrap: wrap; gap: 6px 26px; margin-bot
 
 @media (max-width: 860px) {
   nav { display: none; }
-  .foot, .two, .last, .steps, .news article, .fixes li { grid-template-columns: minmax(0, 1fr); }
+  .foot, .film, .two, .last, .steps, .news article, .fixes li { grid-template-columns: minmax(0, 1fr); }
   .set { grid-template-columns: minmax(0, 1fr) 54px; }
   .set .line { grid-column: 1 / -1; }
   .shot { padding: 7px; border-radius: 12px; }

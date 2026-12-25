@@ -79,6 +79,22 @@
       </div>
     </section>
 
+    <section class="band white lime" id="kullanim">
+      <div class="wrap film">
+        <div>
+          <h2>Word’de yazarken <span class="m">böyle görünür</span></h2>
+          <ul>
+            <li><span class="key">→</span> Soluk öneriyi kabul eder, sıradaki kelime hemen gelir.</li>
+            <li><span class="key">↑</span> Öneri tutmadıysa diğerlerini açar.</li>
+          </ul>
+        </div>
+        <figure>
+          <div class="shot"><video id="film" src="kullanim.mp4" poster="kullanim.webp" width="668" height="340" muted playsinline controls preload="none" aria-label="Word’de “Ekteki raporu bil” yazılıyor. TR Flow kelimeyi “bilgilerinize” diye tamamlıyor, ardından “sunarım” öneriyor. “Çok teşekkür” yazılınca yukarı okla üç seçenek açılıyor ve “ediyorum” seçiliyor."></video></div>
+          <figcaption><span>TR Flow 1.5.0, Hafif motor. Gerçek ekran kaydı, hızlandırılmadı.</span><button class="try" id="film-button" type="button" hidden>Oynat</button></figcaption>
+        </figure>
+      </div>
+    </section>
+
     <section class="band white lime" id="turkce">
       <div class="wrap">
         <h2>Türkçenin eklerini <span class="m">de bilir</span></h2>
@@ -453,6 +469,21 @@ bilgisayarım bozuldu yardımcı olur musun`.split("\n");
       changed();
     });
     addEventListener("resize", render);
+
+    // ---------- Recording: plays once when it comes into view, then on request ----------
+    const film = $("film"), filmButton = $("film-button");
+    film.controls = false;
+    filmButton.hidden = false;
+    const label = () => { filmButton.textContent = film.ended ? "Yeniden oynat" : film.paused ? "Oynat" : "Durdur"; };
+    for (const e of ["play", "pause", "ended"]) film.addEventListener(e, label);
+    filmButton.addEventListener("click", () => { if (film.paused) film.play(); else film.pause(); });
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      new IntersectionObserver((entries, watch) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        watch.disconnect();
+        film.play().catch(label);
+      }, { threshold: 0.6 }).observe(film);
+    }
 
     // ---------- Opening: one sentence writes itself, then the page is yours ----------
     let show = 0;
