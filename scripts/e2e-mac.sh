@@ -21,7 +21,7 @@ type_text() {
 }
 press() { events "key code $1"; }
 start() {
-    open --stdout "$out/$1.log" --stderr "$out/$1.log" --env RUST_LOG=info,mac_platform=debug,daemon::controller=debug /Applications/TRFlow.app --args "${@:2}"
+    open --stdout "$out/$1.log" --stderr "$out/$1.log" --env NO_COLOR=1 --env RUST_LOG=info,mac_platform=debug,daemon::controller=debug /Applications/TRFlow.app --args "${@:2}"
 }
 quit() { pkill -TERM -x TRFlow; sleep 2; }
 
@@ -107,6 +107,7 @@ sleep 15
 type_text "Merhaba nas"
 sleep 2
 shot 5-safari
+grep "caret=" "$out/web.log" | tail -1
 grep -q "caret=Some" "$out/web.log" || { echo "FAILED: no caret in Safari"; status=1; }
 press 124
 sleep 2

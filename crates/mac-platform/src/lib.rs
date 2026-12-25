@@ -11,12 +11,13 @@ mod focus;
 mod inject;
 mod layout;
 mod tap;
+mod typed;
 
 use std::collections::VecDeque;
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -34,6 +35,7 @@ use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSString
 
 use focus::{FocusReader, FocusWatcher};
 use tap::{KeyFilter, RawEvent, TapThread};
+use typed::LastTyped;
 
 const EVENT_CAPACITY: usize = 512;
 
@@ -102,6 +104,8 @@ pub struct MacPlatformAdapter {
     _tap: TapThread,
     decoder: layout::Decoder,
     pending: VecDeque<EditAction>,
+    /// Behind a lock because the daemon asks for the caret through a shared reference.
+    typed: Mutex<LastTyped>,
 }
 
 impl MacPlatformAdapter {
@@ -126,6 +130,7 @@ impl MacPlatformAdapter {
             _tap: tap,
             decoder: layout::Decoder::default(),
             pending: VecDeque::new(),
+            typed: Mutex::default(),
         })
     }
 
@@ -145,6 +150,17 @@ impl MacPlatformAdapter {
 
     pub fn set_list_open_key(&self, key: ListOpenKey) {
         self.filter.list_open_key.store(key.code(), Ordering::Release);
+    }
+
+    fn typed(&self) -> std::sync::MutexGuard<'_, LastTyped> {
+        self.typed.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hands out the next action, which only now counts as done to the text.
+    fn next_pending(&mut self) -> Option<EditAction> {
+        let action = self.pending.pop_front()?;
+        self.typed().follow(&action);
+        Some(action)
     }
 
     fn translate(&mut self, event: RawEvent) {
@@ -220,7 +236,7 @@ impl PlatformAdapter for MacPlatformAdapter {
             let event = self.rx.try_recv().ok()?;
             self.translate(event);
         }
-        self.pending.pop_front()
+        self.next_pending()
     }
 
     fn recv_event_timeout(&mut self, timeout: Duration) -> Option<EditAction> {
@@ -229,15 +245,19 @@ impl PlatformAdapter for MacPlatformAdapter {
             let event = self.rx.recv_deadline(deadline).ok()?;
             self.translate(event);
         }
-        self.pending.pop_front()
+        self.next_pending()
     }
 
     fn query_focus(&self) -> Result<FocusState, CoreError> {
-        Ok(self.reader.focus())
+        let focus = self.reader.focus();
+        if !focus.focus_verified {
+            self.typed().forget();
+        }
+        Ok(focus)
     }
 
     fn query_caret(&self) -> Result<CaretContext, CoreError> {
-        Ok(self.reader.caret())
+        Ok(self.reader.caret(&mut self.typed()))
     }
 
     fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
@@ -250,7 +270,9 @@ impl PlatformAdapter for MacPlatformAdapter {
         replacement: &str,
         _is_electron: bool,
     ) -> Result<(), CoreError> {
-        inject::inject_replace(backspaces, replacement, || self.watcher.front.target())
+        inject::inject_replace(backspaces, replacement, || self.watcher.front.target())?;
+        self.typed().replace(backspaces, replacement);
+        Ok(())
     }
 
     /// The event tap lets Backspace pass to the application.

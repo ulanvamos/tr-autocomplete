@@ -36,6 +36,7 @@ use crate::ffi::{
     CFRunLoopStop, CFTypeRef, CGRect, Cf, IsSecureEventInputEnabled,
 };
 use crate::tap::{KeyFilter, RawEvent};
+use crate::typed::LastTyped;
 
 /// Longest wait for one answer. A program that hangs must not hold up TR Flow for long.
 const ANSWER_LIMIT_SECS: f32 = 0.1;
@@ -45,6 +46,8 @@ const UNWATCHED_FOR: Duration = Duration::from_millis(250);
 /// How long the first key after a focus change waits for a program that does not say yet what has the
 /// focus. Without it that letter would be lost, and what follows would look like a word of its own.
 const FIRST_ANSWER_WAIT: Duration = Duration::from_millis(150);
+/// Longest wait for an application to show the letters that were typed before the caret is believed.
+const CATCH_UP_WAIT: Duration = Duration::from_millis(80);
 /// How long a clear answer counts in a program that reports its changes. Some forget one.
 const WATCHED_FOR: Duration = Duration::from_secs(1);
 
@@ -350,6 +353,40 @@ impl Element {
         }
     }
 
+    /// Waits until the text in front of the caret ends with what was typed.
+    fn catch_up(&self, typed: &mut LastTyped) {
+        let wanted = typed.len_utf16() as isize;
+        if wanted == 0 {
+            return;
+        }
+        let start = Instant::now();
+        loop {
+            // Not every program lets its text be read; then there is nothing to compare.
+            let Some(caret) = self.get("AXSelectedTextRange").and_then(|v| v.to_range()) else {
+                return;
+            };
+            let at = caret.location + caret.length;
+            let from = (at - wanted).max(0);
+            let before = if at == 0 {
+                Some(String::new())
+            } else {
+                Cf::from_range(CFRange { location: from, length: at - from })
+                    .and_then(|range| self.ask("AXStringForRange", &range))
+                    .and_then(|text| text.to_text())
+            };
+            match before {
+                None => return,
+                Some(text) if typed.fits(&text) => return,
+                Some(_) if start.elapsed() >= CATCH_UP_WAIT => {
+                    // The program has changed the text itself. Waiting for every letter is no use.
+                    typed.forget();
+                    return;
+                }
+                Some(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
     fn get(&self, name: &str) -> Option<Cf> {
         let name = Cf::string(name);
         let mut out = ptr::null();
@@ -612,7 +649,7 @@ impl FocusReader {
         self.look().0
     }
 
-    pub fn caret(&self) -> CaretContext {
+    pub fn caret(&self, typed: &mut LastTyped) -> CaretContext {
         let (focus, element) = self.look();
         let mut ctx = CaretContext {
             app_category: classify_app_category(&focus.process_name, &focus.window_title),
@@ -622,7 +659,10 @@ impl FocusReader {
             is_end_of_line: true,
             ..CaretContext::default()
         };
-        let caret = element.and_then(|e| e.caret());
+        let caret = element.and_then(|e| {
+            e.catch_up(typed);
+            e.caret()
+        });
         debug!(caret = ?caret.as_ref().map(|c| (c.rect, c.bounds, c.is_end_of_line)), "looked for the caret");
         if let Some(caret) = caret {
             ctx.rect = Some(caret.rect);
@@ -698,6 +738,6 @@ mod tests {
     fn nothing_in_front_means_nothing_is_suggested() {
         let reader = FocusReader::new(Arc::default());
         assert!(!reader.focus().can_suggest());
-        assert_eq!(reader.caret().rect, None);
+        assert_eq!(reader.caret(&mut LastTyped::default()).rect, None);
     }
 }
