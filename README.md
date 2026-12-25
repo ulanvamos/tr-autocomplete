@@ -25,11 +25,11 @@ Klavye & Odak (WH_KEYBOARD_LL + UIA Fail-Closed Parola/Uygulama Kapısı)
   │    + TR-Flow-30M: uygulamanın içinde, 2 işlemci çekirdeğinde çalışan 33 MB'lık dil modeli
   │
   ├──▶ Katman 2 · Yerel Türkçe LLM (llama-server, prizde otomatik / pilde kapalı)
-  │      Ulanvamos-Bilge-5B WSP · Kumru-2B WSP · Kumru-Mini-15L WSP
+  │      TRFlow-Bilge-5B WSP · TRFlow-Kumru-2B WSP · TRFlow-Kumru-Mini-15L WSP
   │      (İsteğe bağlı: kendi API anahtarın)
   │
   └──▶ Katman 3 · Kişisel Hafıza & Auto-RAG
-         Ulanvamos-Bilge-Mini-13L RAG / Ulanvamos-Bilge-1B RAG
+         TRFlow-Bilge-Mini-13L RAG / TRFlow-Bilge-1B RAG
          Kişisel notlar + PII/parola filtrelenmiş cümleler → Hibrit RRF bağlamı
   │
   ▼
@@ -64,11 +64,11 @@ Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek 
 
 | Rol | Model | Repo | Quantizationlar |
 | :--- | :--- | :--- | :--- |
-| **LLM · 5B** | `Ulanvamos-Bilge-5B WSP` *(24L / 5.21B)* | [`ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-5b-tr-autocomplete-wsp-gguf) | `Q4_K_M`, `IQ4_XS`, `IQ3_M` |
-| **LLM · 2B** | `Kumru-2B WSP` *(18L / 2.38B)* | [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) · [`kumru-2b-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-2b-tr-autocomplete-gguf) | `Q8_0`, `Q5_K_M`, `Q4_K_M`, `IQ4_XS` |
-| **LLM · 15L** | `Kumru-Mini-15L WSP` *(15L / 2.03B)* | [`ulanvamos/kumru-mini-tr-autocomplete-gguf`](https://huggingface.co/ulanvamos/kumru-mini-tr-autocomplete-gguf) | `IQ4_XS` |
-| **RAG · 13L** | `Ulanvamos-Bilge-Mini-13L RAG` *(13L / 1.09B)* | [`ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-mini-13l-rag-gguf) | `Q8_0`, `Q4_K_M`, `Q3_K_M` |
-| **RAG · 16L** | `Ulanvamos-Bilge-1B RAG` *(16L / 1.27B)* | [`ulanvamos/ulanvamos-bilge-1b-rag-gguf`](https://huggingface.co/ulanvamos/ulanvamos-bilge-1b-rag-gguf) | `Q4_K_M`, `IQ4_XS`, `Q3_K_M` |
+| **LLM · 5B** | `TRFlow-Bilge-5B WSP` *(24L / 5.21B)* | [`ulanvamos/TRFlow-Bilge-5B-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Bilge-5B-WSP-GGUF) | `Q4_K_M`, `IQ4_XS`, `IQ3_M` |
+| **LLM · 2B** | `TRFlow-Kumru-2B WSP` *(18L / 2.38B)* | [`ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF) · [`TRFlow-Kumru-2B-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Kumru-2B-WSP-GGUF) | `Q8_0`, `Q5_K_M`, `Q4_K_M`, `IQ4_XS` |
+| **LLM · 15L** | `TRFlow-Kumru-Mini-15L WSP` *(15L / 2.03B)* | [`ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Kumru-Mini-WSP-GGUF) | `IQ4_XS` |
+| **RAG · 13L** | `TRFlow-Bilge-Mini-13L RAG` *(13L / 1.09B)* | [`ulanvamos/TRFlow-Bilge-Mini-13L-RAG-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Bilge-Mini-13L-RAG-GGUF) | `Q8_0`, `Q4_K_M`, `Q3_K_M` |
+| **RAG · 16L** | `TRFlow-Bilge-1B RAG` *(16L / 1.27B)* | [`ulanvamos/TRFlow-Bilge-1B-RAG-GGUF`](https://huggingface.co/ulanvamos/TRFlow-Bilge-1B-RAG-GGUF) | `Q4_K_M`, `IQ4_XS`, `Q3_K_M` |
 
 ### Kıyas Özeti (400 Görünmeyen Türkçe Cümle)
 
@@ -76,7 +76,7 @@ Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek 
 | :--- | ---: | ---: | ---: | ---: |
 | `vngrs/Kumru-2B-Base` | 1.36 GB | 21.25% | 35.50% | 12.00% |
 | `BILGEM-AI/Bilge-9B-base` *(Baz Model)* | ~5.5 GB | 28.75% | 42.00% | 26.50% |
-| **`Ulanvamos-Bilge-5B WSP`** | **2.76 GB** (`IQ4_XS`) | **23.75%** | **37.25%** | **21.75% (1.81×)** |
+| **`TRFlow-Bilge-5B WSP`** | **2.76 GB** (`IQ4_XS`) | **23.75%** | **37.25%** | **21.75% (1.81×)** |
 
 ### Gerçek Donanım Ölçümleri
 

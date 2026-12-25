@@ -483,9 +483,8 @@ mod tests {
         let s = UserSettings {
             accept_key: "tab".to_string(),
             semantic_mode: "on".to_string(),
-            selected_llm_file: "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf"
-                .to_string(),
-            selected_rag_file: "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf".to_string(),
+            selected_llm_file: "trflow-bilge-5b-wsp-IQ4_XS-imatrix.gguf".to_string(),
+            selected_rag_file: "trflow-bilge-mini-13l-rag-Q4_K_M.gguf".to_string(),
             settle_delay_ms: 210,
             chain_suggestions: false,
             show_alternatives: false,
@@ -512,19 +511,19 @@ mod tests {
     fn friendly_model_labels_cover_all_tiers() {
         assert_eq!(
             friendly_model_label(Path::new(
-                "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf"
+                "./artifacts/llm/trflow-bilge-5b-wsp-IQ4_XS-imatrix.gguf"
             )),
             "Bilge-5B WSP"
         );
         assert_eq!(
             friendly_model_label(Path::new(
-                "./artifacts/llm/kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf"
+                "./artifacts/llm/trflow-kumru-2b-wsp-Q4_K_M-imatrix.gguf"
             )),
             "Kumru-2B WSP"
         );
         assert_eq!(
             friendly_model_label(Path::new(
-                "./artifacts/llm/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf"
+                "./artifacts/llm/trflow-kumru-mini-15l-wsp-IQ4_XS-imatrix.gguf"
             )),
             "Kumru-15L WSP"
         );
