@@ -1905,6 +1905,9 @@ where
             c
         };
 
+        // Typing takes a moment, and the word would appear on top of its own suggestion.
+        let _ = self.clear_and_hide();
+
         match &suggestion {
             Suggestion::AppendSuffix { suffix, .. } => {
                 let typed = self.platform.inject_append(suffix);
@@ -2158,6 +2161,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
 
+    thread_local! {
+        /// What happened on the screen, in order.
+        static EVENTS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum InjectionCall {
         Append(String),
@@ -2231,6 +2239,7 @@ mod tests {
             if self.cut_short {
                 return Err(CoreError::Platform("cut short".into()));
             }
+            EVENTS.with_borrow_mut(|e| e.push("typed"));
             self.injections.push(InjectionCall::Append(text.to_string()));
             Ok(())
         }
@@ -2401,6 +2410,9 @@ mod tests {
         }
 
         fn hide(&mut self) -> Result<(), CoreError> {
+            if self.visible {
+                EVENTS.with_borrow_mut(|e| e.push("hidden"));
+            }
             self.hide_count += 1;
             self.visible = false;
             Ok(())
@@ -2742,6 +2754,15 @@ mod tests {
         assert!(ctrl.active_suggestion().is_some());
         ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 700 }).unwrap();
         assert_eq!(ctrl.platform().injections, [InjectionCall::Append("aba".into())]);
+    }
+
+    #[test]
+    fn the_suggestion_is_gone_before_the_accepted_word_is_typed_over_it() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "merh", 100);
+        EVENTS.take();
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        assert_eq!(EVENTS.take()[..2], ["hidden", "typed"]);
     }
 
     #[test]
