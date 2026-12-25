@@ -219,6 +219,10 @@ pub struct CliArgs {
     #[arg(long, hide = true)]
     pub install: bool,
 
+    /// Write why an installation failed to this file instead of showing it; the installer does.
+    #[arg(long, hide = true)]
+    pub report: Option<PathBuf>,
+
     /// Remove the installed TR Flow.
     #[arg(long, hide = true)]
     pub uninstall: bool,
@@ -1669,7 +1673,10 @@ pub fn run_app(gui_mode: bool) -> ExitCode {
             return match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(msg) => {
-                    crate::install::show_error(&msg);
+                    let told = args.report.is_some_and(|f| std::fs::write(f, &msg).is_ok());
+                    if !told {
+                        crate::install::show_error(&msg);
+                    }
                     ExitCode::FAILURE
                 }
             };

@@ -11,4 +11,4 @@ path = "src/main.rs"
 [dependencies]
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Foundation_Numerics"] }
