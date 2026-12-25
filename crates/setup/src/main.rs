@@ -7,6 +7,7 @@
 mod steps;
 #[cfg(windows)]
 mod window;
+#[cfg(any(windows, test))]
 mod zip;
 
 #[cfg(windows)]

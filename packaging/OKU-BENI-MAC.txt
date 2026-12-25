@@ -1,0 +1,22 @@
+TR FLOW, MAC DENEME SÜRÜMÜ
+M serisi işlemcili Mac'ler, macOS 13 ve sonrası.
+
+KURULUM
+1. TRFlow simgesini yanındaki Applications (Uygulamalar) klasörüne sürükle.
+2. Uygulamalar'dan TRFlow'u aç. macOS geliştiriciyi doğrulayamadığını söyler ve açmaz.
+3. Sistem Ayarları > Gizlilik ve Güvenlik sayfasının altında TRFlow için "Yine de Aç"ı seç.
+4. TR Flow senden Erişilebilirlik izni ister. "Listeyi aç"a bas ve TRFlow'u aç konumuna getir.
+   Tuşları okumak, imlecin yerini bulmak ve öneriyi yazmak bu izinle olur.
+5. Bir uygulamada yazmaya başla. Soluk öneriyi sağ ok tuşu kabul eder.
+
+BİLMEN GEREKENLER
+- Yeni bir deneme sürümü kurunca izin eski sürüme bağlı kalır. Erişilebilirlik listesinde TRFlow'u
+  seçip eksi düğmesiyle kaldır, sonra programı açıp yeniden izin ver.
+- macOS "TRFlow, Anahtar Zinciri'ndeki gizli bilgiyi kullanmak istiyor" derse Mac parolanı girip
+  Her Zaman İzin Ver'i seç. Notların ve öğrendikleri o anahtarla şifrelidir.
+- Pencereyi kapatmak TR Flow'u kapatmaz; menü çubuğundaki simgesinden çıkabilirsin.
+- Kendini güncellemez.
+
+KALDIRMA
+Menü çubuğundan Çıkış'ı seç ve TRFlow'u Uygulamalar'dan sil. Veriler:
+~/Library/Application Support/TRFlow

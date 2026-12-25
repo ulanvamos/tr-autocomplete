@@ -1035,7 +1035,11 @@ pub(crate) fn matvec_chunk(
 }
 
 #[inline]
+#[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
 fn dot_q8_0_q8_0_scalar(row: &[u8], qx: &[i8], x_scales: &[f32]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    return crate::neon::dot_q8_0_q8_0(row, qx, x_scales);
+
     let mut sum = 0.0f32;
     for (b_idx, blk) in row.chunks_exact(34).enumerate() {
         let scale_w = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));

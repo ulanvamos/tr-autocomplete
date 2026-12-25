@@ -10,6 +10,8 @@
 
 pub mod gguf;
 pub mod model;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod pool;
 pub mod rag;
 pub mod tokenizer;
