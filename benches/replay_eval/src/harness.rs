@@ -470,7 +470,10 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                 if top3.iter().take(3).any(matches_next) {
                     acc.next_word_top3_hits += 1;
                 }
-                let answer = options.llm.as_ref().and_then(|l| l.local_answer(controller.input_state()));
+                let answer = options
+                    .llm
+                    .as_ref()
+                    .and_then(|l| l.local_answer_for_app(controller.input_state(), scenario.app_category));
                 if let Some((answer, rules)) = answer {
                     let tier1 = next_word_top_k.map_or_else(Vec::new, |f| {
                         f(

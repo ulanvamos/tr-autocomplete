@@ -11,6 +11,7 @@ use std::sync::Arc;
 use core_types::tr_to_lowercase;
 
 use crate::gguf::{f16_to_f32, GgmlDtype, GgufError, GgufFile};
+use crate::memory::ContextualWordMemory;
 use crate::pool::MatvecPool;
 use crate::tokenizer::BpeTokenizer;
 
@@ -89,6 +90,9 @@ pub struct NextWords {
     followed: Vec<(String, Piece)>,
     /// Tokens the model had to read for this answer.
     pub tokens_read: usize,
+    /// Unit-L2 normalized final RMSNorm hidden state (`hidden_size`-dim) right before `lm_head`,
+    /// captured for free during `next_words()` for kNN-LM contextual word memory lookup & learning.
+    pub context_hidden: Vec<f32>,
 }
 
 /// What of [`NextWords`] agrees with the letters typed so far.
@@ -591,6 +595,9 @@ impl Tier15Model {
         // Only words can follow the typed space, so compute ONLY `word_index` rows of `lm_head`!
         let (tokens_read, base_pos) =
             self.eval_prompt_with_mode(state, prompt, LogitsMode::Subset(&self.word_index_ids));
+        // Capture unit-L2 normalized final RMSNorm hidden state (`state.xb`) for kNN-LM memory
+        // before follow-up steps overwrite `state.xb` — zero extra forward passes!
+        let context_hidden = normalize_unit_vec(&state.xb);
         let n_words = self.word_index_ids.len();
         let mut probs = vec![0.0f32; n_words];
         softmax_slice(&state.exp_buf[..n_words], &mut probs);
@@ -669,7 +676,190 @@ impl Tier15Model {
                 followed.push((lower, piece));
             }
         }
-        NextWords { probs, followed, tokens_read }
+        NextWords { probs, followed, tokens_read, context_hidden }
+    }
+
+    /// Returns `true` if `lower` is directly represented as a single space-prefixed word token
+    /// in this model's BPE vocabulary (`word_index`).
+    #[must_use]
+    pub fn has_word_start(&self, lower: &str) -> bool {
+        let idx = self.word_index.partition_point(|(w, _)| w.as_str() < lower);
+        self.word_index
+            .get(idx)
+            .is_some_and(|(w, _)| w.as_str() == lower)
+    }
+
+    /// Computes the unit-L2 normalized final RMSNorm hidden state at the end of `prompt`
+    /// without running the LM head, reusing incremental KV cache in `state`.
+    pub fn context_vector(&self, state: &mut InferenceState, prompt: &str) -> Vec<f32> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let _ = self.eval_prompt_with_mode(state, trimmed, LogitsMode::None);
+        normalize_unit_vec(&state.xb)
+    }
+
+    /// Computes the unit-L2 normalized final RMSNorm hidden state at the end of `prompt`
+    /// using an isolated compact temporary state (never disturbs the active typing KV cache).
+    pub fn context_vector_isolated(&self, prompt: &str) -> Vec<f32> {
+        let trimmed = prompt.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut tokens = self.tokenizer.encode(trimmed, false);
+        let max_len = self.config.max_seq_len.min(128);
+        if tokens.len() > max_len {
+            let start = tokens.len() - max_len;
+            tokens.drain(..start);
+        }
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        let mut st = InferenceState::new_compact(&self.config, tokens.len(), false);
+        for (pos, &tok) in tokens.iter().enumerate() {
+            self.forward_token_mode(&mut st, tok, pos, LogitsMode::None);
+        }
+        normalize_unit_vec(&st.xb)
+    }
+
+    /// Like [`Self::pieces`], fused with the user's [`ContextualWordMemory`] (kNN-LM contextual
+    /// interpolation at word boundaries, personal OOV prefix injection mid-word, and rejection damping).
+    #[must_use]
+    pub fn pieces_with_memory(
+        &self,
+        next: &NextWords,
+        typed: &str,
+        limit: usize,
+        memory: Option<&ContextualWordMemory>,
+        app_tag: u8,
+        prev_word: Option<&str>,
+    ) -> Fitting {
+        let mut fitting = self.pieces(next, typed, limit);
+        let Some(mem) = memory else {
+            return fitting;
+        };
+        let typed_lower = tr_to_lowercase(typed);
+        let query = mem.query(&next.context_hidden, app_tag, &typed_lower, prev_word, limit.min(16));
+
+        // 1. Apply rejection damping to base LM pieces only when rejections actually exist (0-lock fast path!).
+        if mem.has_rejections() {
+            let mut removed_mass = 0.0f32;
+            for piece in &mut fitting.pieces {
+                let low = tr_to_lowercase(&piece.word);
+                let damp = query
+                    .rejections
+                    .get(&low)
+                    .copied()
+                    .unwrap_or_else(|| mem.rejection_factor_for(&low, app_tag));
+                if damp < 0.999 {
+                    let next_p = piece.prob * damp;
+                    removed_mass += piece.prob - next_p;
+                    piece.prob = next_p;
+                }
+            }
+            fitting.all = (fitting.all - removed_mass).max(0.0);
+        }
+
+        // 2. Fuse personal kNN-LM / OOV candidates.
+        if typed_lower.is_empty() {
+            if query.lambda > 0.0 && !query.candidates.is_empty() {
+                let keep = 1.0 - query.lambda;
+                for piece in &mut fitting.pieces {
+                    piece.prob *= keep;
+                }
+                fitting.all *= keep;
+                for cand in query.candidates {
+                    let add_p = query.lambda * cand.prob;
+                    if add_p <= 1e-6 {
+                        continue;
+                    }
+                    if let Some(existing) = fitting
+                        .pieces
+                        .iter_mut()
+                        .find(|p| tr_to_lowercase(&p.word) == cand.lower)
+                    {
+                        let sum = existing.prob + add_p;
+                        let old_w = existing.whole.unwrap_or(0.6);
+                        existing.whole = Some(((old_w * existing.prob + add_p) / sum.max(1e-9)).clamp(0.0, 1.0));
+                        existing.prob = sum;
+                    } else {
+                        fitting.pieces.push(Piece {
+                            word: cand.word,
+                            prob: add_p,
+                            whole: Some(1.0),
+                        });
+                    }
+                }
+                fitting.all = (fitting.all + query.lambda).min(1.0);
+            }
+        } else if !query.candidates.is_empty() {
+            // Mid-word personal / OOV prefix completion.
+            // Keep base LM calibration intact for in-vocab words unless supported by context or promoted/pinned;
+            // allow OOV personal words (which the 16K BPE word_index cannot score as a single token) directly.
+            let min_sim = mem.config().min_knn_sim;
+            let base_all = fitting.all;
+            let mut added_prior = false;
+            for cand in query.candidates {
+                if cand.prob <= 1e-6 {
+                    continue;
+                }
+                let in_vocab = self.has_word_start(&cand.lower);
+                let sim_req = if cand.promoted || cand.pinned {
+                    min_sim
+                } else {
+                    0.90
+                };
+                let has_ctx = cand.context_sim >= sim_req;
+                if in_vocab && !has_ctx && !cand.promoted && !cand.pinned {
+                    continue;
+                }
+                // For unpromoted, uncontextualized session words, only intervene on genuine OOV
+                // personal words where the base 30M model has virtually zero mass (including shorter stems).
+                if !cand.promoted
+                    && !cand.pinned
+                    && !has_ctx
+                    && (in_vocab || (base_all + 0.1 * fitting.shorter) >= 0.002)
+                {
+                    continue;
+                }
+                let eff_prob = if !has_ctx && !cand.pinned && in_vocab {
+                    cand.prob * 0.35
+                } else {
+                    cand.prob
+                };
+                if let Some(existing) = fitting
+                    .pieces
+                    .iter_mut()
+                    .find(|p| tr_to_lowercase(&p.word) == cand.lower)
+                {
+                    let sum = existing.prob + eff_prob;
+                    let old_w = existing.whole.unwrap_or(0.6);
+                    existing.whole = Some(((old_w * existing.prob + eff_prob) / sum.max(1e-9)).clamp(0.0, 1.0));
+                    existing.prob = sum;
+                    fitting.all += eff_prob;
+                } else {
+                    fitting.pieces.push(Piece {
+                        word: cand.word,
+                        prob: eff_prob,
+                        whole: Some(1.0),
+                    });
+                    fitting.all += eff_prob;
+                    // Bayesian smoothing prior once per slot so an uncontextualized OOV injection
+                    // doesn't artificially normalize `0.018 / 0.018 = 1.00` over an uncertain prefix.
+                    if !added_prior && !cand.pinned {
+                        fitting.all += if cand.promoted || has_ctx { 0.012 } else { 0.075 };
+                        added_prior = true;
+                    }
+                }
+            }
+        }
+
+        fitting.pieces.sort_by(|a, b| b.prob.total_cmp(&a.prob));
+        if limit > 0 && fitting.pieces.len() > limit {
+            fitting.pieces.truncate(limit);
+        }
+        fitting
     }
 
     /// The likeliest beginnings of the next word that fit the letters `typed` so far, best first.
@@ -1924,6 +2114,20 @@ fn top_indices(values: &[f32], n: usize) -> Vec<usize> {
         }
     }
     top.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Returns a unit-L2 normalized copy of `v`, or an empty vector if `v` has near-zero norm.
+fn normalize_unit_vec(v: &[f32]) -> Vec<f32> {
+    if v.is_empty() {
+        return Vec::new();
+    }
+    let norm2: f32 = v.iter().map(|&x| x * x).sum();
+    let norm = norm2.sqrt();
+    if !norm.is_finite() || norm <= 1e-12 {
+        return Vec::new();
+    }
+    let inv = 1.0 / norm;
+    v.iter().map(|&x| x * inv).collect()
 }
 
 #[cfg(test)]

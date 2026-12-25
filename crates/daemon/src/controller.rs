@@ -355,6 +355,9 @@ where
     active_target_word: Option<String>,
     suggestion_shown_at_ms: Option<u64>,
     last_accepted_meta: Option<AcceptedMeta>,
+    /// Most recent word recorded at a space boundary, retracted if the user immediately hits
+    /// Backspace across that space to fix a typo.
+    last_boundary_word: Option<(AppCategory, String)>,
     /// Buffer plus a space, while the suggestion for the word after an accepted one is pending
     /// or shown. The space is inserted together with that suggestion.
     chain_state: Option<InputState>,
@@ -404,6 +407,7 @@ where
             active_target_word: None,
             suggestion_shown_at_ms: None,
             last_accepted_meta: None,
+            last_boundary_word: None,
             chain_state: None,
             async_suggestion_shown: false,
             snippets: SnippetMap::default(),
@@ -485,6 +489,14 @@ where
     pub fn with_builtin_model(mut self, model: Arc<BuiltinProvider>) -> Self {
         self.builtin_model = Some(Arc::new(SemanticBackend::Builtin(model)));
         self
+    }
+
+    /// Returns the attached built-in Tier-1.5 provider, if present.
+    pub fn builtin_provider(&self) -> Option<&Arc<BuiltinProvider>> {
+        match self.builtin_model.as_deref() {
+            Some(SemanticBackend::Builtin(b)) => Some(b),
+            _ => None,
+        }
     }
 
     /// The model to ask right now.
@@ -793,11 +805,22 @@ where
         Ok(now_enabled)
     }
 
-    /// Resets the persisted user style profile.
+    /// Resets the persisted user style profile and Tier-1.5 personal word memory.
     pub fn reset_style_profile(&mut self) -> Result<(), CoreError> {
         self.style.reset()?;
-        info!("User style profile reset");
+        if let Some(b) = self.builtin_provider() {
+            b.reset_memory();
+        }
+        info!("User style profile and Tier-1.5 word memory reset");
         Ok(())
+    }
+
+    /// Removes a single learned word from both the style profile (including n-grams & hashes)
+    /// and Tier-1.5 contextual word memory.
+    pub fn forget_word(&mut self, word: &str) -> bool {
+        let from_style = self.style.forget_word(word);
+        let from_tier15 = self.builtin_provider().is_some_and(|b| b.forget_word(word));
+        from_style || from_tier15
     }
 
     /// Forgets everything about recent typing held in memory and hides any suggestion.
@@ -856,9 +879,12 @@ where
         Some((sug, elapsed_ms))
     }
 
-    /// Advances the style profile session counter (for the 3-session promotion gate).
+    /// Advances the style profile and Tier-1.5 memory session counters (for the 3-session promotion gate).
     pub fn start_new_session(&mut self) {
         self.style.start_new_session();
+        if let Some(b) = self.builtin_provider() {
+            b.start_new_memory_session();
+        }
     }
 
     /// Formats a concise Turkish status string suitable for tray status inspection.
@@ -970,6 +996,13 @@ where
         if !matches!(action, EditAction::AcceptTab { .. }) {
             self.close_list();
         }
+        // Only an immediate Backspace right after a word boundary may retract that word.
+        let prev_boundary_word = if matches!(action, EditAction::Backspace { .. }) {
+            self.last_boundary_word.take()
+        } else {
+            self.last_boundary_word = None;
+            None
+        };
         match action {
             EditAction::MoveSelection { .. } => unreachable!("handled above"),
 
@@ -1010,6 +1043,9 @@ where
                         let prev = chain.as_ref().unwrap_or(&self.input_state).previous_words(3);
                         self.style
                             .record_rejected(self.focus.app_category, &prev, &target);
+                        if let Some(b) = self.builtin_provider() {
+                            b.record_rejected(&target, self.focus.app_category);
+                        }
                     }
                 }
                 self.clear_and_hide()?;
@@ -1136,8 +1172,19 @@ where
                             &meta.prev_words,
                             &meta.accepted_word,
                         );
+                        if let Some(b) = self.builtin_provider() {
+                            b.record_rejected(&meta.accepted_word, meta.app);
+                        }
                     }
                     return Ok(ActionOutcome::Undone(edit));
+                }
+
+                // If user immediately backspaced across the space after a freshly recorded word,
+                // retract it from Tier-1.5 memory so typos being corrected aren't learned.
+                if let Some((app, word)) = prev_boundary_word {
+                    if let Some(b) = self.builtin_provider() {
+                        b.retract_recent_word(&word, app);
+                    }
                 }
 
                 self.last_accepted_meta = None;
@@ -1168,15 +1215,33 @@ where
     ) -> Result<ActionOutcome, CoreError> {
         let completed_word = self.input_state.current_word().to_string();
         let prev_words = self.input_state.previous_words(3);
+        let context_key = build_prompt_context(&self.input_state, DEFAULT_PROMPT_WINDOW_WORDS)
+            .map(|c| c.context_key)
+            .unwrap_or_default();
 
         self.last_accepted_meta = None;
         self.input_state.push_char(ch);
         self.last_typing_ms = Some(timestamp_ms);
         self.pending_semantic_pause = false;
 
-        if !completed_word.is_empty() && self.focus.can_suggest() {
+        if !completed_word.is_empty()
+            && self.focus.can_suggest()
+            && !self.config.paused
+            && !self.config.is_process_disabled(&self.focus.process_name)
+        {
             self.style
                 .record_word(self.focus.app_category, &prev_words, &completed_word);
+            if let Some(b) = self.builtin_provider() {
+                b.record_word(
+                    &context_key,
+                    prev_words.last().map(String::as_str),
+                    &completed_word,
+                    self.focus.app_category,
+                );
+            }
+            if ch == ' ' {
+                self.last_boundary_word = Some((self.focus.app_category, completed_word));
+            }
         }
 
         if ch == ' ' {
@@ -1547,7 +1612,7 @@ where
         state: &InputState,
         app: AppCategory,
     ) -> Option<Option<(Suggestion, String)>> {
-        let (answer, rules) = self.active_backend()?.local_answer(state)?;
+        let (answer, rules) = self.active_backend()?.local_answer_for_app(state, app)?;
         let typed = state.current_word();
         let tier1 = self.tier1_options(state, app);
         // Corrections of what was typed are not completions; the Tier-1 engine decides those.
@@ -1602,7 +1667,7 @@ where
         }
         if self.may_ask_model() {
             let corrects = matches!(options.first(), Some(Suggestion::ReplaceCurrentWord { .. }));
-            let answer = self.active_backend().and_then(|b| b.local_answer(state));
+            let answer = self.active_backend().and_then(|b| b.local_answer_for_app(state, app));
             if let Some((answer, rules)) = answer.filter(|_| !corrects) {
                 options = answer
                     .rank(&self.whole_words(&options, typed), typed, &rules)
@@ -1720,7 +1785,9 @@ where
 
         // 1. Check semantic backend's internal slot shortlist cache if attached.
         if let Some(backend) = self.active_backend() {
-            if let Some(sug) = backend.suggest_from_cached_shortlist(&self.input_state) {
+            if let Some(sug) = backend
+                .suggest_from_cached_shortlist_for_app(&self.input_state, self.focus.app_category)
+            {
                 if sug.confidence() >= self.config.min_confidence {
                     let target = self.resolve_candidate_target_word(current_word, &sug);
                     if !target.is_empty() {
@@ -1940,9 +2007,20 @@ where
         // Read back from the buffer so phrases and chained words get the right context.
         let accepted_word = self.input_state.current_word().trim().to_string();
         let prev_words = self.input_state.previous_words(3);
+        let context_key = build_prompt_context(&self.input_state, DEFAULT_PROMPT_WINDOW_WORDS)
+            .map(|c| c.context_key)
+            .unwrap_or_default();
         if !accepted_word.is_empty() {
             self.style
                 .record_accepted(self.focus.app_category, &prev_words, &accepted_word);
+            if let Some(b) = self.builtin_provider() {
+                b.record_accepted(
+                    &context_key,
+                    prev_words.last().map(String::as_str),
+                    &accepted_word,
+                    self.focus.app_category,
+                );
+            }
             self.last_accepted_meta = Some(AcceptedMeta {
                 app: self.focus.app_category,
                 prev_words,
@@ -3427,5 +3505,84 @@ mod tests {
                 source: SuggestionSource::Semantic,
             })
         );
+    }
+
+    #[test]
+    fn tier15_memory_respects_privacy_gates_retraction_forget_and_reset() {
+        let file = "artifacts/tier15/trflow-30m-q8_0.gguf";
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let Some(path) = root.ancestors().map(|d| d.join(file)).find(|p| p.is_file()) else {
+            return;
+        };
+        let builtin =
+            Arc::new(BuiltinProvider::open(&path, semantic_llm::BUILTIN_RULES).expect("model loads"));
+        let mut ctrl = make_controller().with_builtin_model(Arc::clone(&builtin));
+
+        let type_word = |c: &mut TestController, word: &str, t: u64| {
+            c.handle_action(EditAction::InsertText {
+                text: word.into(),
+                timestamp_ms: t,
+            })
+            .unwrap();
+            c.handle_action(EditAction::WordBoundary {
+                ch: ' ',
+                timestamp_ms: t + 20,
+            })
+            .unwrap();
+        };
+
+        // 1. Password field: nothing learned
+        ctrl.platform_mut().focus.is_password = true;
+        type_word(&mut ctrl, "GizliParola", 100);
+        assert_eq!(builtin.memory_snapshot().session_count, 0);
+        ctrl.platform_mut().focus.is_password = false;
+
+        // 2. Denylisted app: nothing learned
+        ctrl.platform_mut().focus.is_denylisted = true;
+        type_word(&mut ctrl, "KasaSifresi", 200);
+        assert_eq!(builtin.memory_snapshot().session_count, 0);
+        ctrl.platform_mut().focus.is_denylisted = false;
+
+        // 3. Disabled app: nothing learned
+        let proc_name = ctrl.platform_mut().focus.process_name.clone();
+        ctrl.set_app_enabled(&proc_name, false).unwrap();
+        type_word(&mut ctrl, "KapaliUygulama", 300);
+        assert_eq!(builtin.memory_snapshot().session_count, 0);
+        ctrl.set_app_enabled(&proc_name, true).unwrap();
+
+        // 4. Paused daemon: nothing learned
+        ctrl.set_paused(true).unwrap();
+        type_word(&mut ctrl, "Duraklatilmis", 400);
+        assert_eq!(builtin.memory_snapshot().session_count, 0);
+        ctrl.set_paused(false).unwrap();
+
+        // Simulate switching back into a normal verified editable field (clears fail-closed desync).
+        ctrl.handle_action(EditAction::FocusChanged { hwnd: 0x2000, timestamp_ms: 450 })
+            .unwrap();
+        ctrl.platform_mut().focus.hwnd = 0x2000;
+
+        // 5. Immediate Backspace across space retracts typo from Tier-1.5 memory
+        type_word(&mut ctrl, "YanlisYzm", 500);
+        assert_eq!(builtin.memory_snapshot().session_count, 1);
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 530 }).unwrap();
+        assert_eq!(
+            builtin.memory_snapshot().session_count,
+            0,
+            "immediately backspaced word must be retracted"
+        );
+        // Clear the retracted word before typing the next word.
+        ctrl.handle_action(EditAction::CtrlBackspace { timestamp_ms: 550 }).unwrap();
+
+        // 6. Normal word enters memory; forget_word clears it
+        type_word(&mut ctrl, "PoyrazAPI", 600);
+        assert_eq!(builtin.memory_snapshot().session_count, 1);
+        assert!(ctrl.forget_word("PoyrazAPI"));
+        assert_eq!(builtin.memory_snapshot().session_count, 0);
+
+        // 7. reset_style_profile clears Tier-1.5 memory as well
+        builtin.pin_word("VadiDB", None, AppCategory::Tech).unwrap();
+        assert_eq!(builtin.memory_snapshot().promoted_count, 1);
+        ctrl.reset_style_profile().unwrap();
+        assert_eq!(builtin.memory_snapshot().promoted_count, 0);
     }
 }

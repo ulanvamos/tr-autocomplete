@@ -658,9 +658,12 @@ dependencies = [
 name = "tier15-lm"
 version = "1.5.0"
 dependencies = [
+ "bincode",
  "clap",
  "core-types",
  "memmap2",
+ "serde",
+ "sha2",
  "thiserror 2.0.21",
  "unicode-normalization",
 ]
