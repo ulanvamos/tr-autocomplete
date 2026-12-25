@@ -11,7 +11,7 @@ use core_types::{
     Suggestion, SuggestionEngine,
 };
 
-use semantic_llm::KumruSemanticProvider;
+use semantic_llm::{KumruSemanticProvider, SemanticCandidate};
 
 use crate::config::DaemonConfig;
 use crate::controller::DaemonController;
@@ -249,14 +249,13 @@ pub fn run_scenario_with_suggester<'a, E: SuggestionEngine, S: StyleProfileStore
         engine,
         style,
         max_p95_ms,
-        style_suggester,
-        None,
+        EngineHooks { suggest: style_suggester, next_words: None, word_ends: None },
         &ReplayOptions::default(),
     )
 }
 
-/// Longest real time the replay waits for the LLM after each space or accepted word.
-const LLM_WAIT: Duration = Duration::from_millis(180);
+/// Default longest real time the replay waits for the LLM after each space or accepted word.
+const DEFAULT_LLM_WAIT: Duration = Duration::from_millis(280);
 
 /// Optional parts of the pipeline exercised by the replay.
 #[derive(Clone)]
@@ -264,6 +263,8 @@ pub struct ReplayOptions {
     /// Local LLM. The simulated user pauses at every space until its answer is in, so the result
     /// is the best case for someone who reads the suggestions.
     pub llm: Option<Arc<KumruSemanticProvider>>,
+    /// Longest real time to wait for the LLM; keep it a little above the LLM's hard timeout.
+    pub llm_wait: Duration,
     /// Suggest the next word right after an accepted one.
     pub chain: bool,
 }
@@ -272,6 +273,7 @@ impl Default for ReplayOptions {
     fn default() -> Self {
         Self {
             llm: None,
+            llm_wait: DEFAULT_LLM_WAIT,
             chain: true,
         }
     }
@@ -287,12 +289,12 @@ type ReplayController<'e, 's, E, S> = DaemonController<
 /// Lets the controller pick up the LLM answer for the next word slot.
 fn wait_for_llm<E: SuggestionEngine, S: StyleProfileStore>(
     controller: &mut ReplayController<'_, '_, E, S>,
-    llm: Option<&Arc<KumruSemanticProvider>>,
+    options: &ReplayOptions,
     ts_ms: u64,
 ) {
-    let Some(llm) = llm else { return };
+    let Some(llm) = &options.llm else { return };
     let requested = llm.current_generation_id();
-    let deadline = Instant::now() + LLM_WAIT;
+    let deadline = Instant::now() + options.llm_wait;
     while Instant::now() < deadline && llm.answered_generation_id() < requested {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -317,16 +319,24 @@ fn matching_words(suggestion: &Suggestion, targets: &[&str]) -> usize {
     }
 }
 
+/// Functions of the Tier-1 engine beyond [`SuggestionEngine`]; each may be left out.
+pub struct EngineHooks<E> {
+    pub suggest: Option<crate::controller::StyleAwareSuggestFn<E>>,
+    /// Next words and word completions with their probability, without deciding what to show.
+    pub next_words: Option<NextWordTopKFn<E>>,
+    pub word_ends: Option<crate::controller::StyleAwareSuggestFn<E>>,
+}
+
 /// Same as [`run_scenario_with_suggester`] with an optional ungated Top-K next-word evaluator hook.
 pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
     scenario: &ReplayScenario,
     engine: &'a E,
     style: &mut S,
     max_p95_ms: f64,
-    style_suggester: Option<crate::controller::StyleAwareSuggestFn<EngineRef<'a, E>>>,
-    next_word_top_k: Option<NextWordTopKFn<EngineRef<'a, E>>>,
+    hooks: EngineHooks<EngineRef<'a, E>>,
     options: &ReplayOptions,
 ) -> Result<(ScenarioMetrics, Vec<f64>), CoreError> {
+    let EngineHooks { suggest: style_suggester, next_words: next_word_top_k, word_ends } = hooks;
     let platform = MockPlatformAdapter::new(scenario.app_category, scenario.process_name);
     let renderer = HeadlessOverlayRenderer::default();
     let config = DaemonConfig {
@@ -344,6 +354,12 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
     );
     if let Some(suggester) = style_suggester {
         controller = controller.with_style_aware_suggester(suggester);
+    }
+    if let Some(f) = next_word_top_k {
+        controller = controller.with_next_words(f);
+    }
+    if let Some(f) = word_ends {
+        controller = controller.with_word_ends(f);
     }
     if let Some(llm) = &options.llm {
         controller = controller.with_kumru_provider(Arc::clone(llm));
@@ -383,7 +399,7 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
 
             // Right after an accepted word: accept chained suggestions while they are right.
             if controller.input_state().has_pending_undo() {
-                wait_for_llm(&mut controller, options.llm.as_ref(), ts_ms);
+                wait_for_llm(&mut controller, options, ts_ms);
                 if let Some(suggestion) = controller.active_suggestion().cloned() {
                     acc.suggestions_shown += 1;
                     let matched = matching_words(&suggestion, &target_words[word_idx..]);
@@ -404,7 +420,7 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
 
             // Check post-space next-word prediction accuracy and whether active suggestion matches!
             if word_idx > 0 {
-                wait_for_llm(&mut controller, options.llm.as_ref(), ts_ms);
+                wait_for_llm(&mut controller, options, ts_ms);
                 acc.next_word_opportunities += 1;
                 let top3 = match next_word_top_k {
                     Some(f) => f(
@@ -446,6 +462,30 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                 }
                 if top3.iter().take(3).any(matches_next) {
                     acc.next_word_top3_hits += 1;
+                }
+                let answer = options.llm.as_ref().and_then(|l| l.answer_for(controller.input_state()));
+                if let Some((answer, rules)) = answer {
+                    let tier1 = next_word_top_k.map_or_else(Vec::new, |f| {
+                        f(
+                            &EngineRef(engine),
+                            controller.input_state(),
+                            scenario.app_category,
+                            controller.style().0,
+                            40,
+                        )
+                            .iter()
+                            .map(|s| (s.display_text().trim().to_string(), s.confidence()))
+                            .filter(|(w, _)| !w.contains(' '))
+                            .collect()
+                    });
+                    let single_words = |list: &[SemanticCandidate]| -> Vec<String> {
+                        let words = list.iter().map(|c| tr_to_lowercase(&c.word));
+                        words.filter(|w| !w.contains(' ')).take(3).collect()
+                    };
+                    let is_right = |w: &str| w == target_lower;
+                    acc.llm_next_word.count(&single_words(&answer.rank(&[], "", &rules)), is_right);
+                    let both = answer.rank(&tier1, "", &rules);
+                    acc.blended_next_word.count(&single_words(&both), is_right);
                 }
 
                 if let Some(suggestion) = controller.active_suggestion().cloned() {

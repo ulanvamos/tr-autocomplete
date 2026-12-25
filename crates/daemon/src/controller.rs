@@ -21,8 +21,8 @@ use core_types::{
 };
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use semantic_llm::{
-    build_prompt_context, CloudSemanticProvider, KumruSemanticProvider, PowerProbe,
-    SemanticBackend, SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
+    build_prompt_context, CloudSemanticProvider, KumruSemanticProvider, PowerProbe, SemanticBackend,
+    SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
 use tracing::{debug, info, warn};
@@ -73,6 +73,10 @@ struct AcceptedMeta {
 /// to receive `&dyn StyleProfileStore` directly inside Mode A / Mode B / deasciifier scoring.
 pub type StyleAwareSuggestFn<E> =
     fn(&E, &InputState, AppCategory, bool, &dyn StyleProfileStore, usize) -> Vec<Suggestion>;
+
+/// Ungated next words of the Tier-1 engine with their probability as confidence.
+pub type NextWordsFn<E> =
+    fn(&E, &InputState, AppCategory, &dyn StyleProfileStore, usize) -> Vec<Suggestion>;
 
 /// Optional render-mode decision hook (e.g. `overlay_ui::decide_render_mode`).
 pub type RenderModeDeciderFn = fn(&Suggestion, &CaretContext, &FocusState) -> RenderMode;
@@ -333,6 +337,8 @@ where
     last_typing_ms: Option<u64>,
     pending_semantic_pause: bool,
     style_suggest_fn: Option<StyleAwareSuggestFn<E>>,
+    next_words_fn: Option<NextWordsFn<E>>,
+    word_ends_fn: Option<StyleAwareSuggestFn<E>>,
     render_mode_decider: Option<RenderModeDeciderFn>,
     config: DaemonConfig,
     input_state: InputState,
@@ -373,6 +379,8 @@ where
             last_typing_ms: None,
             pending_semantic_pause: false,
             style_suggest_fn: None,
+            next_words_fn: None,
+            word_ends_fn: None,
             render_mode_decider: None,
             config,
             input_state: InputState::new(),
@@ -406,6 +414,18 @@ where
     pub fn with_tab_swallow_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         flag.store(false, Ordering::Release);
         self.tab_swallow_ready = flag;
+        self
+    }
+
+    /// Sets the Tier-1 engine's ungated next-word probabilities, to weigh against the model's.
+    pub fn with_next_words(mut self, f: NextWordsFn<E>) -> Self {
+        self.next_words_fn = Some(f);
+        self
+    }
+
+    /// Sets the Tier-1 engine's ungated word completions, to weigh against the model's.
+    pub fn with_word_ends(mut self, f: StyleAwareSuggestFn<E>) -> Self {
+        self.word_ends_fn = Some(f);
         self
     }
 
@@ -1189,6 +1209,28 @@ where
             self.cached_semantic_slot = Some((res.context_key.clone(), res.shortlist.clone()));
         }
 
+        // The local model's answer is weighed against the Tier-1 engine.
+        if self.semantic_backend.is_some() {
+            let chain = self.chain_state.clone();
+            let next_word = chain.is_some() || self.input_state.current_word().is_empty();
+            let real = chain.map(|c| std::mem::replace(&mut self.input_state, c));
+            let blended = self.blended_suggestion();
+            if let Some(real) = real {
+                self.input_state = real;
+            }
+            if let Some(best) = blended {
+                // At a word boundary it can replace what Tier-1 showed on its own, or take it back.
+                // Within a word nothing changes under the user's fingers, and a clear correction
+                // of what was typed always stays.
+                let keep = self.active_suggestion.as_ref().is_some_and(|active| {
+                    !next_word
+                        || (matches!(active, Suggestion::ReplaceCurrentWord { .. })
+                            && active.confidence() >= 0.70)
+                });
+                return if keep { Ok(false) } else { self.show_blended(best, now_ms) };
+            }
+        }
+
         let Some(sem_sug) = res.suggestion else {
             return Ok(false);
         };
@@ -1252,6 +1294,38 @@ where
         self.active_target_word = Some(sem_target);
         let rendered = self.render_active_suggestion(now_ms)?;
         self.async_suggestion_shown |= rendered && !same_target;
+        Ok(rendered)
+    }
+
+    /// Shows the result of [`Self::blended_suggestion`] in place of the current suggestion.
+    fn show_blended(
+        &mut self,
+        best: Option<(Suggestion, String)>,
+        now_ms: u64,
+    ) -> Result<bool, CoreError> {
+        let chained = self.chain_state.is_some();
+        let best = best.and_then(|(s, target)| {
+            let s = if chained { with_leading_space(s) } else { Some(s) };
+            s.map(|s| (s, target))
+        });
+        let Some((suggestion, target)) = best else {
+            if self.active_suggestion.is_some() {
+                self.clear_and_hide()?;
+            }
+            return Ok(false);
+        };
+        let same = self
+            .active_target_word
+            .as_deref()
+            .is_some_and(|prev| tr_to_lowercase(prev) == tr_to_lowercase(&target));
+        if same {
+            return Ok(false);
+        }
+        self.suggestion_shown_at_ms = Some(now_ms);
+        self.active_suggestion = Some(suggestion);
+        self.active_target_word = Some(target);
+        let rendered = self.render_active_suggestion(now_ms)?;
+        self.async_suggestion_shown |= rendered;
         Ok(rendered)
     }
 
@@ -1375,7 +1449,45 @@ where
         }
     }
 
+    /// Next word, or the end of the word being typed, from the local model and the Tier-1 engine
+    /// together. `None` if the model has nothing to say here, `Some(None)` if both together are not
+    /// sure enough.
+    fn blended_suggestion(&self) -> Option<Option<(Suggestion, String)>> {
+        let (answer, rules) = self
+            .semantic_backend
+            .as_ref()?
+            .local_answer(&self.input_state)?;
+        let typed = self.input_state.current_word();
+        let app = self.focus.app_category;
+        let tier1 = if typed.is_empty() {
+            self.next_words_fn
+                .map(|f| f(&self.engine, &self.input_state, app, &self.style, 40))
+        } else {
+            let deasciify = self.config.deasciify_enabled;
+            self.word_ends_fn
+                .map(|f| f(&self.engine, &self.input_state, app, deasciify, &self.style, 40))
+        };
+        let tier1 = tier1.unwrap_or_default();
+        // Corrections of what was typed are not completions; the Tier-1 engine decides those.
+        if matches!(tier1.first(), Some(Suggestion::ReplaceCurrentWord { .. })) {
+            return None;
+        }
+        let words: Vec<(String, f32)> = tier1
+            .iter()
+            .filter(|s| matches!(s, Suggestion::AppendSuffix { .. }))
+            .map(|s| (self.resolve_candidate_target_word(typed, s), s.confidence()))
+            .filter(|(w, _)| !w.contains(' '))
+            .collect();
+        let best = answer.choose(&words, typed, &rules);
+        Some(best.and_then(|c| c.to_suggestion_for_prefix(typed).map(|s| (s, c.word))))
+    }
+
     fn select_best_suggestion(&self) -> Option<(Suggestion, String)> {
+        if self.is_semantic_power_permitted() {
+            if let Some(best) = self.blended_suggestion() {
+                return best;
+            }
+        }
         let tier1_best = self.select_best_tier1_suggestion();
         let cached_sem_best = self.select_cached_semantic_suggestion();
 
@@ -1416,9 +1528,11 @@ where
                     }
                 }
             }
+            // The backend has decided that nothing is clear enough.
+            return None;
         }
 
-        // 2. Check controller's cached semantic slot shortlist (works for both Kumru and mock providers).
+        // 2. Check controller's cached semantic slot shortlist (providers without a backend).
         let (ref cached_key, ref shortlist) = self.cached_semantic_slot.as_ref()?;
         let ctx = build_prompt_context(&self.input_state, DEFAULT_PROMPT_WINDOW_WORDS)?;
         if &ctx.context_key != cached_key {

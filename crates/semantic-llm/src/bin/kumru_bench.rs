@@ -18,7 +18,7 @@ use clap::Parser;
 use core_types::{tr_to_lowercase, AppCategory, InputState, Suggestion, SuggestionEngine};
 use nlp_engine::TurkishNlpEngine;
 use semantic_llm::{
-    build_prompt_context, extract_candidates_from_response, CompletionRequest, LlamaServerConfig,
+    build_prompt_context, space_style, CompletionRequest, LocalAnswer, SemanticRules, SpaceStyle, LlamaServerConfig,
     LlamaServerProcess, SemanticCandidate, DEFAULT_KUMRU_MODEL_PATH, DEFAULT_LLAMA_SERVER_PATH,
     DEFAULT_N_PROBS, DEFAULT_PROMPT_WINDOW_WORDS, GPU_N_PREDICT,
 };
@@ -422,6 +422,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Llama-Server RAM : {server_ram}");
 
     let client = server.http_client();
+    let style = space_style(&args.llm_model);
     let timeout = Duration::from_millis(args.timeout_ms);
 
     // Warm-up call to prime CUDA kernels.
@@ -452,7 +453,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let prompt_ctx = build_prompt_context(&state, DEFAULT_PROMPT_WINDOW_WORDS)
             .expect("valid prompt context");
         let req = CompletionRequest::for_prompt(
-            prompt_ctx.prompt,
+            match style {
+                SpaceStyle::Last if prompt_ctx.current_word.is_empty() => prompt_ctx.prompt + " ",
+                _ => prompt_ctx.prompt,
+            },
             args.n_predict,
             DEFAULT_N_PROBS,
         );
@@ -460,7 +464,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let resp = client.complete(&req, timeout).unwrap_or_default();
         let lat_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let kumru_cands = extract_candidates_from_response(&resp, &prompt_ctx.current_word);
+        let typed = &prompt_ctx.current_word;
+        let rules = SemanticRules::default();
+        let kumru_cands = LocalAnswer::read(&resp, typed, style, &rules).rank(&[], typed, &rules);
         let kumru_words: Vec<String> = kumru_cands
             .iter()
             .map(|c| c.word.split_whitespace().next().unwrap_or(&c.word).to_string())

@@ -150,18 +150,24 @@ struct SessionRecencyCache {
     last_observed_tail: (String, String),
     recent_unigrams: HashMap<String, (u64, u32)>,
     recent_bigrams: HashMap<(String, String), (u64, u32)>,
+    recent_trigrams: HashMap<(String, String, String), (u64, u32)>,
 }
+
+/// Most three-word sequences kept in memory.
+const MAX_SESSION_TRIGRAMS: usize = 1024;
+/// How often something has to be typed in this session before it counts as the user's own pattern.
+const SESSION_PATTERN_MIN_COUNT: u32 = 2;
 
 impl SessionRecencyCache {
     fn observe_context(&mut self, prev_lower: &[String]) {
         let Some(last) = prev_lower.last() else {
             return;
         };
-        let prev2 = prev_lower
-            .len()
-            .checked_sub(2)
-            .map(|i| prev_lower[i].clone())
-            .unwrap_or_default();
+        let before = |n: usize| {
+            let i = prev_lower.len().checked_sub(n);
+            i.map(|i| prev_lower[i].clone()).unwrap_or_default()
+        };
+        let (prev3, prev2) = (before(3), before(2));
         let tail = (prev2.clone(), last.clone());
         if self.last_observed_tail == tail {
             return;
@@ -187,6 +193,21 @@ impl SessionRecencyCache {
                 *c = c.saturating_add(1);
             })
             .or_insert((cur_step, 1));
+
+        if !prev3.is_empty() {
+            let key = (prev3, prev2.clone(), last.clone());
+            if self.recent_trigrams.len() >= MAX_SESSION_TRIGRAMS
+                && !self.recent_trigrams.contains_key(&key)
+            {
+                // Dropping the older half at once keeps this cheap on average.
+                let mut steps: Vec<u64> = self.recent_trigrams.values().map(|(s, _)| *s).collect();
+                steps.sort_unstable();
+                let middle = steps[steps.len() / 2];
+                self.recent_trigrams.retain(|_, (s, _)| *s > middle);
+            }
+            let seen = self.recent_trigrams.entry(key).or_insert((cur_step, 0));
+            *seen = (cur_step, seen.1.saturating_add(1));
+        }
 
         if !prev2.is_empty() {
             let bi_key = (prev2, last.clone());
@@ -237,8 +258,56 @@ impl SessionRecencyCache {
         0.18 * decay * (count.min(4) as f32).sqrt()
     }
 
+    /// Words that followed the last one or two words repeatedly in this session, with how likely
+    /// they are to follow again. Lives in memory only.
+    fn patterns_after(&self, prev_lower: &[String]) -> Vec<(String, f32)> {
+        let Some(last) = prev_lower.last() else {
+            return Vec::new();
+        };
+        let share = |found: Vec<(&String, u32)>, doubt: f32| -> Vec<(String, f32)> {
+            let total: u32 = found.iter().map(|(_, c)| c).sum();
+            found
+                .into_iter()
+                .filter(|(_, c)| *c >= SESSION_PATTERN_MIN_COUNT)
+                .map(|(w, c)| (w.clone(), c as f32 / (total as f32 + doubt)))
+                .collect()
+        };
+        if let Some(prev2) = prev_lower.len().checked_sub(2).map(|i| &prev_lower[i]) {
+            let found = self
+                .recent_trigrams
+                .iter()
+                .filter(|((a, b, _), _)| a == prev2 && b == last)
+                .map(|((_, _, w), (_, c))| (w, *c))
+                .collect();
+            let known = share(found, 1.0);
+            if !known.is_empty() {
+                return known;
+            }
+        }
+        let found = self
+            .recent_bigrams
+            .iter()
+            .filter(|((a, _), _)| a == last)
+            .map(|((_, w), (_, c))| (w, *c))
+            .collect();
+        share(found, 2.0)
+    }
+
+    /// Longer words typed repeatedly in this session that begin with `prefix`, e.g. a project name
+    /// no dictionary has, with how likely they are meant again.
+    fn repeated_words(&self, prefix: &str) -> Vec<(String, f32)> {
+        self.recent_unigrams
+            .iter()
+            .filter(|(w, (_, c))| {
+                *c >= SESSION_PATTERN_MIN_COUNT && w.starts_with(prefix) && w.as_str() != prefix
+            })
+            .map(|(w, (_, c))| (w.clone(), *c as f32 / (*c as f32 + 5.0)))
+            .collect()
+    }
+
     fn clear(&mut self) {
         self.step = 0;
+        self.recent_trigrams.clear();
         self.last_observed_tail = (String::new(), String::new());
         self.recent_unigrams.clear();
         self.recent_bigrams.clear();
@@ -636,8 +705,24 @@ impl TurkishNlpEngine {
         if state.is_at_word_boundary() {
             self.suggest_next_word(state, app, style, limit)
         } else {
-            self.suggest_mid_word(state, app, deasciify_enabled, style, limit)
+            self.suggest_mid_word(state, app, deasciify_enabled, style, limit, true)
         }
+    }
+
+    /// Returns up to `limit` ways to finish the word being typed, with their probability as
+    /// confidence and without deciding whether they are good enough to show.
+    pub fn word_ends_top_k(
+        &self,
+        state: &InputState,
+        app: AppCategory,
+        deasciify_enabled: bool,
+        style: Option<&dyn StyleProfileStore>,
+        limit: usize,
+    ) -> Vec<Suggestion> {
+        if limit == 0 || state.is_desynced() {
+            return Vec::new();
+        }
+        self.suggest_mid_word(state, app, deasciify_enabled, style, limit, false)
     }
 
     /// Mode A — Mid-word prefix completion, context-conditioned N-gram prefix ranking,
@@ -650,6 +735,7 @@ impl TurkishNlpEngine {
         deasciify_enabled: bool,
         style: Option<&dyn StyleProfileStore>,
         limit: usize,
+        apply_gating: bool,
     ) -> Vec<Suggestion> {
         let typed_raw = state.current_word();
         if typed_raw.is_empty() {
@@ -1118,7 +1204,15 @@ impl TurkishNlpEngine {
             }
         }
 
-        if pool.is_empty() {
+        // What the user has typed repeatedly in this session, e.g. a name no dictionary has.
+        let mut repeated = Vec::new();
+        if !ends_with_apostrophe && prefix_char_count >= 3 {
+            if let Ok(cache) = self.session_cache.lock() {
+                repeated = cache.repeated_words(&lower_prefix);
+                repeated.retain(|(w, _)| w.chars().count() >= prefix_char_count + required_append_gain);
+            }
+        }
+        if pool.is_empty() && repeated.is_empty() {
             return Vec::new();
         }
 
@@ -1242,6 +1336,22 @@ impl TurkishNlpEngine {
             }
         }
 
+        for (word, prob) in repeated {
+            let entry = pool.entry(word).or_insert_with_key(|word| ScoredMidWordCandidate {
+                word_id: None,
+                cased_target: preserve_turkish_case_apostrophe_aware(&typed_norm, word),
+                score: 0.0,
+                confidence: 0.0,
+                matched_order: 2,
+                source: SuggestionSource::StyleProfile,
+            });
+            if prob > entry.confidence {
+                entry.confidence = prob;
+                // The score that has this probability among all the others.
+                entry.score = entry.score.max(total_subtree_mass * prob / (1.0 - prob));
+            }
+        }
+
         // Required calibrated posterior confidence adapts to prefix length and N-gram context
         // support for a responsive everyday typing balance while suppressing flat/noisy guesses.
         let mut ranked: Vec<(String, ScoredMidWordCandidate)> = pool
@@ -1266,6 +1376,9 @@ impl TurkishNlpEngine {
                 }
                 let exact_len_deasc =
                     c.source == SuggestionSource::Deasciifier && w.chars().count() == prefix_char_count;
+                if !apply_gating && !exact_len_deasc {
+                    return true;
+                }
                 let min_req = if exact_len_deasc {
                     if prefix_char_count <= 2 {
                         0.82
@@ -1311,7 +1424,7 @@ impl TurkishNlpEngine {
 
         // Ambiguity margin gate: if the top-2 mid-word candidates are near-ties (and not
         // trailing apostrophe), stay silent for 1 more character rather than guessing.
-        if !ends_with_apostrophe && ranked.len() >= 2 {
+        if apply_gating && !ends_with_apostrophe && ranked.len() >= 2 {
             let top1_s = ranked[0].1.score;
             let top2_s = ranked[1].1.score;
             let min_ratio = if ranked[0].1.matched_order >= 3 {
@@ -1418,7 +1531,12 @@ impl TurkishNlpEngine {
             &prev_lower,
             self.config.stupid_backoff_alpha,
         );
-        if ctx.effective_top_order() < 2 {
+        let patterns = self
+            .session_cache
+            .lock()
+            .map(|c| c.patterns_after(&prev_lower))
+            .unwrap_or_default();
+        if ctx.effective_top_order() < 2 && patterns.is_empty() {
             return Vec::new();
         }
 
@@ -1436,7 +1554,7 @@ impl TurkishNlpEngine {
         candidate_ids.sort_unstable();
         candidate_ids.dedup();
 
-        if candidate_ids.is_empty() {
+        if candidate_ids.is_empty() && patterns.is_empty() {
             return Vec::new();
         }
 
@@ -1520,6 +1638,21 @@ impl TurkishNlpEngine {
                 order,
                 source,
             });
+        }
+
+        for (word, prob) in patterns {
+            if let Some(known) = ranked.iter_mut().find(|c| c.word == word) {
+                known.score = known.score.max(prob);
+                known.order = known.order.max(3);
+            } else {
+                ranked.push(NextWordCandidate {
+                    word_id: resolve_context_word_id(&self.reader, &word).unwrap_or(u32::MAX),
+                    word,
+                    score: prob,
+                    order: 3,
+                    source: SuggestionSource::StyleProfile,
+                });
+            }
         }
 
         if ranked.is_empty() {
@@ -2680,6 +2813,51 @@ mod tests {
             p95_us < 3_000,
             "P95 latency {p95_us}us exceeded 3000us budget"
         );
+    }
+
+    #[test]
+    fn what_is_typed_twice_in_a_session_is_offered_again() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut w = ModelBundleWriter::new();
+        w.add_word(VocabEntry {
+            word: "proje".into(),
+            general_ppm: 900,
+            chat_ppm: 900,
+            formal_ppm: 900,
+            tech_ppm: 900,
+            flags: 0,
+        })
+        .unwrap();
+        w.write_to_dir(dir.path()).unwrap();
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+        // None of these words is in the dictionary.
+        let write_once = || {
+            for text in ["zargon ", "zargon velibor ", "zargon velibor mitrasko "] {
+                let _ = engine.suggest(&InputState::from_text(text), AppCategory::General, true);
+            }
+        };
+        let next = |text: &str| -> Option<String> {
+            engine
+                .predict_next_word_top_k(&InputState::from_text(text), AppCategory::General, None, 1)
+                .first()
+                .map(|s| s.display_text().trim().to_string())
+        };
+        let word_end = |text: &str| -> Option<String> {
+            engine
+                .word_ends_top_k(&InputState::from_text(text), AppCategory::General, true, None, 5)
+                .iter()
+                .map(|s| s.display_text().to_string())
+                .find(|s| s == "asko")
+        };
+
+        write_once();
+        assert_eq!(next("zargon velibor "), None);
+        assert_eq!(word_end("sonra mitr"), None);
+        write_once();
+        assert_eq!(next("zargon velibor ").as_deref(), Some("mitrasko"));
+        assert_eq!(word_end("sonra mitr").as_deref(), Some("asko"));
+        engine.clear_session_cache();
+        assert_eq!(next("zargon velibor "), None);
     }
 
     #[test]

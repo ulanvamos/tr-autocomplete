@@ -7,9 +7,11 @@
 
 mod child_guard;
 pub mod client;
+pub mod answer;
 pub mod embedding;
 pub mod cloud;
 pub mod gemini;
+pub mod gguf;
 pub mod power;
 pub mod provider;
 pub mod server;
@@ -18,11 +20,13 @@ use std::sync::Arc;
 
 use core_types::{AppCategory, InputState, SemanticFuture, SemanticProvider, Suggestion};
 
+pub use answer::{LocalAnswer, SemanticRules, SpaceStyle, WordGuess, NEXT_WORD_GRAMMAR};
 pub use client::{
-    build_prompt_context, calibrate_semantic_confidence, extract_candidates_from_response,
-    CompletionRequest, CompletionResponse, LlamaHttpClient, PromptContext, SemanticCandidate,
-    TokenLogprobItem, TokenProbItem, TokenProbabilityEntry, DEFAULT_PROMPT_WINDOW_WORDS,
+    build_prompt_context, CompletionRequest, CompletionResponse, LlamaHttpClient, PromptContext,
+    SemanticCandidate, TokenLogprobItem, TokenProbItem, TokenProbabilityEntry,
+    DEFAULT_PROMPT_WINDOW_WORDS,
 };
+pub use gguf::space_style;
 pub use embedding::{
     cosine_similarity, delete_vector_cache, l2_normalize, parse_embedding_response, resolve_default_embedding_model_path,
     EmbeddingServerConfig, LlamaEmbeddingClient, RagDocument, RagMatch, RagStatusSnapshot,
@@ -143,6 +147,15 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.suggest_from_cached_shortlist(state),
             Self::Cloud(g) => g.suggest_from_cached_shortlist(state),
+        }
+    }
+
+    /// What the local model expects at the word `state` is in, and the rules to judge it by.
+    #[must_use]
+    pub fn local_answer(&self, state: &InputState) -> Option<(LocalAnswer, SemanticRules)> {
+        match self {
+            Self::Kumru(k) => k.answer_for(state),
+            Self::Cloud(_) => None,
         }
     }
 
@@ -331,6 +344,7 @@ mod tests {
     fn canned_completion_json() -> String {
         serde_json::json!({
             "content": " ederim",
+            "stop_type": "eos",
             "completion_probabilities": [
                 {
                     "content": " ederim",
@@ -386,14 +400,16 @@ mod tests {
             .suggest_from_cached_shortlist(&state_mid1)
             .expect("should match cached shortlist");
         assert_eq!(server.calls(), 1);
-        assert_eq!(
+        // The typed letters rule out the other word, so this one is surer than before.
+        assert!(mid_sug1.confidence() > res.shortlist[0].confidence);
+        assert!(matches!(
             mid_sug1,
             Suggestion::AppendSuffix {
-                suffix: "erim".into(),
-                confidence: res.shortlist[0].confidence,
+                ref suffix,
                 source: SuggestionSource::Semantic,
-            }
-        );
+                ..
+            } if suffix == "erim"
+        ));
 
         // 3. Mid-word typing switching to second shortlist candidate ("Çok teşekkür bor") -> ZERO new LLM calls!
         let state_mid2 = InputState::from_text("Çok teşekkür bor");
@@ -718,14 +734,13 @@ mod tests {
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         if let std::task::Poll::Ready(sug) = fut.as_mut().poll(&mut cx) {
-            assert_eq!(
+            let sug = sug.expect("a suggestion");
+            // " ederim" among the new words only: "ler" continues the typed word.
+            assert!((sug.confidence() - 0.72 / (0.72 + 0.12)).abs() < 1e-3);
+            assert!(matches!(
                 sug,
-                Some(Suggestion::AppendSuffix {
-                    suffix: "ederim".into(),
-                    confidence: calibrate_semantic_confidence(0.72),
-                    source: SuggestionSource::Semantic,
-                })
-            );
+                Suggestion::AppendSuffix { ref suffix, .. } if suffix == "ederim"
+            ));
         } else {
             panic!("KumruSemanticProvider::suggest_async should resolve ready");
         }

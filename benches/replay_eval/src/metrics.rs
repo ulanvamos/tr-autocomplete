@@ -18,6 +18,9 @@ pub struct ScenarioMetrics {
     pub next_word_opportunities: usize,
     pub next_word_top1_hits: usize,
     pub next_word_top3_hits: usize,
+    /// The LLM alone, and weighed together with the Tier-1 engine.
+    pub llm_next_word: NextWordHits,
+    pub blended_next_word: NextWordHits,
     pub top1_next_word_acc_percent: f64,
     pub top3_next_word_acc_percent: f64,
     pub mid_word_opportunities: usize,
@@ -31,6 +34,29 @@ pub struct ScenarioMetrics {
     pub acceptance_rate_percent: f64,
     pub false_accept_risk_percent: f64,
     pub passed_p95: bool,
+}
+
+/// How often the right next word was among the first ones, where the LLM had answered.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct NextWordHits {
+    pub answers: usize,
+    pub top1: usize,
+    pub top3: usize,
+}
+
+impl NextWordHits {
+    /// Counts one list of words, best first.
+    pub fn count(&mut self, words: &[String], is_right: impl Fn(&str) -> bool) {
+        self.answers += 1;
+        self.top1 += usize::from(words.first().is_some_and(|w| is_right(w)));
+        self.top3 += usize::from(words.iter().take(3).any(|w| is_right(w)));
+    }
+
+    fn add(&mut self, other: Self) {
+        self.answers += other.answers;
+        self.top1 += other.top1;
+        self.top3 += other.top3;
+    }
 }
 
 /// Aggregated evaluation report across all scenarios.
@@ -55,6 +81,9 @@ pub struct MetricsAccumulator {
     pub next_word_opportunities: usize,
     pub next_word_top1_hits: usize,
     pub next_word_top3_hits: usize,
+    /// The LLM alone, and weighed together with the Tier-1 engine.
+    pub llm_next_word: NextWordHits,
+    pub blended_next_word: NextWordHits,
     pub mid_word_opportunities: usize,
     pub mid_word_completed_words: usize,
 }
@@ -123,6 +152,8 @@ impl MetricsAccumulator {
             next_word_opportunities: self.next_word_opportunities,
             next_word_top1_hits: self.next_word_top1_hits,
             next_word_top3_hits: self.next_word_top3_hits,
+            llm_next_word: self.llm_next_word,
+            blended_next_word: self.blended_next_word,
             top1_next_word_acc_percent,
             top3_next_word_acc_percent,
             mid_word_opportunities: self.mid_word_opportunities,
@@ -170,6 +201,8 @@ pub fn build_report(
         overall_acc.next_word_opportunities += metrics.next_word_opportunities;
         overall_acc.next_word_top1_hits += metrics.next_word_top1_hits;
         overall_acc.next_word_top3_hits += metrics.next_word_top3_hits;
+        overall_acc.llm_next_word.add(metrics.llm_next_word);
+        overall_acc.blended_next_word.add(metrics.blended_next_word);
         overall_acc.mid_word_opportunities += metrics.mid_word_opportunities;
         overall_acc.mid_word_completed_words += metrics.mid_word_completed_words;
         scenarios.push(metrics);
@@ -241,6 +274,19 @@ pub fn format_report_table(report: &EvalReport) -> String {
             "FAIL"
         }
     ));
+    let o = &report.overall;
+    for (name, hits) in [("LLM", o.llm_next_word), ("Tier-1 + LLM", o.blended_next_word)] {
+        if hits.answers > 0 {
+            let share = |n: usize| n as f64 / hits.answers as f64 * 100.0;
+            out.push_str(&format!(
+                "Next word, {name}: Top1 {:.1}%  Top3 {:.1}%  ({} answers of {})\n",
+                share(hits.top1),
+                share(hits.top3),
+                hits.answers,
+                o.next_word_opportunities
+            ));
+        }
+    }
     out
 }
 
@@ -261,6 +307,8 @@ mod tests {
             next_word_opportunities: 10,
             next_word_top1_hits: 4,
             next_word_top3_hits: 7,
+            llm_next_word: NextWordHits { answers: 8, top1: 3, top3: 5 },
+            blended_next_word: NextWordHits::default(),
             mid_word_opportunities: 10,
             mid_word_completed_words: 6,
         };

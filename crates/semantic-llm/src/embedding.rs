@@ -707,7 +707,8 @@ impl TurkishRagEngine {
             return Vec::new();
         };
 
-        let q_tokens = tokenize_turkish(query);
+        let mut q_tokens = tokenize_turkish(query);
+        q_tokens.retain(|t| !COMMON_WORDS.contains(&t.as_str()));
         let mut neural_scores: HashMap<u64, f32> = HashMap::new();
         let mut lexical_scores: HashMap<u64, f32> = HashMap::new();
 
@@ -963,6 +964,16 @@ fn truncate_snippet(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Words found in almost any sentence; sharing them says nothing about the topic.
+const COMMON_WORDS: &[&str] = &[
+    "ama", "ancak", "bana", "bazı", "ben", "beni", "benim", "bile", "bir", "biraz", "biz", "bizim",
+    "böyle", "bugün", "buna", "bunu", "bunun", "çok", "çünkü", "daha", "dahi", "değil", "diye",
+    "eğer", "gibi", "göre", "hem", "hep", "her", "hiç", "için", "ile", "ise", "kadar", "karşı",
+    "kendi", "mı", "nasıl", "neden", "olan", "olarak", "olduğu", "oldu", "olur", "ona", "onu",
+    "onun", "orada", "sadece", "sana", "sen", "seni", "senin", "siz", "sizin", "son", "sonra",
+    "şey", "şimdi", "şöyle", "tüm", "var", "veya", "yani", "yine", "yok",
+];
+
 fn tokenize_turkish(text: &str) -> Vec<String> {
     tr_to_lowercase(text)
         .split(|c: char| !c.is_alphanumeric())
@@ -986,6 +997,21 @@ mod tests {
         l2_normalize(&mut v2);
         assert!((v2[0] - 0.6).abs() < 1e-5);
         assert!((v2[1] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn common_words_alone_do_not_match_a_note() {
+        let engine = TurkishRagEngine::from_in_memory_for_test(
+            vec![RagDocument {
+                id: 1,
+                title: "Anka projesi".into(),
+                category: "iş".into(),
+                content: "Teslim tarihi için cuma gününe kadar vaktimiz var".into(),
+            }],
+            HashMap::new(),
+        );
+        assert!(engine.rank_documents("bunun için sana ne kadar", None, 1).is_empty());
+        assert_eq!(engine.rank_documents("anka teslim", None, 1).len(), 1);
     }
 
     #[test]

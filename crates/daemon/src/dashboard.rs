@@ -303,6 +303,14 @@ struct SnippetBody {
     text: String,
 }
 
+/// Everything a request may read or change directly.
+#[derive(Clone)]
+struct DashboardStores {
+    notes: Arc<Mutex<PersonalNotesStore>>,
+    snippets: Arc<Mutex<SnippetStore>>,
+    models: Option<Arc<ModelManager>>,
+}
+
 /// Running local HTTP dashboard server (`127.0.0.1:<port>`).
 pub struct DashboardServer {
     port: u16,
@@ -355,9 +363,11 @@ impl DashboardServer {
                     listener,
                     thread_token,
                     thread_state,
-                    notes,
-                    snippets,
-                    models,
+                    DashboardStores {
+                        notes,
+                        snippets,
+                        models,
+                    },
                     cmd_tx,
                     thread_shutdown,
                 );
@@ -649,9 +659,7 @@ fn run_server_loop(
     listener: TcpListener,
     session_token: Arc<String>,
     shared_state: Arc<Mutex<DashboardStateSnapshot>>,
-    notes: Arc<Mutex<PersonalNotesStore>>,
-    snippets: Arc<Mutex<SnippetStore>>,
-    models: Option<Arc<ModelManager>>,
+    stores: DashboardStores,
     cmd_tx: Sender<DashboardCommand>,
     shutdown: Arc<AtomicBool>,
 ) {
@@ -677,9 +685,7 @@ fn run_server_loop(
                 let conn_guard = ActiveConnectionGuard(Arc::clone(&active_connections));
                 let conn_token = Arc::clone(&session_token);
                 let conn_state = Arc::clone(&shared_state);
-                let conn_notes = Arc::clone(&notes);
-                let conn_snippets = Arc::clone(&snippets);
-                let conn_models = models.as_ref().map(Arc::clone);
+                let conn_stores = stores.clone();
                 let conn_cmd_tx = cmd_tx.clone();
 
                 let spawn_res = thread::Builder::new()
@@ -690,9 +696,7 @@ fn run_server_loop(
                             stream,
                             conn_token.as_str(),
                             &conn_state,
-                            &conn_notes,
-                            &conn_snippets,
-                            conn_models.as_deref(),
+                            &conn_stores,
                             &conn_cmd_tx,
                         ) {
                             debug!(error = %err, "Dashboard HTTP connection handling error");
@@ -718,11 +722,11 @@ fn handle_connection(
     mut stream: TcpStream,
     session_token: &str,
     shared_state: &Arc<Mutex<DashboardStateSnapshot>>,
-    notes: &Arc<Mutex<PersonalNotesStore>>,
-    snippets: &Arc<Mutex<SnippetStore>>,
-    models: Option<&ModelManager>,
+    stores: &DashboardStores,
     cmd_tx: &Sender<DashboardCommand>,
 ) -> std::io::Result<()> {
+    let DashboardStores { notes, snippets, .. } = stores;
+    let models = stores.models.as_deref();
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));

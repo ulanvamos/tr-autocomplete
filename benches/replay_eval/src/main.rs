@@ -23,17 +23,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use nlp_engine::TurkishNlpEngine;
+use nlp_engine::{NlpConfig, TurkishNlpEngine};
 use style_profile::LocalStyleProfile;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use semantic_llm::{
-    KumruConfig, KumruSemanticProvider, LlamaServerConfig, SemanticMode, DEFAULT_LLAMA_SERVER_PATH,
-    GPU_N_PREDICT,
+    space_style, KumruConfig, KumruSemanticProvider, LlamaServerConfig, SemanticMode, SemanticRules,
+    DEFAULT_LLAMA_SERVER_PATH, GPU_N_PREDICT,
 };
 
-use crate::harness::{run_scenario_with_hooks, EngineRef, ReplayOptions};
+use crate::harness::{run_scenario_with_hooks, EngineHooks, EngineRef, ReplayOptions};
 use crate::metrics::{build_report, format_report_table};
 use crate::scenarios::{build_scenarios, load_heldout_scenarios};
 
@@ -72,8 +72,27 @@ struct CliArgs {
     llm_server: PathBuf,
 
     /// Hard time limit (ms) for one LLM answer.
-    #[arg(long, default_value_t = 150)]
+    #[arg(long, default_value_t = 250)]
     llm_timeout_ms: u64,
+
+    /// Limits of the Tier-1 engine, e.g. `tau_prefix=0.4` (tau_prefix, tau_next, max_next_entropy,
+    /// min_top1_margin, tau_deasciify).
+    #[arg(long, num_args = 1..)]
+    nlp: Vec<String>,
+
+    /// Rate word completions by the LLM's answer too.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    blend_mid: bool,
+
+    /// Limits for LLM suggestions, e.g. `prob=0.3 margin=0.1` (space, prob, margin, entropy,
+    /// phrase, prefix, weight).
+    #[arg(long, num_args = 1..)]
+    rules: Vec<String>,
+
+    /// Port of an already running llama-server on this computer. `--llm-model` then only tells
+    /// which model it runs.
+    #[arg(long)]
+    llm_port: Option<u16>,
 
     /// Tokens generated per LLM request.
     #[arg(long, default_value_t = GPU_N_PREDICT)]
@@ -84,25 +103,86 @@ struct CliArgs {
     no_chain: bool,
 }
 
+/// Reads `name=value` pairs into [`SemanticRules`], for trying out other limits.
+fn parse_rules(pairs: &[String]) -> Result<SemanticRules, String> {
+    let mut r = SemanticRules::default();
+    for pair in pairs {
+        let (name, value) = pair.split_once('=').ok_or(format!("Expected name=value: {pair}"))?;
+        let v: f32 = value.parse().map_err(|e| format!("{pair}: {e}"))?;
+        match name {
+            "space" => r.force_new_word = v > 0.0,
+            "prob" => r.min_prob = v,
+            "margin" => r.min_margin = v,
+            "entropy" => r.max_entropy = v,
+            "phrase" => r.min_continuation_prob = v,
+            "prefix" => r.min_prefix_prob = v,
+            "weight" => r.llm_weight = v,
+            _ => return Err(format!("Unknown rule: {name}")),
+        }
+    }
+    Ok(r)
+}
+
+fn engine_hooks<'a>(blend_mid: bool) -> EngineHooks<EngineRef<'a, TurkishNlpEngine>> {
+    EngineHooks {
+        suggest: Some(|eng, state, app, deasciify, st, limit| {
+            eng.0.suggest_candidates_with_style(state, app, deasciify, Some(st), limit)
+        }),
+        next_words: Some(|eng, state, app, st, limit| {
+            eng.0.predict_next_word_top_k(state, app, Some(st), limit)
+        }),
+        word_ends: if blend_mid {
+            Some(|eng, state, app, deasciify, st, limit| {
+                eng.0.word_ends_top_k(state, app, deasciify, Some(st), limit)
+            })
+        } else {
+            None
+        },
+    }
+}
+
+fn parse_nlp(pairs: &[String]) -> Result<NlpConfig, String> {
+    let mut c = NlpConfig::default();
+    for pair in pairs {
+        let (name, value) = pair.split_once('=').ok_or(format!("Expected name=value: {pair}"))?;
+        let v: f32 = value.parse().map_err(|e| format!("{pair}: {e}"))?;
+        match name {
+            "tau_prefix" => c.tau_prefix = v,
+            "tau_next" => c.tau_next = v,
+            "max_next_entropy" => c.max_next_entropy = v,
+            "min_top1_margin" => c.min_top1_margin = v,
+            "tau_deasciify" => c.tau_deasciify = v,
+            _ => return Err(format!("Unknown limit: {name}")),
+        }
+    }
+    Ok(c)
+}
+
 fn start_llm(args: &CliArgs) -> Result<Option<Arc<KumruSemanticProvider>>, String> {
-    let Some(model) = &args.llm_model else {
+    let timeout = Duration::from_millis(args.llm_timeout_ms);
+    let config = KumruConfig {
+        mode: SemanticMode::On,
+        hard_timeout: timeout,
+        battery_hard_timeout: timeout,
+        n_predict: args.n_predict,
+        rules: parse_rules(&args.rules)?,
+        space_style: args.llm_model.as_deref().map(space_style).unwrap_or_default(),
+        ..KumruConfig::default()
+    };
+    let provider = if let Some(port) = args.llm_port {
+        KumruSemanticProvider::with_endpoint("127.0.0.1", port, config)
+    } else if let Some(model) = &args.llm_model {
+        KumruSemanticProvider::with_managed_server(
+            LlamaServerConfig {
+                server_path: args.llm_server.clone(),
+                model_path: model.clone(),
+                ..LlamaServerConfig::default()
+            },
+            config,
+        )
+    } else {
         return Ok(None);
     };
-    let timeout = Duration::from_millis(args.llm_timeout_ms);
-    let provider = KumruSemanticProvider::with_managed_server(
-        LlamaServerConfig {
-            server_path: args.llm_server.clone(),
-            model_path: model.clone(),
-            ..LlamaServerConfig::default()
-        },
-        KumruConfig {
-            mode: SemanticMode::On,
-            hard_timeout: timeout,
-            battery_hard_timeout: timeout,
-            n_predict: args.n_predict,
-            ..KumruConfig::default()
-        },
-    );
     for _ in 0..600 {
         provider.ping_health();
         if provider.is_healthy() {
@@ -120,7 +200,7 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
         "Loading TurkishNlpEngine for replay evaluation"
     );
 
-    let engine = TurkishNlpEngine::open(&args.model_dir).map_err(|e| {
+    let engine = TurkishNlpEngine::open_with_config(&args.model_dir, parse_nlp(&args.nlp)?).map_err(|e| {
         format!(
             "Failed to open model bundle at '{}': {e}",
             args.model_dir.display()
@@ -132,6 +212,7 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
 
     let options = ReplayOptions {
         llm: start_llm(args)?,
+        llm_wait: Duration::from_millis(args.llm_timeout_ms + 30),
         chain: !args.no_chain,
     };
 
@@ -144,13 +225,7 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
             &engine,
             &mut style,
             args.max_p95_ms,
-            Some(|eng: &EngineRef<'_, TurkishNlpEngine>, state, app, deasciify, st, limit| {
-                eng.0
-                    .suggest_candidates_with_style(state, app, deasciify, Some(st), limit)
-            }),
-            Some(|eng: &EngineRef<'_, TurkishNlpEngine>, state, app, st, limit| {
-                eng.0.predict_next_word_top_k(state, app, Some(st), limit)
-            }),
+            engine_hooks(args.blend_mid),
             &options,
         )
         .map_err(|e| format!("Scenario '{}' failed: {e}", scenario.id))?;
@@ -174,13 +249,7 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
                 &engine,
                 &mut heldout_style,
                 args.max_p95_ms,
-                Some(|eng: &EngineRef<'_, TurkishNlpEngine>, state, app, deasciify, st, limit| {
-                    eng.0
-                        .suggest_candidates_with_style(state, app, deasciify, Some(st), limit)
-                }),
-                Some(|eng: &EngineRef<'_, TurkishNlpEngine>, state, app, st, limit| {
-                    eng.0.predict_next_word_top_k(state, app, Some(st), limit)
-                }),
+                engine_hooks(args.blend_mid),
                 &options,
             )
             .map_err(|e| format!("Held-out scenario '{}' failed: {e}", scenario.id))?;
@@ -356,20 +425,7 @@ mod integration_tests {
                     &engine,
                     &mut style,
                     3.0,
-                    Some(
-                        |eng: &EngineRef<'_, TurkishNlpEngine>, state, app, deasciify, st, limit| {
-                            eng.0.suggest_candidates_with_style(
-                                state,
-                                app,
-                                deasciify,
-                                Some(st),
-                                limit,
-                            )
-                        },
-                    ),
-                    Some(|eng: &EngineRef<'_, TurkishNlpEngine>, state, app, st, limit| {
-                        eng.0.predict_next_word_top_k(state, app, Some(st), limit)
-                    }),
+                    engine_hooks(true),
                     &ReplayOptions::default(),
                 )
                 .expect("run_scenario"),

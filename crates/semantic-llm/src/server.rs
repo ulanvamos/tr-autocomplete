@@ -241,6 +241,12 @@ impl LlamaServerProcess {
                 .arg(&self.config.host)
                 .arg("--port")
                 .arg(port.to_string());
+            // Word pieces that end with a space were learned from text that is not split at spaces.
+            // The Kumru files name a rule that does split there, which gives the model text it has
+            // never seen; this llama.cpp rule leaves the spaces alone.
+            if crate::gguf::space_style(&model_abs) == crate::answer::SpaceStyle::Last {
+                cmd.arg("--override-kv").arg("tokenizer.ggml.pre=str:superbpe");
+            }
         }
         for arg in &self.config.extra_args {
             cmd.arg(arg);

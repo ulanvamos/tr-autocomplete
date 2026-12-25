@@ -56,7 +56,7 @@ impl Default for UserSettings {
     fn default() -> Self {
         Self {
             accept_key: "right".to_string(),
-            semantic_mode: "auto".to_string(),
+            semantic_mode: "off".to_string(),
             cloud_service: "gemini".to_string(),
             cloud_models: BTreeMap::new(),
             cloud_custom_url: String::new(),
@@ -92,6 +92,10 @@ impl UserSettings {
         match serde_json::from_str::<Self>(&raw) {
             Ok(mut s) => {
                 s.settle_delay_ms = s.settle_delay_ms.clamp(50, 1000);
+                // Files from before this setting existed: local AI was on by default then.
+                if !raw.contains("\"semantic_mode\"") {
+                    s.semantic_mode = "auto".to_string();
+                }
                 s
             }
             Err(err) => {
@@ -450,6 +454,17 @@ pub fn wait_for_existing_instance_dashboard(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn local_ai_is_off_for_new_users_only() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        assert_eq!(UserSettings::load_or_default(&path).semantic_mode, "off");
+        fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+        assert_eq!(UserSettings::load_or_default(&path).semantic_mode, "auto");
+        fs::write(&path, r#"{"semantic_mode":"on"}"#).unwrap();
+        assert_eq!(UserSettings::load_or_default(&path).semantic_mode, "on");
+    }
 
     #[test]
     fn settings_round_trip_and_clamp() {

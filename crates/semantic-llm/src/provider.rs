@@ -14,9 +14,10 @@ use core_types::{
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender};
 use tracing::{debug, warn};
 
+use crate::answer::{LocalAnswer, SemanticRules, SpaceStyle, NEXT_WORD_GRAMMAR};
 use crate::client::{
-    build_prompt_context, extract_candidates_from_response, CompletionRequest, LlamaHttpClient,
-    PromptContext, SemanticCandidate, DEFAULT_PROMPT_WINDOW_WORDS,
+    build_prompt_context, CompletionRequest, LlamaHttpClient, PromptContext, SemanticCandidate,
+    DEFAULT_PROMPT_WINDOW_WORDS,
 };
 use crate::embedding::TurkishRagEngine;
 use crate::power::{PowerProbe, SemanticMode, SystemPowerProbe};
@@ -37,7 +38,8 @@ pub const DEFAULT_N_PREDICT: usize = 3;
 pub const GPU_N_PREDICT: usize = 4;
 
 /// Default number of alternative token probabilities requested via `n_probs`.
-pub const DEFAULT_N_PROBS: usize = 10;
+/// The long tail matters once the first letters are typed; asking for it costs no measurable time.
+pub const DEFAULT_N_PROBS: usize = 40;
 
 /// Configuration for [`KumruSemanticProvider`].
 #[derive(Debug, Clone)]
@@ -55,8 +57,10 @@ pub struct KumruConfig {
     pub n_predict: usize,
     /// Alternative token probabilities requested (`n_probs`, default `10`).
     pub n_probs: usize,
-    /// Minimum calibrated confidence required to surface a semantic suggestion.
-    pub min_confidence: f32,
+    /// When an answer is good enough to be shown.
+    pub rules: SemanticRules,
+    /// Where the model's word pieces carry the space; a managed server's model file tells.
+    pub space_style: SpaceStyle,
 }
 
 impl KumruConfig {
@@ -80,7 +84,8 @@ impl Default for KumruConfig {
             prompt_window_words: DEFAULT_PROMPT_WINDOW_WORDS,
             n_predict: DEFAULT_N_PREDICT,
             n_probs: DEFAULT_N_PROBS,
-            min_confidence: 0.20,
+            rules: SemanticRules::default(),
+            space_style: SpaceStyle::First,
         }
     }
 }
@@ -102,11 +107,39 @@ pub struct SemanticPredictionResult {
     pub latency_us: u64,
 }
 
-/// Cached next-word candidate shortlist for the active word slot.
+/// The model's answers for the active word slot.
 #[derive(Debug, Clone, Default)]
 struct CachedShortlist {
     context_key: String,
-    candidates: Vec<SemanticCandidate>,
+    before_word: LocalAnswer,
+    /// Asked again after some letters of the word were typed.
+    within_word: LocalAnswer,
+}
+
+/// The unfinished sentence at the end of `prompt`.
+fn current_sentence(prompt: &str) -> &str {
+    let start = prompt
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '.' | '!' | '?' | '…'))
+        .map(|(i, c)| i + c.len_utf8())
+        .rfind(|end| prompt[*end..].starts_with(char::is_whitespace))
+        .unwrap_or(0);
+    prompt[start..].trim_start()
+}
+
+/// Whether `now` is `before` typed further. The prompt holds only the last words, so the beginning
+/// of a long sentence may have dropped out meanwhile.
+fn continues_sentence(before: &str, now: &str) -> bool {
+    let words: Vec<&str> = before.split_whitespace().collect();
+    // The last word may have been unfinished.
+    let Some((_, known)) = words.split_last() else {
+        return false;
+    };
+    let now: Vec<&str> = now.split_whitespace().collect();
+    if known.len() < 2 {
+        return now.starts_with(known) && now.len() >= words.len();
+    }
+    (0..=known.len() - 2).any(|skip| now.starts_with(&known[skip..]))
 }
 
 enum WorkerBackend {
@@ -160,9 +193,10 @@ impl KumruSemanticProvider {
     /// battery fallback deterministically).
     pub fn with_managed_server_and_power(
         server_config: LlamaServerConfig,
-        config: KumruConfig,
+        mut config: KumruConfig,
         power_probe: Arc<dyn PowerProbe>,
     ) -> Self {
+        config.space_style = crate::gguf::space_style(&server_config.model_path);
         let proc = Box::new(LlamaServerProcess::new(server_config));
         Self::spawn_with_backend(WorkerBackend::Managed(proc), config, power_probe)
     }
@@ -345,8 +379,7 @@ impl KumruSemanticProvider {
     /// Clears the cached next-word candidate shortlist.
     pub fn clear_shortlist_cache(&self) {
         if let Ok(mut guard) = self.shortlist_cache.lock() {
-            guard.context_key.clear();
-            guard.candidates.clear();
+            *guard = CachedShortlist::default();
         }
     }
 
@@ -361,21 +394,28 @@ impl KumruSemanticProvider {
         if !self.is_power_permitted() {
             return None;
         }
-        let ctx = build_prompt_context(state, self.config.prompt_window_words)?;
-        let guard = self.shortlist_cache.lock().ok()?;
-        if guard.context_key != ctx.context_key || guard.candidates.is_empty() {
+        let (answer, rules) = self.answer_for(state)?;
+        let typed = state.current_word();
+        answer.choose(&[], typed, &rules)?.to_suggestion_for_prefix(typed)
+    }
+
+    /// What the model expects at the word `state` is in; `None` if it has no answer that fits.
+    pub fn answer_for(&self, state: &InputState) -> Option<(LocalAnswer, SemanticRules)> {
+        if !self.is_power_permitted() {
             return None;
         }
-
-        for cand in &guard.candidates {
-            if cand.confidence < self.config.min_confidence {
-                continue;
-            }
-            if let Some(sug) = cand.to_suggestion_for_prefix(&ctx.current_word) {
-                return Some(sug);
-            }
+        let ctx = build_prompt_context(state, self.config.prompt_window_words)?;
+        let guard = self.shortlist_cache.lock().ok()?;
+        if guard.context_key != ctx.context_key {
+            return None;
         }
-        None
+        // An answer given after some letters were typed knows more than the one before the word.
+        let typed = state.current_word();
+        let within = &guard.within_word;
+        let knows_more = !within.typed.is_empty()
+            && tr_to_lowercase(typed).starts_with(&tr_to_lowercase(&within.typed));
+        let answer = if knows_more { within } else { &guard.before_word };
+        answer.fits(typed).then(|| (answer.clone(), self.config.rules))
     }
 
     /// Returns a snapshot of the cached shortlist for `context_key`, if available.
@@ -384,7 +424,7 @@ impl KumruSemanticProvider {
             return Vec::new();
         };
         if guard.context_key == context_key {
-            guard.candidates.clone()
+            guard.before_word.rank(&[], "", &self.config.rules)
         } else {
             Vec::new()
         }
@@ -539,6 +579,9 @@ fn run_worker_loop(
 ) {
     let idle_tick = Duration::from_millis(250);
     let mut taken_generation = 0u64;
+    let mut last_health_check: Option<Instant> = None;
+    // Sentence being typed and the personal note that goes with it.
+    let mut note: Option<(String, String)> = None;
 
     loop {
         // Every way of finishing a request leads back here.
@@ -619,7 +662,16 @@ fn run_worker_loop(
                 client,
                 health_timeout,
             } => {
-                let ok = client.check_health(*health_timeout);
+                // Asking once a second is enough; a failed request asks again right away.
+                let known = healthy.load(Ordering::Acquire)
+                    && last_health_check.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+                let ok = known || client.check_health(*health_timeout);
+                if !known {
+                    last_health_check = Some(Instant::now());
+                }
+                if !ok && latest_predict.is_some() {
+                    warn!("The model server does not respond");
+                }
                 (ok, client.clone())
             }
         };
@@ -644,20 +696,33 @@ fn run_worker_loop(
             continue;
         }
 
-        let rag_prefix = rag_engine
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().cloned())
-            .and_then(|rag| rag.retrieve_context(&req.context.prompt, 2, 260));
-        let enriched_prompt = match rag_prefix {
-            Some(prefix) => format!("{prefix}{}", req.context.prompt),
+        // A note found for this sentence stays until the sentence ends: the model then reads the same
+        // beginning each time and only has to process the new words.
+        let sentence = current_sentence(&req.context.prompt);
+        if !note.as_ref().is_some_and(|(s, _)| continues_sentence(s, sentence)) {
+            note = None;
+        }
+        let found = note.take().map(|(_, text)| text).or_else(|| {
+            let rag = rag_engine.lock().ok().and_then(|g| g.as_ref().cloned())?;
+            rag.retrieve_context(&req.context.prompt, 1, 260)
+        });
+        note = found.map(|text| (sentence.to_string(), text));
+        let enriched_prompt = match &note {
+            Some((_, prefix)) => format!("{prefix}{}", req.context.prompt),
             None => req.context.prompt.clone(),
         };
-        let http_req = CompletionRequest::for_prompt(
-            enriched_prompt,
-            config.n_predict,
-            config.n_probs,
-        );
+        let next_word = req.context.current_word.is_empty();
+        let spaces_last = config.space_style == SpaceStyle::Last;
+        let prompt = if next_word && spaces_last {
+            format!("{enriched_prompt} ")
+        } else {
+            enriched_prompt
+        };
+        let mut http_req =
+            CompletionRequest::for_prompt(prompt, config.n_predict, config.n_probs);
+        if next_word && !spaces_last && config.rules.force_new_word {
+            http_req.grammar = Some(NEXT_WORD_GRAMMAR.to_string());
+        }
 
         // Note lookup may take a while; skip the LLM call if the user typed on meanwhile.
         if req.generation_id != generation_id.load(Ordering::Acquire) {
@@ -723,42 +788,36 @@ fn run_worker_loop(
             continue;
         }
 
-        let candidates = extract_candidates_from_response(&resp, &req.context.current_word);
+        let typed = &req.context.current_word;
+        let answer = LocalAnswer::read(&resp, typed, config.space_style, &config.rules);
+        let shortlist = answer.rank(&[], typed, &config.rules);
+        let suggestion = answer
+            .choose(&[], typed, &config.rules)
+            .and_then(|c| c.to_suggestion_for_prefix(typed));
 
-        // Update the slot shortlist cache whenever we have candidates for this context_key.
-        if !candidates.is_empty() {
+        // Remember the answer for the rest of the word.
+        if !answer.guesses.is_empty() {
             if let Ok(mut guard) = shortlist_cache.lock() {
-                if guard.context_key != req.context.context_key || req.context.current_word.is_empty()
-                {
-                    guard.context_key = req.context.context_key.clone();
-                    guard.candidates = candidates.clone();
+                if next_word || guard.context_key != req.context.context_key {
+                    *guard = CachedShortlist {
+                        context_key: req.context.context_key.clone(),
+                        ..CachedShortlist::default()
+                    };
+                }
+                if next_word {
+                    guard.before_word = answer;
                 } else {
-                    // Merge any newly discovered mid-word candidates into existing slot cache.
-                    for c in &candidates {
-                        let c_low = tr_to_lowercase(&c.word);
-                        if !guard
-                            .candidates
-                            .iter()
-                            .any(|existing| tr_to_lowercase(&existing.word) == c_low)
-                        {
-                            guard.candidates.push(c.clone());
-                        }
-                    }
+                    guard.within_word = answer;
                 }
             }
         }
-
-        let suggestion = candidates
-            .iter()
-            .filter(|c| c.confidence >= config.min_confidence)
-            .find_map(|c| c.to_suggestion_for_prefix(&req.context.current_word));
 
         let result = SemanticPredictionResult {
             generation_id: req.generation_id,
             context_key: req.context.context_key,
             buffer_snapshot: req.context.buffer_snapshot,
             suggestion,
-            shortlist: candidates,
+            shortlist,
             latency_us: elapsed.as_micros() as u64,
         };
 
@@ -779,5 +838,22 @@ fn is_timeout_error(err: &CoreError) -> bool {
         ) || io_err.raw_os_error() == Some(10060)
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_note_belongs_to_one_sentence() {
+        assert_eq!(current_sentence("Bitti. Anka projesi için"), "Anka projesi için");
+        assert_eq!(current_sentence("Sürüm 1.3 çıktı mı"), "Sürüm 1.3 çıktı mı");
+        assert_eq!(current_sentence("Tamam mı?"), "Tamam mı?");
+
+        assert!(continues_sentence("Anka projesi iç", "Anka projesi için yarın"));
+        assert!(continues_sentence("Anka projesi için yarın", "projesi için yarın toplantı"));
+        assert!(!continues_sentence("Anka projesi için", "Dün akşam geldim"));
+        assert!(!continues_sentence("", "Dün"));
     }
 }

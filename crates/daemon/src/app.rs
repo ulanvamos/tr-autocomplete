@@ -624,6 +624,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     // Load persisted user settings (CLI flags override persisted settings when explicitly passed)
     let settings_path = UserSettings::default_path();
     let mut user_settings = UserSettings::load_or_default(&settings_path);
+    // Local AI is off for new users; whoever already has a model keeps using it.
+    if !settings_path.is_file() && resolve_best_local_llm(&args, &user_settings).is_file() {
+        user_settings.semantic_mode = "auto".to_string();
+    }
     user_settings.launch_at_startup = is_windows_autostart_enabled();
 
     let model_dir = resolve_cli_path(&args.model_dir);
@@ -714,6 +718,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         .with_tab_swallow_flag(tab_swallow_flag)
         .with_style_aware_suggester(|eng, state, app, deasciify, style, limit| {
             eng.suggest_candidates_with_style(state, app, deasciify, Some(style), limit)
+        })
+        .with_next_words(|eng, state, app, style, limit| {
+            eng.predict_next_word_top_k(state, app, Some(style), limit)
+        })
+        .with_word_ends(|eng, state, app, deasciify, style, limit| {
+            eng.word_ends_top_k(state, app, deasciify, Some(style), limit)
         })
         .with_render_mode_decider(overlay_ui::decide_render_mode)
         .with_snippets(snippet_store.shared());
@@ -811,7 +821,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     ));
 
     // A model without the engine (e.g. after updating from v1.0): fetch the engine right away.
-    if resolved_llm_model.is_file() || resolved_embedding_model.is_file() {
+    let uses_local_ai = local_provider_mode(semantic_mode) != SemanticMode::Off;
+    if uses_local_ai && (resolved_llm_model.is_file() || resolved_embedding_model.is_file()) {
         if let Err(err) = model_manager.runtime().ensure_installed() {
             warn!(error = %err, "Could not start the local AI runtime installation");
         }
@@ -1163,6 +1174,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                     }
                                 }
                                 SemanticMode::Auto | SemanticMode::On => {
+                                    if resolved_llm_model.is_file() && !llm_server_path.is_file() {
+                                        if let Err(err) = model_manager.runtime().ensure_installed() {
+                                            warn!(error = %err, "Could not start the local AI runtime installation");
+                                        }
+                                        reload_pending = true;
+                                    }
                                     if controller.kumru_provider().is_some() {
                                         if resolved_llm_model.is_file() && llm_server_path.is_file()
                                         {
@@ -1232,6 +1249,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     }
                     DashboardCommand::SelectLlmModel(filename) => {
                         user_settings.selected_llm_file = filename;
+                        // Picking a model is asking for it to be used.
+                        if user_settings.semantic_mode == "off" {
+                            user_settings.semantic_mode = "auto".to_string();
+                        }
                         persist_settings(&user_settings);
                         reload_pending = true;
                     }

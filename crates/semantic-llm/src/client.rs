@@ -43,23 +43,6 @@ use unicode_normalization::UnicodeNormalization;
 /// Default number of recent words included in the Kumru prompt window (~40–60 words).
 pub const DEFAULT_PROMPT_WINDOW_WORDS: usize = 50;
 
-/// Special or instruct-template tokens that must never appear in autocomplete candidates.
-const SPECIAL_TOKEN_MARKERS: &[&str] = &[
-    "<EOS>",
-    "<BOS>",
-    "<PAD>",
-    "<UNK>",
-    "<s>",
-    "</s>",
-    "<|eot_id|>",
-    "<|start_header_id|>",
-    "<|end_header_id|>",
-    "<|im_start|>",
-    "<|im_end|>",
-    "[INST]",
-    "[/INST]",
-];
-
 /// Request body sent to `llama-server`'s `POST /completion` endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionRequest {
@@ -71,6 +54,9 @@ pub struct CompletionRequest {
     pub cache_prompt: bool,
     pub n_probs: usize,
     pub stop: Vec<String>,
+    /// GBNF grammar restricting the output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grammar: Option<String>,
 }
 
 impl CompletionRequest {
@@ -95,6 +81,7 @@ impl CompletionRequest {
                 "<|start_header_id|>".into(),
                 "<|end_header_id|>".into(),
             ],
+            grammar: None,
         }
     }
 }
@@ -118,6 +105,9 @@ pub struct CompletionResponse {
 pub struct TokenProbabilityEntry {
     #[serde(default, alias = "tok_str", alias = "token")]
     pub content: String,
+    /// Log-probability of the generated token itself.
+    #[serde(default)]
+    pub logprob: Option<f32>,
     #[serde(default)]
     pub probs: Vec<TokenProbItem>,
     #[serde(default)]
@@ -269,93 +259,18 @@ pub fn build_prompt_context(state: &InputState, max_words: usize) -> Option<Prom
     })
 }
 
-/// Extracts and ranks next-word (and optional 2-word) [`SemanticCandidate`]s from a
-/// `/completion` response.
-///
-/// Filters out EOS/BOS/chat-template artifacts, control characters, numbers-only tokens,
-/// and punctuation, while preserving Turkish diacritics and word-internal apostrophes.
-pub fn extract_candidates_from_response(
-    resp: &CompletionResponse,
-    current_word: &str,
-) -> Vec<SemanticCandidate> {
-    let mut results: Vec<SemanticCandidate> = Vec::new();
-    let cur_lower = tr_to_lowercase(current_word);
-
-    // 1. Determine the top-1 probability from completion_probabilities[0] if present.
-    let first_entry = resp.completion_probabilities.first();
-    let top1_prob = first_entry
-        .and_then(extract_top_prob_from_entry)
-        .unwrap_or(0.68)
-        .clamp(0.05, 0.99);
-
-    // 2. Extract the primary generated word (and optional 2-word phrase) from `resp.content`.
-    if let Some((first_word, second_word_opt)) =
-        parse_generated_words(&resp.content, current_word)
-    {
-        let confidence = calibrate_semantic_confidence(top1_prob);
-        push_unique_candidate(&mut results, first_word.clone(), confidence);
-
-        let continuation = if current_word.is_empty() {
-            confident_continuation(resp)
-        } else {
-            Vec::new()
-        };
-        if !continuation.is_empty() {
-            // The model is sure how the sentence goes on: offer the longer text first. Typing or
-            // rejecting it still falls back to the single word kept in the shortlist.
-            let phrase = format!("{first_word} {}", continuation.join(" "));
-            push_unique_candidate(&mut results, phrase, (confidence + 0.001).min(0.98));
-        } else if let Some(second_word) = second_word_opt {
-            // Offer a 2-word phrase only at word boundaries when confidence is high.
-            if current_word.is_empty() && confidence >= 0.65 {
-                let phrase = format!("{first_word} {second_word}");
-                let phrase_conf = (confidence * 0.92).clamp(0.05, 0.98);
-                push_unique_candidate(&mut results, phrase, phrase_conf);
-            }
-        }
-    }
-
-    // 3. Extract alternative next-word candidates from `completion_probabilities[0]`.
-    if let Some(entry) = first_entry {
-        for (raw_tok, prob) in collect_entry_alternatives(entry) {
-            if let Some((word, _)) = parse_generated_words(&raw_tok, current_word) {
-                let word_lower = tr_to_lowercase(&word);
-                if !cur_lower.is_empty()
-                    && (!word_lower.starts_with(&cur_lower) || word_lower == cur_lower)
-                {
-                    continue;
-                }
-                let confidence = calibrate_semantic_confidence(prob);
-                if confidence >= 0.08 {
-                    push_unique_candidate(&mut results, word, confidence);
-                }
-            }
-        }
-    }
-
-    // Sort descending by confidence.
-    results.sort_by(|a, b| {
-        b.confidence
-            .partial_cmp(&a.confidence)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    results
-}
-
-/// Minimum joint probability of all words after the first one in a longer suggestion.
-const MIN_CONTINUATION_PROB: f32 = 0.40;
-
 /// Maximum number of words added after the first one.
 const MAX_CONTINUATION_WORDS: usize = 3;
 
 /// Returns the complete words after the first generated word while their joint probability stays
-/// at or above [`MIN_CONTINUATION_PROB`]. Stops at punctuation and never returns a cut-off word.
-fn confident_continuation(resp: &CompletionResponse) -> Vec<String> {
+/// at or above `min_prob`. Stops at punctuation and never returns a cut-off word.
+pub(crate) fn confident_continuation(resp: &CompletionResponse, min_prob: f32) -> Vec<String> {
     let mut text: Vec<(char, usize)> = Vec::new();
     let mut probs: Vec<f32> = Vec::new();
     for (i, entry) in resp.completion_probabilities.iter().enumerate() {
         // Greedy decoding: the generated token is the most probable one.
-        probs.push(extract_top_prob_from_entry(entry).unwrap_or(0.0));
+        let generated = entry.logprob.filter(|l| l.is_finite()).map(f32::exp);
+        probs.push(generated.or_else(|| extract_top_prob_from_entry(entry)).unwrap_or(0.0));
         text.extend(entry.content.chars().map(|c| (c, i)));
     }
 
@@ -390,7 +305,7 @@ fn confident_continuation(resp: &CompletionResponse) -> Vec<String> {
             let Some(word) = sanitize_turkish_word(&raw) else {
                 break;
             };
-            if joint < MIN_CONTINUATION_PROB {
+            if joint < min_prob {
                 break;
             }
             words.push(word);
@@ -403,35 +318,7 @@ fn confident_continuation(resp: &CompletionResponse) -> Vec<String> {
     words
 }
 
-fn push_unique_candidate(out: &mut Vec<SemanticCandidate>, word: String, confidence: f32) {
-    let key = tr_to_lowercase(&word);
-    if key.chars().count() < 2 {
-        return;
-    }
-    if let Some(existing) = out.iter_mut().find(|c| tr_to_lowercase(&c.word) == key) {
-        if confidence > existing.confidence {
-            existing.confidence = confidence;
-        }
-        return;
-    }
-    out.push(SemanticCandidate { word, confidence });
-}
-
-/// Calibrates raw token probability (`0.0..=1.0`) into a comparable suggestion confidence score.
-#[inline]
-pub fn calibrate_semantic_confidence(raw_prob: f32) -> f32 {
-    if !raw_prob.is_finite() || raw_prob <= 0.0 {
-        return 0.0;
-    }
-    let p = raw_prob.clamp(0.0, 1.0);
-    // Smooth sqrt-blended calibration so strong top-1 LLM next-word predictions (p ~ 0.25..0.80)
-    // map into [0.38..0.89], competing cleanly with Tier-1 ngram scores while staying below
-    // high-certainty Tier-1 prefix/deasciifier matches (>= 0.90).
-    let calibrated = 0.55 * p.sqrt() + 0.40 * p;
-    calibrated.clamp(0.0, 0.95)
-}
-
-fn extract_top_prob_from_entry(entry: &TokenProbabilityEntry) -> Option<f32> {
+pub(crate) fn extract_top_prob_from_entry(entry: &TokenProbabilityEntry) -> Option<f32> {
     let mut best: Option<f32> = None;
     for item in &entry.probs {
         if item.prob.is_finite() && item.prob > 0.0 {
@@ -447,7 +334,7 @@ fn extract_top_prob_from_entry(entry: &TokenProbabilityEntry) -> Option<f32> {
     best
 }
 
-fn collect_entry_alternatives(entry: &TokenProbabilityEntry) -> Vec<(String, f32)> {
+pub(crate) fn collect_entry_alternatives(entry: &TokenProbabilityEntry) -> Vec<(String, f32)> {
     let mut out = Vec::with_capacity(entry.probs.len() + entry.top_logprobs.len());
     for item in &entry.probs {
         if item.prob.is_finite() && item.prob > 0.0 && !item.tok_str.is_empty() {
@@ -465,71 +352,8 @@ fn collect_entry_alternatives(entry: &TokenProbabilityEntry) -> Vec<(String, f32
     out
 }
 
-/// Cleans raw generated text and extracts up to two valid Turkish words, accounting for whether
-/// the user is at a word boundary (`current_word.is_empty()`) or mid-word.
-fn parse_generated_words(raw: &str, current_word: &str) -> Option<(String, Option<String>)> {
-    if raw.is_empty() {
-        return None;
-    }
-
-    // Reject or truncate at any special/instruct marker.
-    let mut cleaned = raw.to_string();
-    for marker in SPECIAL_TOKEN_MARKERS {
-        if let Some(idx) = cleaned.find(marker) {
-            cleaned.truncate(idx);
-        }
-    }
-    if cleaned.contains("<|") || cleaned.contains("|>") {
-        return None;
-    }
-
-    let had_leading_space = cleaned.chars().next().is_some_and(char::is_whitespace);
-    let nfc: String = normalize_apostrophes(&repair_mojibake(&cleaned))
-        .nfc()
-        .collect();
-
-    // Stop at first newline or control char.
-    let first_line = nfc.lines().next().unwrap_or("").trim();
-    if first_line.is_empty() {
-        return None;
-    }
-
-    let mut raw_tokens = first_line.split_whitespace();
-    let first_raw = raw_tokens.next()?;
-    let first_clean = sanitize_turkish_word(first_raw)?;
-
-    if !current_word.is_empty() {
-        let cur_lower = tr_to_lowercase(current_word);
-        let first_lower = tr_to_lowercase(&first_clean);
-
-        if had_leading_space {
-            // Model generated a new space-prefixed word; only valid if it actually starts with current_word.
-            if !first_lower.starts_with(&cur_lower) || first_lower == cur_lower {
-                return None;
-            }
-            return Some((
-                preserve_turkish_case(current_word, &first_clean),
-                None,
-            ));
-        }
-
-        // No leading space: model either emitted the remaining suffix ("aba" for "merh")
-        // or emitted the full word ("merhaba").
-        let combined = if first_lower.starts_with(&cur_lower) && first_lower != cur_lower {
-            preserve_turkish_case(current_word, &first_clean)
-        } else {
-            let joined = format!("{current_word}{first_clean}");
-            sanitize_turkish_word(&joined)?
-        };
-        return Some((combined, None));
-    }
-
-    let second_clean = raw_tokens.next().and_then(sanitize_turkish_word);
-    Some((first_clean, second_clean))
-}
-
 /// Validates and strips surrounding punctuation from a single Turkish candidate token.
-fn sanitize_turkish_word(token: &str) -> Option<String> {
+pub(crate) fn sanitize_turkish_word(token: &str) -> Option<String> {
     let trimmed = token.trim_matches(|c: char| !c.is_alphanumeric());
     if trimmed.is_empty() {
         return None;
@@ -845,99 +669,5 @@ mod tests {
         assert_eq!(ctx_mid.context_key, "Bugün hava çok");
         assert_eq!(ctx_mid.current_word, "gü");
         assert_eq!(ctx_mid.prompt, "Bugün hava çok gü");
-    }
-
-    #[test]
-    fn long_suggestions_need_a_confident_complete_continuation() {
-        let resp = |tokens: &[(&str, f32)], stop: &str| CompletionResponse {
-            content: tokens.iter().map(|(t, _)| *t).collect(),
-            stop_type: stop.into(),
-            completion_probabilities: tokens
-                .iter()
-                .map(|(t, p)| TokenProbabilityEntry {
-                    content: (*t).into(),
-                    probs: vec![TokenProbItem {
-                        tok_str: (*t).into(),
-                        prob: *p,
-                    }],
-                    top_logprobs: Vec::new(),
-                })
-                .collect(),
-        };
-        let top = |r: &CompletionResponse| extract_candidates_from_response(r, "")[0].word.clone();
-
-        let sure = resp(
-            &[(" bilgi", 0.5), ("lerinize", 0.9), (" arz", 0.9), (" ederim", 0.95), (".", 0.9)],
-            "eos",
-        );
-        assert_eq!(top(&sure), "bilgilerinize arz ederim");
-
-        // The last word may be cut off when the token limit is reached.
-        let cut = resp(&[(" arz", 0.6), (" eder", 0.95)], "limit");
-        assert_eq!(top(&cut), "arz");
-
-        let unsure = resp(&[(" arz", 0.6), (" ederim", 0.2), (" size", 0.9)], "limit");
-        assert_eq!(top(&unsure), "arz");
-
-        // A stop string such as a line break also ends the last word.
-        let stopped = resp(&[(" arz", 0.6), (" ederim", 0.95)], "word");
-        assert_eq!(top(&stopped), "arz ederim");
-
-        // One token spanning two words still has to be probable enough.
-        let spanning = resp(&[(" arz ederim", 0.3)], "eos");
-        assert_eq!(top(&spanning), "arz");
-        let shared = resp(&[(" bil", 0.9), ("mek ister", 0.3), ("im", 0.9)], "eos");
-        assert_eq!(top(&shared), "bilmek");
-
-        // Nothing is suggested across a comma or full stop.
-        let clause = resp(&[(" tamam", 0.6), (",", 0.9), (" sonra", 0.9), (" ", 0.9)], "eos");
-        assert_eq!(top(&clause), "tamam");
-    }
-
-    #[test]
-    fn extract_candidates_filters_special_tokens_and_ranks_n_probs() {
-        let resp = CompletionResponse {
-            content: " güzel<|eot_id|>".into(),
-            stop_type: String::new(),
-            completion_probabilities: vec![TokenProbabilityEntry {
-                content: " güzel".into(),
-                probs: vec![
-                    TokenProbItem {
-                        tok_str: " güzel".into(),
-                        prob: 0.55,
-                    },
-                    TokenProbItem {
-                        tok_str: " sıcak".into(),
-                        prob: 0.25,
-                    },
-                    TokenProbItem {
-                        tok_str: "<EOS>".into(),
-                        prob: 0.15,
-                    },
-                    TokenProbItem {
-                        tok_str: " 123".into(),
-                        prob: 0.05,
-                    },
-                ],
-                top_logprobs: Vec::new(),
-            }],
-        };
-
-        let cands = extract_candidates_from_response(&resp, "");
-        assert_eq!(cands.len(), 2);
-        assert_eq!(cands[0].word, "güzel");
-        assert_eq!(cands[1].word, "sıcak");
-        assert!(cands[0].confidence > cands[1].confidence);
-
-        // Prefix filtering with Turkish casing ("Gü" -> "zel")
-        let sug = cands[0].to_suggestion_for_prefix("Gü").unwrap();
-        assert_eq!(
-            sug,
-            Suggestion::AppendSuffix {
-                suffix: "zel".into(),
-                confidence: cands[0].confidence,
-                source: SuggestionSource::Semantic,
-            }
-        );
     }
 }
