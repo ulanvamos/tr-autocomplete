@@ -30,19 +30,38 @@ pub fn match_snippet(state: &InputState, snippets: &BTreeMap<String, String>) ->
         return SnippetMatch::None;
     }
     let buffer = state.buffer();
-    let Some(at) = buffer.rfind(TRIGGER) else {
+    // Walk backwards only across the trailing alphanumeric run so ordinary text without `;`
+    // exits in O(word_len) instead of scanning the entire 512-char buffer.
+    let mut trigger_at = None;
+    let mut char_count = 0usize;
+    let mut iter = buffer.char_indices().rev();
+    while let Some((idx, ch)) = iter.next() {
+        if ch.is_alphanumeric() {
+            char_count += 1;
+        } else if ch == TRIGGER && char_count > 0 {
+            let starts_word = iter.next().is_none_or(|(_, prev)| prev.is_whitespace());
+            if starts_word {
+                trigger_at = Some(idx);
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    let Some(at) = trigger_at else {
         return SnippetMatch::None;
     };
     let typed = &buffer[at + TRIGGER.len_utf8()..];
-    let starts_word = buffer[..at].chars().next_back().is_none_or(char::is_whitespace);
-    if !starts_word || typed.is_empty() || !typed.chars().all(char::is_alphanumeric) {
-        return SnippetMatch::None;
-    }
     let name = tr_to_lowercase(typed);
     let text = if let Some(text) = snippets.get(&name) {
         text
     } else {
-        let mut candidates = snippets.iter().filter(|(k, _)| k.starts_with(&name));
+        let mut candidates = snippets
+            .range::<str, _>((
+                std::ops::Bound::Included(name.as_str()),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(k, _)| k.starts_with(name.as_str()));
         match (candidates.next(), candidates.next()) {
             (None, _) => return SnippetMatch::None,
             (Some((_, text)), None) if name.chars().count() >= 2 => text,
@@ -50,7 +69,7 @@ pub fn match_snippet(state: &InputState, snippets: &BTreeMap<String, String>) ->
         }
     };
     SnippetMatch::Found(Suggestion::ReplaceCurrentWord {
-        backspaces: typed.chars().count() + 1,
+        backspaces: char_count + 1,
         replacement: text.clone(),
         display: shorten(text),
         confidence: 1.0,

@@ -12,7 +12,7 @@
 //!   `AppendSuffix` vs `ReplaceCurrentWord` separation.
 
 use core_types::{
-    ascii_fold_tr, normalize_apostrophes, preserve_turkish_case, tr_to_lowercase, tr_to_uppercase,
+    ascii_fold_tr, preserve_turkish_case, tr_to_lowercase, tr_to_uppercase,
     Suggestion, SuggestionSource,
 };
 
@@ -459,11 +459,27 @@ pub fn mutated_stem_variants(stem_lower: &str) -> Vec<String> {
     if let Some(dropped) = vowel_drop_stem(stem_lower) {
         variants.push(dropped.to_owned());
     }
-    let (softened, did_soften) = soften_stem_lower(stem_lower);
-    if did_soften && !variants.iter().any(|v| v == &softened) {
-        variants.push(softened);
+    if softens_before_vowel(stem_lower) {
+        let (softened, did_soften) = soften_stem_lower(stem_lower);
+        if did_soften && !variants.iter().any(|v| v == &softened) {
+            variants.push(softened);
+        }
     }
     variants
+}
+
+#[inline]
+fn push_tr_char_lower(out: &mut String, ch: char) {
+    match ch {
+        'I' => out.push('ı'),
+        'İ' => out.push('i'),
+        other if other.is_ascii() => out.push(other.to_ascii_lowercase()),
+        other => {
+            for lc in other.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
 }
 
 /// Inflects `stem` with a vowel-initial `suffix` (applying vowel drop, consonant softening,
@@ -495,9 +511,8 @@ pub fn inflect_with_vowel_suffix(stem: &str, suffix: &str) -> (String, bool) {
             'A' => resolved_suffix.push(vf.harmony_2way()),
             'I' => resolved_suffix.push(vf.harmony_4way()),
             other => {
-                // Keep concrete Turkish lowercase vowels/consonants
-                let lc = tr_to_lowercase(&other.to_string());
-                resolved_suffix.push_str(&lc);
+                // Keep concrete Turkish lowercase vowels/consonants without heap allocation.
+                push_tr_char_lower(&mut resolved_suffix, other);
             }
         }
     }
@@ -607,8 +622,7 @@ fn realize_consonant_suffix(suffix: &str, vf: VowelFeatures, voiceless: bool) ->
                 'A' => vf.harmony_2way(),
                 'I' => vf.harmony_4way(),
                 other => {
-                    let lc = tr_to_lowercase(&other.to_string());
-                    out.push_str(&lc);
+                    push_tr_char_lower(&mut out, other);
                     continue;
                 }
             };
@@ -618,8 +632,7 @@ fn realize_consonant_suffix(suffix: &str, vf: VowelFeatures, voiceless: bool) ->
                 'A' => out.push(vf.harmony_2way()),
                 'I' => out.push(vf.harmony_4way()),
                 other => {
-                    let lc = tr_to_lowercase(&other.to_string());
-                    out.push_str(&lc);
+                    push_tr_char_lower(&mut out, other);
                 }
             }
         }
@@ -652,8 +665,12 @@ pub fn tech_phonetic_profile(stem_lower: &str) -> Option<PhoneticProfile> {
     let front_unr = VowelFeatures::new(VowelBackness::Front, VowelRounding::Unrounded);
     let front_rnd = VowelFeatures::new(VowelBackness::Front, VowelRounding::Rounded);
 
-    let key = ascii_fold_tr(stem_lower);
-    match key.as_str() {
+    let key: std::borrow::Cow<'_, str> = if stem_lower.is_ascii() {
+        std::borrow::Cow::Borrowed(stem_lower)
+    } else {
+        std::borrow::Cow::Owned(ascii_fold_tr(stem_lower))
+    };
+    match key.as_ref() {
         "pr" => Some(PhoneticProfile {
             vowel: back_unr,
             ends_with_vowel: false,
@@ -1101,16 +1118,25 @@ pub fn inflect_apostrophe(stem: &str, suffix_template: &str) -> String {
 /// Turkish orthography keeps the case suffix lowercase (`"PR'ı"`, `"API'nin"`) rather than
 /// projecting ALL-CAPS across the apostrophe unless the user explicitly typed uppercase after `'`.
 pub fn preserve_turkish_case_apostrophe_aware(typed: &str, candidate_lower: &str) -> String {
-    let typed_norm = normalize_apostrophes(typed);
+    let typed_norm = core_types::normalize_apostrophes_cow(typed);
     if let Some((typed_stem, typed_after)) = typed_norm.split_once('\'') {
         if let Some((cand_stem, cand_after)) = candidate_lower.split_once('\'') {
             let cased_stem = preserve_turkish_case(typed_stem, cand_stem);
             let cased_after = if typed_after.is_empty() {
                 tr_to_lowercase(cand_after)
             } else {
-                let after_alphas: Vec<char> =
-                    typed_after.chars().filter(|c| c.is_alphabetic()).collect();
-                if !after_alphas.is_empty() && after_alphas.iter().all(|c| c.is_uppercase()) {
+                let mut has_alpha = false;
+                let mut all_upper = true;
+                for c in typed_after.chars() {
+                    if c.is_alphabetic() {
+                        has_alpha = true;
+                        if !c.is_uppercase() {
+                            all_upper = false;
+                            break;
+                        }
+                    }
+                }
+                if has_alpha && all_upper {
                     tr_to_uppercase(cand_after)
                 } else {
                     preserve_turkish_case(typed_after, cand_after)
@@ -1122,32 +1148,58 @@ pub fn preserve_turkish_case_apostrophe_aware(typed: &str, candidate_lower: &str
     preserve_turkish_case(&typed_norm, candidate_lower)
 }
 
+/// Zero-allocation iterator over extended grapheme clusters (matching `split_graphemes`).
+struct GraphemeIter<'a> {
+    s: &'a str,
+    iter: std::str::CharIndices<'a>,
+    cur_start: usize,
+    next_pending: Option<(usize, char)>,
+    done: bool,
+}
+
+impl<'a> GraphemeIter<'a> {
+    #[inline]
+    fn new(s: &'a str) -> Self {
+        let mut iter = s.char_indices();
+        let next_pending = iter.next();
+        Self {
+            s,
+            iter,
+            cur_start: 0,
+            next_pending,
+            done: s.is_empty(),
+        }
+    }
+}
+
+impl<'a> Iterator for GraphemeIter<'a> {
+    type Item = (usize, &'a str);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let (start, first_ch) = self.next_pending.take()?;
+        self.cur_start = start;
+        let mut prev_was_zwj = first_ch == '\u{200D}';
+        while let Some((idx, ch)) = self.iter.next() {
+            let extends = is_grapheme_extend(ch) || prev_was_zwj;
+            if !extends {
+                self.next_pending = Some((idx, ch));
+                return Some((start, &self.s[start..idx]));
+            }
+            prev_was_zwj = ch == '\u{200D}';
+        }
+        self.done = true;
+        Some((start, &self.s[start..]))
+    }
+}
+
 /// Splits a UTF-8 string into extended grapheme clusters (handling combining diacritical marks,
 /// variation selectors, and ZWJ sequences without external crate overhead).
 pub fn split_graphemes(s: &str) -> Vec<&str> {
-    if s.is_empty() {
-        return Vec::new();
-    }
-    let mut clusters = Vec::new();
-    let mut iter = s.char_indices().peekable();
-    let mut start = 0usize;
-    let mut prev_was_zwj = false;
-
-    if let Some((idx, ch)) = iter.next() {
-        start = idx;
-        prev_was_zwj = ch == '\u{200D}';
-    }
-
-    for (idx, ch) in iter {
-        let extends = is_grapheme_extend(ch) || prev_was_zwj;
-        if !extends {
-            clusters.push(&s[start..idx]);
-            start = idx;
-        }
-        prev_was_zwj = ch == '\u{200D}';
-    }
-    clusters.push(&s[start..]);
-    clusters
+    GraphemeIter::new(s).map(|(_, g)| g).collect()
 }
 
 #[inline]
@@ -1166,6 +1218,54 @@ fn is_grapheme_extend(ch: char) -> bool {
     )
 }
 
+/// Zero-allocation minimal edit computation returning `(backspaces, replacement_suffix_slice)`.
+#[inline]
+pub(crate) fn minimal_diff_slices<'a>(typed: &str, target: &'a str) -> (usize, &'a str) {
+    // Fast path (~85% of AppendSuffix completions): `target` starts with exact `typed` bytes
+    // and the boundary does not split a grapheme cluster.
+    if target.starts_with(typed)
+        && !typed.ends_with('\u{200D}')
+        && !target[typed.len()..]
+            .chars()
+            .next()
+            .is_some_and(is_grapheme_extend)
+    {
+        return (0, &target[typed.len()..]);
+    }
+
+    let mut t_iter = GraphemeIter::new(typed);
+    let mut g_iter = GraphemeIter::new(target);
+    let target_div_byte;
+    let mut backspaces = 0usize;
+
+    loop {
+        match (t_iter.next(), g_iter.next()) {
+            (Some((_, tg)), Some((g_start, gg))) => {
+                if tg != gg {
+                    target_div_byte = g_start;
+                    backspaces = 1 + t_iter.count();
+                    break;
+                }
+            }
+            (Some(_), None) => {
+                target_div_byte = target.len();
+                backspaces = 1 + t_iter.count();
+                break;
+            }
+            (None, Some((g_start, _))) => {
+                target_div_byte = g_start;
+                break;
+            }
+            (None, None) => {
+                target_div_byte = target.len();
+                break;
+            }
+        }
+    }
+
+    (backspaces, &target[target_div_byte..])
+}
+
 /// Computes the exact minimal edit to transform `typed` into `target`:
 /// `(backspaces, replacement_suffix)` counted in Unicode grapheme clusters.
 ///
@@ -1175,21 +1275,8 @@ fn is_grapheme_extend(ch: char) -> bool {
 /// - `minimal_diff_replace("cok", "çok")` -> `(3, "çok")`
 /// - `minimal_diff_replace("İstanb", "İstanbul")` -> `(0, "ul")`
 pub fn minimal_diff_replace(typed: &str, target: &str) -> (usize, String) {
-    let typed_g = split_graphemes(typed);
-    let target_g = split_graphemes(target);
-
-    let common = typed_g
-        .iter()
-        .zip(target_g.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-
-    let backspaces = typed_g.len() - common;
-    let mut replacement = String::new();
-    for g in &target_g[common..] {
-        replacement.push_str(g);
-    }
-    (backspaces, replacement)
+    let (backspaces, suffix) = minimal_diff_slices(typed, target);
+    (backspaces, suffix.to_owned())
 }
 
 /// Enforces the strict UI/NLP contract separating `Suggestion::AppendSuffix` and

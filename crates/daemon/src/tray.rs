@@ -117,7 +117,7 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-        DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
+        DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
         GetWindowLongPtrW, LoadIconW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
         SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT,
         GWLP_USERDATA, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK,
@@ -291,13 +291,14 @@ mod win_impl {
             info!("Registered global Ctrl+Alt+P hotkey");
         }
 
-        // Add notification icon.
+        // Add notification icon (load HICON once and destroy it on exit to avoid handle leaks).
         let (paused, accept_key_label) = shared
             .lock()
             .map(|g| (g.paused, g.accept_key_label.clone()))
             .unwrap_or_else(|_| (false, String::new()));
         let tip = tooltip_for_state(paused, &accept_key_label);
-        let nid = build_notify_icon_data(hwnd, &tip);
+        let (tray_icon, icon_owned) = load_trflow_tray_icon();
+        let nid = build_notify_icon_data(hwnd, &tip, Some(tray_icon));
         // SAFETY: NOTIFYICONDATAW has valid cbSize and HWND.
         let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if !added.as_bool() {
@@ -325,6 +326,9 @@ mod win_impl {
                 ..Default::default()
             };
             let _ = Shell_NotifyIconW(NIM_DELETE, &del_nid);
+            if icon_owned && !tray_icon.is_invalid() {
+                let _ = DestroyIcon(tray_icon);
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(hwnd);
             // SAFETY: Reclaim boxed TrayWindowCtx allocated above.
@@ -343,7 +347,7 @@ mod win_impl {
 
     const TRFLOW_TRAY_PNG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trflow_tray.png"));
 
-    fn load_trflow_tray_icon() -> HICON {
+    fn load_trflow_tray_icon() -> (HICON, bool) {
         let custom = unsafe {
             CreateIconFromResourceEx(
                 TRFLOW_TRAY_PNG,
@@ -356,21 +360,27 @@ mod win_impl {
         };
         if let Ok(hicon) = custom {
             if !hicon.is_invalid() {
-                return hicon;
+                return (hicon, true);
             }
         }
-        unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+        (
+            unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default(),
+            false,
+        )
     }
 
-    fn build_notify_icon_data(hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
-        let icon = load_trflow_tray_icon();
+    fn build_notify_icon_data(hwnd: HWND, tip: &str, icon: Option<HICON>) -> NOTIFYICONDATAW {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: TRAY_ICON_UID,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uFlags: if icon.is_some() {
+                NIF_MESSAGE | NIF_ICON | NIF_TIP
+            } else {
+                NIF_TIP
+            },
             uCallbackMessage: WM_TRAY_CALLBACK,
-            hIcon: icon,
+            hIcon: icon.unwrap_or_default(),
             ..Default::default()
         };
         write_wide_fixed(&mut nid.szTip, tip);
@@ -432,7 +442,7 @@ mod win_impl {
                     .map(|g| (g.paused, g.accept_key_label.clone()))
                     .unwrap_or_else(|_| (false, String::new()));
                 let tip = tooltip_for_state(paused, &accept_key_label);
-                let nid = build_notify_icon_data(hwnd, &tip);
+                let nid = build_notify_icon_data(hwnd, &tip, None);
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
                 LRESULT(0)
             }

@@ -54,9 +54,9 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "push".to_string(),
                 llm_id: Some("bilge-5b-q4km".to_string()),
-                llm_label: "Ulanvamos-Bilge-5B WSP · Q4_K_M".to_string(),
+                llm_label: "TRFlow-Bilge-5B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q8".to_string()),
-                rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q8_0".to_string(),
+                rag_label: "TRFlow-Bilge-Mini-13L RAG · Q8_0".to_string(),
                 total_mb: 3_080 + 1_106,
                 vram_est_gb: 4.8,
                 recommended: false,
@@ -64,9 +64,9 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "recommended".to_string(),
                 llm_id: Some("bilge-5b-iq4xs".to_string()),
-                llm_label: "Ulanvamos-Bilge-5B WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Bilge-5B WSP · IQ4_XS".to_string(),
                 rag_id: Some("bilge-13l-rag-q4km".to_string()),
-                rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
+                rag_label: "TRFlow-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
                 total_mb: 2_821 + 687,
                 vram_est_gb: 3.9,
                 recommended: true,
@@ -74,7 +74,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "light".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-                llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı (Sonradan açılabilir)".to_string(),
                 total_mb: 1_077,
@@ -90,9 +90,9 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "push".to_string(),
                 llm_id: Some("bilge-5b-q4km".to_string()),
-                llm_label: "Ulanvamos-Bilge-5B WSP · Q4_K_M".to_string(),
+                llm_label: "TRFlow-Bilge-5B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
-                rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
+                rag_label: "TRFlow-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 3_080 + 597,
                 vram_est_gb: 4.3,
                 recommended: false,
@@ -100,9 +100,9 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "recommended".to_string(),
                 llm_id: Some("bilge-5b-iq4xs".to_string()),
-                llm_label: "Ulanvamos-Bilge-5B WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Bilge-5B WSP · IQ4_XS".to_string(),
                 rag_id: Some("bilge-13l-rag-q4km".to_string()),
-                rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
+                rag_label: "TRFlow-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
                 total_mb: 2_821 + 687,
                 vram_est_gb: 3.8,
                 recommended: true,
@@ -110,7 +110,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "light".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-                llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı (Sonradan açılabilir)".to_string(),
                 total_mb: 1_077,
@@ -126,9 +126,9 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "push".to_string(),
                 llm_id: Some("bilge-5b-iq3m".to_string()),
-                llm_label: "Ulanvamos-Bilge-5B WSP · IQ3_M".to_string(),
+                llm_label: "TRFlow-Bilge-5B WSP · IQ3_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
-                rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
+                rag_label: "TRFlow-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 2_439 + 597,
                 vram_est_gb: 3.5,
                 recommended: false,
@@ -136,9 +136,9 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "recommended".to_string(),
                 llm_id: Some("kumru-2b-q4km".to_string()),
-                llm_label: "Kumru-2B WSP · Q4_K_M".to_string(),
+                llm_label: "TRFlow-Kumru-2B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q4km".to_string()),
-                rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
+                rag_label: "TRFlow-Bilge-Mini-13L RAG · Q4_K_M".to_string(),
                 total_mb: 1_391 + 687,
                 vram_est_gb: 2.3,
                 recommended: true,
@@ -146,7 +146,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "light".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-                llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: None,
                 rag_label: "Kapalı (Sonradan açılabilir)".to_string(),
                 total_mb: 1_077,
@@ -162,9 +162,9 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "push".to_string(),
                 llm_id: Some("kumru-2b-q4km".to_string()),
-                llm_label: "Kumru-2B WSP · Q4_K_M".to_string(),
+                llm_label: "TRFlow-Kumru-2B WSP · Q4_K_M".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
-                rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
+                rag_label: "TRFlow-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 1_391 + 597,
                 vram_est_gb: 2.2,
                 recommended: false,
@@ -172,9 +172,9 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
             PresetCard {
                 id: "recommended".to_string(),
                 llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-                llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+                llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
                 rag_id: Some("bilge-13l-rag-q3km".to_string()),
-                rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
+                rag_label: "TRFlow-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
                 total_mb: 1_077 + 597,
                 vram_est_gb: 1.8,
                 recommended: true,
@@ -197,7 +197,7 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
         PresetCard {
             id: "push".to_string(),
             llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-            llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+            llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
             rag_id: None,
             rag_label: "Kapalı (Düşük RAM koruması)".to_string(),
             total_mb: 1_077,
@@ -207,9 +207,9 @@ pub fn build_recommendations(p: &HardwareProfile) -> Vec<PresetCard> {
         PresetCard {
             id: "recommended".to_string(),
             llm_id: Some("kumru-mini-15l-iq4xs".to_string()),
-            llm_label: "Kumru-Mini-15L WSP · IQ4_XS".to_string(),
+            llm_label: "TRFlow-Kumru-Mini-15L WSP · IQ4_XS".to_string(),
             rag_id: Some("bilge-13l-rag-q3km".to_string()),
-            rag_label: "Ulanvamos-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
+            rag_label: "TRFlow-Bilge-Mini-13L RAG · Q3_K_M".to_string(),
             total_mb: 1_077 + 597,
             vram_est_gb: 1.8,
             recommended: true,
@@ -249,25 +249,51 @@ fn classify_tier_label(vram_mb: u64, total_ram_mb: u64, has_cuda: bool) -> Strin
 
 #[cfg(windows)]
 fn probe_hardware() -> HardwareProfile {
-    let cpu_cores = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4);
-    let cpu_name = read_cpu_name_registry().unwrap_or_else(|| format!("{cpu_cores} Çekirdek CPU"));
-    let (total_ram_mb, avail_ram_mb) = query_memory_mb();
-    let (gpu_name, gpu_vendor, vram_mb, vendor_id) = query_best_dxgi_gpu();
-    let has_cuda_gpu = vendor_id == 0x10DE && vram_mb >= 2_048;
-    let tier_label = classify_tier_label(vram_mb, total_ram_mb, has_cuda_gpu);
+    use std::sync::OnceLock;
+    struct StaticHw {
+        cpu_name: String,
+        cpu_cores: usize,
+        total_ram_mb: u64,
+        gpu_name: String,
+        gpu_vendor: String,
+        vram_mb: u64,
+        has_cuda_gpu: bool,
+        tier_label: String,
+    }
+    static STATIC_HW: OnceLock<StaticHw> = OnceLock::new();
+    let hw = STATIC_HW.get_or_init(|| {
+        let cpu_cores = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        let cpu_name =
+            read_cpu_name_registry().unwrap_or_else(|| format!("{cpu_cores} Çekirdek CPU"));
+        let (total_ram_mb, _) = query_memory_mb();
+        let (gpu_name, gpu_vendor, vram_mb, vendor_id) = query_best_dxgi_gpu();
+        let has_cuda_gpu = vendor_id == 0x10DE && vram_mb >= 2_048;
+        let tier_label = classify_tier_label(vram_mb, total_ram_mb, has_cuda_gpu);
+        StaticHw {
+            cpu_name,
+            cpu_cores,
+            total_ram_mb,
+            gpu_name,
+            gpu_vendor,
+            vram_mb,
+            has_cuda_gpu,
+            tier_label,
+        }
+    });
+    let (_, avail_ram_mb) = query_memory_mb();
 
     HardwareProfile {
-        cpu_name,
-        cpu_cores,
-        total_ram_mb,
+        cpu_name: hw.cpu_name.clone(),
+        cpu_cores: hw.cpu_cores,
+        total_ram_mb: hw.total_ram_mb,
         avail_ram_mb,
-        gpu_name,
-        gpu_vendor,
-        vram_mb,
-        has_cuda_gpu,
-        tier_label,
+        gpu_name: hw.gpu_name.clone(),
+        gpu_vendor: hw.gpu_vendor.clone(),
+        vram_mb: hw.vram_mb,
+        has_cuda_gpu: hw.has_cuda_gpu,
+        tier_label: hw.tier_label.clone(),
     }
 }
 

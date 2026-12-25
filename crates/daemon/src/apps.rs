@@ -31,10 +31,23 @@ pub struct RecentApps(Vec<String>);
 impl RecentApps {
     /// Notes typing in `process`; returns whether the newest program changed.
     pub fn note(&mut self, process: &str) -> bool {
-        if process.trim().is_empty() || is_process_denylisted(process) {
+        let trimmed = process.trim();
+        if trimmed.is_empty() {
             return false;
         }
-        let id = normalize_process_basename(process);
+        // Fast O(1) zero-allocation steady-state check when typing in the same active app.
+        let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+        if self
+            .0
+            .first()
+            .is_some_and(|first| first.eq_ignore_ascii_case(base))
+        {
+            return false;
+        }
+        if is_process_denylisted(trimmed) {
+            return false;
+        }
+        let id = normalize_process_basename(trimmed);
         if self.0.first() == Some(&id) {
             return false;
         }

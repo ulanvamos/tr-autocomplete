@@ -20,36 +20,37 @@ pub const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
 /// Default relative path to the prebuilt CUDA `llama-server.exe` binary.
 pub const DEFAULT_LLAMA_SERVER_PATH: &str = "./artifacts/llm/llama/llama-server.exe";
 
-/// Default relative path to the fine-tuned Kumru-2B Turkish autocomplete Q8_0 GGUF model file.
-pub const DEFAULT_KUMRU_MODEL_PATH: &str = "./artifacts/llm/kumru-2b-tr-autocomplete-Q8_0.gguf";
+/// Default relative path to the fine-tuned TRFlow-Kumru-2B Turkish autocomplete Q8_0 GGUF model file.
+pub const DEFAULT_KUMRU_MODEL_PATH: &str = "./artifacts/llm/trflow-kumru-2b-wsp-Q8_0.gguf";
 
-/// Default relative path to the pruned & Deep-SVD-WSP `Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` (`IQ4_XS` Turkish imatrix).
+/// Default relative path to the pruned & Deep-SVD-WSP `TRFlow-Bilge-5B-WSP` (`IQ4_XS` Turkish imatrix).
 pub const DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH: &str =
-    "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf";
+    "./artifacts/llm/trflow-bilge-5b-wsp-IQ4_XS-imatrix.gguf";
 
-/// Default relative path to `Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` (`Q4_K_M` Turkish imatrix).
+/// Default relative path to `TRFlow-Bilge-5B-WSP` (`Q4_K_M` Turkish imatrix).
 pub const DEFAULT_BILGE_MINI_5B_Q4_MODEL_PATH: &str =
-    "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf";
+    "./artifacts/llm/trflow-bilge-5b-wsp-Q4_K_M-imatrix.gguf";
 
-/// Default relative path to ultra-compact `Ulanvamos-Bilge-5B-TR-Autocomplete-WSP` (`IQ3_M` Turkish imatrix).
+/// Default relative path to ultra-compact `TRFlow-Bilge-5B-WSP` (`IQ3_M` Turkish imatrix).
 pub const DEFAULT_BILGE_MINI_5B_IQ3_MODEL_PATH: &str =
-    "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf";
+    "./artifacts/llm/trflow-bilge-5b-wsp-IQ3_M-imatrix.gguf";
 
-/// Default relative path to the compact Kumru WSP (`Q4_K_M` Turkish imatrix, 1.36 GB) GGUF model.
+/// Default relative path to the compact TRFlow-Kumru-2B WSP (`Q4_K_M` Turkish imatrix, 1.36 GB) GGUF model.
 pub const DEFAULT_KUMRU_WSP_V3_MODEL_PATH: &str =
-    "./artifacts/llm/kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf";
+    "./artifacts/llm/trflow-kumru-2b-wsp-Q4_K_M-imatrix.gguf";
 
-/// Default relative path to the structurally pruned 15-layer Mini (`IQ4_XS` Turkish imatrix, 1.05 GB) GGUF model.
+/// Default relative path to the structurally pruned 15-layer TRFlow-Kumru-Mini (`IQ4_XS` Turkish imatrix, 1.05 GB) GGUF model.
 pub const DEFAULT_KUMRU_MINI_MODEL_PATH: &str =
-    "./artifacts/llm/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf";
+    "./artifacts/llm/trflow-kumru-mini-15l-wsp-IQ4_XS-imatrix.gguf";
 
 /// Resolves the best available local Turkish autocomplete GGUF model in priority order:
-/// 1. `ulanvamos-bilge-mini-5b-wsp-IQ4_XS-imatrix.gguf` (24L x 10240 Deep SVD-WSP, Pro mode)
-/// 2. `ulanvamos-bilge-mini-5b-wsp-Q4_K_M-imatrix.gguf`
-/// 3. `ulanvamos-bilge-mini-5b-wsp-IQ3_M-imatrix.gguf`
-/// 4. `kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf` (1.36 GB)
-/// 5. `kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf` (1.05 GB, ultra-light)
-/// 6. `kumru-2b-tr-autocomplete-Q8_0.gguf` (2.35 GB, full Q8_0)
+/// 1. `trflow-bilge-5b-wsp-IQ4_XS-imatrix.gguf` (24L x 10240 Deep SVD-WSP, Pro mode)
+/// 2. `trflow-bilge-5b-wsp-Q4_K_M-imatrix.gguf`
+/// 3. `trflow-bilge-5b-wsp-IQ3_M-imatrix.gguf`
+/// 4. `trflow-kumru-2b-wsp-Q4_K_M-imatrix.gguf` (1.36 GB)
+/// 5. `trflow-kumru-mini-15l-wsp-IQ4_XS-imatrix.gguf` (1.05 GB, ultra-light)
+/// 6. `trflow-kumru-2b-wsp-Q8_0.gguf` (2.35 GB, full Q8_0)
+/// 7. Legacy local filenames (`ulanvamos-bilge-*`, `kumru-*`)
 #[must_use]
 pub fn resolve_default_kumru_model_path() -> PathBuf {
     for candidate in [
@@ -59,6 +60,12 @@ pub fn resolve_default_kumru_model_path() -> PathBuf {
         DEFAULT_KUMRU_WSP_V3_MODEL_PATH,
         DEFAULT_KUMRU_MINI_MODEL_PATH,
         DEFAULT_KUMRU_MODEL_PATH,
+        "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
+        "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
+        "./artifacts/llm/ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf",
+        "./artifacts/llm/kumru-2b-tr-autocomplete-wsp-v3-Q4_K_M-imatrix.gguf",
+        "./artifacts/llm/kumru-mini-15l-tr-autocomplete-IQ4_XS-imatrix.gguf",
+        "./artifacts/llm/kumru-2b-tr-autocomplete-Q8_0.gguf",
     ] {
         let p = PathBuf::from(candidate);
         if p.is_file() {
@@ -237,10 +244,29 @@ impl LlamaServerProcess {
                 .arg(self.config.ctx_size.to_string())
                 .arg("-np")
                 .arg("1")
+                .arg("-fa")
+                .arg("on")
+                .arg("-ctk")
+                .arg("q8_0")
+                .arg("-ctv")
+                .arg("q8_0")
+                .arg("-b")
+                .arg("256")
+                .arg("-ub")
+                .arg("256")
+                .arg("--cache-reuse")
+                .arg("16")
+                .arg("--no-webui")
                 .arg("--host")
                 .arg(&self.config.host)
                 .arg("--port")
                 .arg(port.to_string());
+            if self.config.n_gpu_layers == 0 {
+                let cpu_threads = std::thread::available_parallelism()
+                    .map(|n| (n.get() / 2).clamp(2, 8))
+                    .unwrap_or(4);
+                cmd.arg("-t").arg(cpu_threads.to_string());
+            }
             // Word pieces that end with a space were learned from text that is not split at spaces.
             // The Kumru files name a rule that does split there, which gives the model text it has
             // never seen; this llama.cpp rule leaves the spaces alone.
@@ -300,6 +326,24 @@ impl LlamaServerProcess {
         );
 
         Ok(port)
+    }
+
+    /// Non-blocking OS check verifying the child is still alive and previously passed `/health`
+    /// (zero TCP overhead between periodic health checks).
+    pub fn is_child_alive_and_healthy(&mut self) -> bool {
+        if !self.healthy || self.active_port == 0 {
+            return false;
+        }
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return true,
+                _ => {
+                    self.child = None;
+                    self.healthy = false;
+                }
+            }
+        }
+        false
     }
 
     /// Probes `/health` on the running child without restarting.

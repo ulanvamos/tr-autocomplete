@@ -286,12 +286,14 @@ fn run(
             if shared.is_newest(id) {
                 let typed = &context.current_word;
                 let answer = shared.answer(&context).unwrap_or_default();
+                let shortlist = answer.rank(&[], typed, &shared.rules);
+                let suggestion = answer
+                    .choose_from_ranked(&shortlist, typed, &shared.rules)
+                    .and_then(|c| c.to_suggestion_for_prefix(typed));
                 let _ = outbox.send(SemanticPredictionResult {
                     generation_id: id,
-                    suggestion: answer
-                        .choose(&[], typed, &shared.rules)
-                        .and_then(|c| c.to_suggestion_for_prefix(typed)),
-                    shortlist: answer.rank(&[], typed, &shared.rules),
+                    suggestion,
+                    shortlist,
                     context_key: context.context_key,
                     buffer_snapshot: context.buffer_snapshot,
                     latency_us: started.elapsed().as_micros() as u64,

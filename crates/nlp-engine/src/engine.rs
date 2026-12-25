@@ -5,14 +5,16 @@
 //! profile boosting, pure-Rust Turkish morphology, contextual deasciification, and
 //! confidence/entropy gating for post-space next-word prediction.
 
+use std::cell::OnceCell;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 
 use core_types::{
-    ascii_fold_tr, normalize_apostrophes, tr_to_lowercase, AppCategory, CoreError, InputState,
-    StyleProfileStore, Suggestion, SuggestionEngine, SuggestionSource,
+    ascii_fold_tr, ascii_folded_starts_with, normalize_apostrophes_cow, tr_to_lowercase,
+    AppCategory, CoreError, InputState, StyleProfileStore, Suggestion, SuggestionEngine,
+    SuggestionSource,
 };
 use fst::{IntoStreamer, Streamer};
 use model_format::{
@@ -24,11 +26,11 @@ use thiserror::Error;
 use tracing::{debug, trace};
 
 use crate::deasciifier::{
-    preserves_explicit_turkish_diacritics, rank_deasciify_candidates_with_alpha,
+    preserves_explicit_turkish_diacritics, rank_deasciify_candidates_with_context,
 };
 use crate::morphology::{
     build_suggestion_for_target, generate_apostrophe_suffixes, is_turkish_vowel,
-    minimal_diff_replace, mutated_stem_variants, preserve_turkish_case_apostrophe_aware,
+    minimal_diff_slices, mutated_stem_variants, preserve_turkish_case_apostrophe_aware,
     softens_before_vowel, tech_phonetic_profile, vowel_drop_stem,
 };
 
@@ -122,7 +124,7 @@ pub(crate) fn q10_lex_weight(score_q10: u16) -> f32 {
 pub(crate) fn resolve_context_word_id(reader: &ModelBundleReader, word_lower: &str) -> Option<u32> {
     if let Some(meta) = reader.lookup_lexicon(word_lower) {
         if word_lower.is_ascii() {
-            if let Some(top_deasc) = reader.deasciify_candidates(word_lower).first() {
+            if let Some(top_deasc) = reader.deasciify_first(word_lower) {
                 if top_deasc.word != word_lower {
                     if let Some(deasc_meta) = reader.lookup_lexicon(top_deasc.word) {
                         if deasc_meta.general_ppm > meta.general_ppm.saturating_add(140) {
@@ -135,10 +137,7 @@ pub(crate) fn resolve_context_word_id(reader: &ModelBundleReader, word_lower: &s
         return Some(meta.word_id);
     }
     if word_lower.is_ascii() {
-        return reader
-            .deasciify_candidates(word_lower)
-            .first()
-            .map(|c| c.word_id);
+        return reader.deasciify_first(word_lower).map(|c| c.word_id);
     }
     None
 }
@@ -149,8 +148,14 @@ struct SessionRecencyCache {
     step: u64,
     last_observed_tail: (String, String),
     recent_unigrams: HashMap<String, (u64, u32)>,
-    recent_bigrams: HashMap<(String, String), (u64, u32)>,
-    recent_trigrams: HashMap<(String, String, String), (u64, u32)>,
+    /// Secondary sorted index of unigrams with `count >= SESSION_PATTERN_MIN_COUNT` for O(log K) prefix lookup.
+    repeated_unigrams: BTreeMap<String, u32>,
+    /// Nested `prev_word -> (next_word -> (step, count))` for zero-alloc `bigram_boost` & O(1) `patterns_after`.
+    recent_bigrams: HashMap<String, HashMap<String, (u64, u32)>>,
+    bigram_count: usize,
+    /// Nested `(prev2, prev1) -> (next_word -> (step, count))` for O(1) trigram `patterns_after`.
+    recent_trigrams: HashMap<(String, String), HashMap<String, (u64, u32)>>,
+    trigram_count: usize,
 }
 
 /// Most three-word sequences kept in memory.
@@ -163,20 +168,28 @@ impl SessionRecencyCache {
         let Some(last) = prev_lower.last() else {
             return;
         };
-        let before = |n: usize| {
-            let i = prev_lower.len().checked_sub(n);
-            i.map(|i| prev_lower[i].clone()).unwrap_or_default()
-        };
-        let (prev3, prev2) = (before(3), before(2));
-        let tail = (prev2.clone(), last.clone());
-        if self.last_observed_tail == tail {
+        let prev2_str = prev_lower
+            .len()
+            .checked_sub(2)
+            .map(|i| prev_lower[i].as_str())
+            .unwrap_or("");
+        // Zero-allocation fast-path: skip on every mid-word keystroke when context hasn't changed!
+        if self.last_observed_tail.0 == prev2_str && self.last_observed_tail.1 == last.as_str() {
             return;
         }
-        self.last_observed_tail = tail;
+        let prev3_str = prev_lower
+            .len()
+            .checked_sub(3)
+            .map(|i| prev_lower[i].as_str())
+            .unwrap_or("");
+        self.last_observed_tail.0.clear();
+        self.last_observed_tail.0.push_str(prev2_str);
+        self.last_observed_tail.1.clear();
+        self.last_observed_tail.1.push_str(last);
         self.step = self.step.saturating_add(1);
         let cur_step = self.step;
 
-        if self.recent_unigrams.len() >= 512 && !self.recent_unigrams.contains_key(last) {
+        if self.recent_unigrams.len() >= 512 && !self.recent_unigrams.contains_key(last.as_str()) {
             if let Some(oldest_key) = self
                 .recent_unigrams
                 .iter()
@@ -184,55 +197,102 @@ impl SessionRecencyCache {
                 .map(|(k, _)| k.clone())
             {
                 self.recent_unigrams.remove(&oldest_key);
+                self.repeated_unigrams.remove(&oldest_key);
             }
         }
-        self.recent_unigrams
-            .entry(last.clone())
-            .and_modify(|(s, c)| {
-                *s = cur_step;
-                *c = c.saturating_add(1);
-            })
-            .or_insert((cur_step, 1));
+        let new_uni_count = if let Some((s, c)) = self.recent_unigrams.get_mut(last.as_str()) {
+            *s = cur_step;
+            *c = c.saturating_add(1);
+            *c
+        } else {
+            self.recent_unigrams.insert(last.clone(), (cur_step, 1));
+            1
+        };
+        if new_uni_count >= SESSION_PATTERN_MIN_COUNT {
+            if let Some(rc) = self.repeated_unigrams.get_mut(last.as_str()) {
+                *rc = new_uni_count;
+            } else {
+                self.repeated_unigrams.insert(last.clone(), new_uni_count);
+            }
+        }
 
-        if !prev3.is_empty() {
-            let key = (prev3, prev2.clone(), last.clone());
-            if self.recent_trigrams.len() >= MAX_SESSION_TRIGRAMS
-                && !self.recent_trigrams.contains_key(&key)
-            {
-                // Dropping the older half at once keeps this cheap on average.
-                let mut steps: Vec<u64> = self.recent_trigrams.values().map(|(s, _)| *s).collect();
+        if !prev3_str.is_empty() {
+            let tri_exists = self
+                .recent_trigrams
+                .get(&(prev3_str.to_owned(), prev2_str.to_owned()))
+                .is_some_and(|m| m.contains_key(last.as_str()));
+            if self.trigram_count >= MAX_SESSION_TRIGRAMS && !tri_exists {
+                let mut steps: Vec<u64> = self
+                    .recent_trigrams
+                    .values()
+                    .flat_map(|m| m.values().map(|(s, _)| *s))
+                    .collect();
                 steps.sort_unstable();
                 let middle = steps[steps.len() / 2];
-                self.recent_trigrams.retain(|_, (s, _)| *s > middle);
+                let mut kept = 0usize;
+                self.recent_trigrams.retain(|_, inner| {
+                    inner.retain(|_, (s, _)| *s > middle);
+                    kept += inner.len();
+                    !inner.is_empty()
+                });
+                self.trigram_count = kept;
             }
-            let seen = self.recent_trigrams.entry(key).or_insert((cur_step, 0));
-            *seen = (cur_step, seen.1.saturating_add(1));
+            let inner = self
+                .recent_trigrams
+                .entry((prev3_str.to_owned(), prev2_str.to_owned()))
+                .or_default();
+            if let Some((s, c)) = inner.get_mut(last.as_str()) {
+                *s = cur_step;
+                *c = c.saturating_add(1);
+            } else {
+                inner.insert(last.clone(), (cur_step, 1));
+                self.trigram_count += 1;
+            }
         }
 
-        if !prev2.is_empty() {
-            let bi_key = (prev2, last.clone());
-            if self.recent_bigrams.len() >= 512 && !self.recent_bigrams.contains_key(&bi_key) {
-                if let Some(oldest_key) = self
+        if !prev2_str.is_empty() {
+            let bi_exists = self
+                .recent_bigrams
+                .get(prev2_str)
+                .is_some_and(|m| m.contains_key(last.as_str()));
+            if self.bigram_count >= 512 && !bi_exists {
+                let oldest = self
                     .recent_bigrams
                     .iter()
-                    .min_by_key(|(_, (s, _))| *s)
-                    .map(|(k, _)| k.clone())
-                {
-                    self.recent_bigrams.remove(&oldest_key);
+                    .flat_map(|(a, m)| m.iter().map(move |(b, (s, _))| (*s, a, b)))
+                    .min_by_key(|(s, _, _)| *s)
+                    .map(|(_, a, b)| (a.clone(), b.clone()));
+                if let Some((oa, ob)) = oldest {
+                    if let Some(m) = self.recent_bigrams.get_mut(&oa) {
+                        if m.remove(&ob).is_some() {
+                            self.bigram_count = self.bigram_count.saturating_sub(1);
+                        }
+                        if m.is_empty() {
+                            self.recent_bigrams.remove(&oa);
+                        }
+                    }
                 }
             }
-            self.recent_bigrams
-                .entry(bi_key)
-                .and_modify(|(s, c)| {
-                    *s = cur_step;
-                    *c = c.saturating_add(1);
-                })
-                .or_insert((cur_step, 1));
+            let inner = if let Some(m) = self.recent_bigrams.get_mut(prev2_str) {
+                m
+            } else {
+                self.recent_bigrams
+                    .entry(prev2_str.to_owned())
+                    .or_default()
+            };
+            if let Some((s, c)) = inner.get_mut(last.as_str()) {
+                *s = cur_step;
+                *c = c.saturating_add(1);
+            } else {
+                inner.insert(last.clone(), (cur_step, 1));
+                self.bigram_count += 1;
+            }
         }
     }
 
+    #[inline]
     fn unigram_boost(&self, word: &str) -> f32 {
-        if word.chars().count() < 3 {
+        if self.recent_unigrams.is_empty() || word.len() < 3 || word.chars().count() < 3 {
             return 0.0;
         }
         let Some(&(seen_step, count)) = self.recent_unigrams.get(word) else {
@@ -243,19 +303,27 @@ impl SessionRecencyCache {
         0.045 * decay * (count.min(4) as f32).sqrt()
     }
 
-    fn bigram_boost(&self, prev_word: &str, word: &str) -> f32 {
-        if prev_word.is_empty() {
-            return 0.0;
-        }
-        let Some(&(seen_step, count)) = self
-            .recent_bigrams
-            .get(&(prev_word.to_owned(), word.to_owned()))
-        else {
+    /// Zero-allocation bigram recency boost using pre-fetched inner map for `prev_word`.
+    #[inline]
+    fn bigram_boost_map(
+        &self,
+        prev_map: Option<&HashMap<String, (u64, u32)>>,
+        word: &str,
+    ) -> f32 {
+        let Some(&(seen_step, count)) = prev_map.and_then(|m| m.get(word)) else {
             return 0.0;
         };
         let age = self.step.saturating_sub(seen_step).min(96) as i32;
         let decay = 0.96_f32.powi(age);
         0.18 * decay * (count.min(4) as f32).sqrt()
+    }
+
+    #[inline]
+    fn bigrams_after(&self, prev_word: &str) -> Option<&HashMap<String, (u64, u32)>> {
+        if prev_word.is_empty() {
+            return None;
+        }
+        self.recent_bigrams.get(prev_word)
     }
 
     /// Words that followed the last one or two words repeatedly in this session, with how likely
@@ -264,53 +332,56 @@ impl SessionRecencyCache {
         let Some(last) = prev_lower.last() else {
             return Vec::new();
         };
-        let share = |found: Vec<(&String, u32)>, doubt: f32| -> Vec<(String, f32)> {
-            let total: u32 = found.iter().map(|(_, c)| c).sum();
-            found
-                .into_iter()
-                .filter(|(_, c)| *c >= SESSION_PATTERN_MIN_COUNT)
-                .map(|(w, c)| (w.clone(), c as f32 / (total as f32 + doubt)))
+        let share = |inner: &HashMap<String, (u64, u32)>, doubt: f32| -> Vec<(String, f32)> {
+            let total: u32 = inner.values().map(|(_, c)| *c).sum();
+            inner
+                .iter()
+                .filter(|(_, (_, c))| *c >= SESSION_PATTERN_MIN_COUNT)
+                .map(|(w, (_, c))| (w.clone(), *c as f32 / (total as f32 + doubt)))
                 .collect()
         };
         if let Some(prev2) = prev_lower.len().checked_sub(2).map(|i| &prev_lower[i]) {
-            let found = self
-                .recent_trigrams
-                .iter()
-                .filter(|((a, b, _), _)| a == prev2 && b == last)
-                .map(|((_, _, w), (_, c))| (w, *c))
-                .collect();
-            let known = share(found, 1.0);
-            if !known.is_empty() {
-                return known;
+            if !self.recent_trigrams.is_empty() {
+                if let Some(inner) = self.recent_trigrams.get(&(prev2.clone(), last.clone())) {
+                    let known = share(inner, 1.0);
+                    if !known.is_empty() {
+                        return known;
+                    }
+                }
             }
         }
-        let found = self
-            .recent_bigrams
-            .iter()
-            .filter(|((a, _), _)| a == last)
-            .map(|((_, w), (_, c))| (w, *c))
-            .collect();
-        share(found, 2.0)
+        if let Some(inner) = self.recent_bigrams.get(last.as_str()) {
+            return share(inner, 2.0);
+        }
+        Vec::new()
     }
 
     /// Longer words typed repeatedly in this session that begin with `prefix`, e.g. a project name
     /// no dictionary has, with how likely they are meant again.
     fn repeated_words(&self, prefix: &str) -> Vec<(String, f32)> {
-        self.recent_unigrams
-            .iter()
-            .filter(|(w, (_, c))| {
-                *c >= SESSION_PATTERN_MIN_COUNT && w.starts_with(prefix) && w.as_str() != prefix
-            })
-            .map(|(w, (_, c))| (w.clone(), *c as f32 / (*c as f32 + 5.0)))
+        if self.repeated_unigrams.is_empty() {
+            return Vec::new();
+        }
+        self.repeated_unigrams
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(w, _)| w.starts_with(prefix))
+            .filter(|(w, _)| w.as_str() != prefix)
+            .map(|(w, &c)| (w.clone(), c as f32 / (c as f32 + 5.0)))
             .collect()
     }
 
     fn clear(&mut self) {
         self.step = 0;
         self.recent_trigrams.clear();
+        self.trigram_count = 0;
         self.last_observed_tail = (String::new(), String::new());
         self.recent_unigrams.clear();
+        self.repeated_unigrams.clear();
         self.recent_bigrams.clear();
+        self.bigram_count = 0;
     }
 }
 
@@ -340,6 +411,10 @@ pub(crate) struct NgramContext<'a> {
     pub(crate) gamma2: f32,
     alpha: f32,
     effective_top_order: u8,
+    /// Lazily sorted `(next_word, score_q16, domain_flags)` index for O(log B) bigram lookup when `bigrams.len() > 24`.
+    bigram_idx: OnceCell<Vec<(u32, u16, u16)>>,
+    /// Lazily sorted `(next_word, score_q16, domain_flags)` index for O(log T) trigram lookup when `trigrams.len() > 24`.
+    trigram_idx: OnceCell<Vec<(u32, u16, u16)>>,
 }
 
 impl<'a> NgramContext<'a> {
@@ -402,7 +477,58 @@ impl<'a> NgramContext<'a> {
             gamma2,
             alpha,
             effective_top_order,
+            bigram_idx: OnceCell::new(),
+            trigram_idx: OnceCell::new(),
         }
+    }
+
+    #[inline]
+    fn find_bigram(&self, word_id: u32) -> Option<(u16, u16)> {
+        if self.bigrams.len() <= 24 {
+            return self
+                .bigrams
+                .iter()
+                .find(|e| e.next_word == word_id)
+                .map(|e| (e.score_q16, e.domain_flags));
+        }
+        let idx = self.bigram_idx.get_or_init(|| {
+            let mut v: Vec<(u32, u16, u16)> = self
+                .bigrams
+                .iter()
+                .map(|e| (e.next_word, e.score_q16, e.domain_flags))
+                .collect();
+            // Stable sort by next_word preserves first (highest score_q16) entry on duplicates.
+            v.sort_by_key(|&(w, _, _)| w);
+            v.dedup_by_key(|e| e.0);
+            v
+        });
+        idx.binary_search_by_key(&word_id, |&(w, _, _)| w)
+            .ok()
+            .map(|i| (idx[i].1, idx[i].2))
+    }
+
+    #[inline]
+    fn find_trigram(&self, word_id: u32) -> Option<(u16, u16)> {
+        if self.trigrams.len() <= 24 {
+            return self
+                .trigrams
+                .iter()
+                .find(|e| e.next_word == word_id)
+                .map(|e| (e.score_q16, e.domain_flags));
+        }
+        let idx = self.trigram_idx.get_or_init(|| {
+            let mut v: Vec<(u32, u16, u16)> = self
+                .trigrams
+                .iter()
+                .map(|e| (e.next_word, e.score_q16, e.domain_flags))
+                .collect();
+            v.sort_by_key(|&(w, _, _)| w);
+            v.dedup_by_key(|e| e.0);
+            v
+        });
+        idx.binary_search_by_key(&word_id, |&(w, _, _)| w)
+            .ok()
+            .map(|i| (idx[i].1, idx[i].2))
     }
 
     #[inline]
@@ -459,12 +585,10 @@ impl<'a> NgramContext<'a> {
 
         let p2 = if !self.bigrams.is_empty() {
             let a2 = self
-                .bigrams
-                .iter()
-                .find(|e| e.next_word == candidate_word_id)
-                .map(|e| {
+                .find_bigram(candidate_word_id)
+                .map(|(q16, flags)| {
                     highest_order = 2;
-                    self.ngram_prob(e.score_q16) * domain_multiplier(e.domain_flags, app)
+                    self.ngram_prob(q16) * domain_multiplier(flags, app)
                 })
                 .unwrap_or(0.0);
             let g2 = if is_v2 {
@@ -479,12 +603,10 @@ impl<'a> NgramContext<'a> {
 
         let p3 = if !self.trigrams.is_empty() {
             let a3 = self
-                .trigrams
-                .iter()
-                .find(|e| e.next_word == candidate_word_id)
-                .map(|e| {
+                .find_trigram(candidate_word_id)
+                .map(|(q16, flags)| {
                     highest_order = 3;
-                    self.ngram_prob(e.score_q16) * domain_multiplier(e.domain_flags, app)
+                    self.ngram_prob(q16) * domain_multiplier(flags, app)
                 })
                 .unwrap_or(0.0);
             let g3 = if is_v2 {
@@ -534,15 +656,11 @@ impl<'a> NgramContext<'a> {
             .find(|e| e.next_word == candidate_word_id)
             .map(|e| self.ngram_prob(e.score_q16) * domain_multiplier(e.domain_flags, app));
         let a3 = self
-            .trigrams
-            .iter()
-            .find(|e| e.next_word == candidate_word_id)
-            .map(|e| self.ngram_prob(e.score_q16) * domain_multiplier(e.domain_flags, app));
+            .find_trigram(candidate_word_id)
+            .map(|(q16, flags)| self.ngram_prob(q16) * domain_multiplier(flags, app));
         let a2 = self
-            .bigrams
-            .iter()
-            .find(|e| e.next_word == candidate_word_id)
-            .map(|e| self.ngram_prob(e.score_q16) * domain_multiplier(e.domain_flags, app));
+            .find_bigram(candidate_word_id)
+            .map(|(q16, flags)| self.ngram_prob(q16) * domain_multiplier(flags, app));
 
         if a4.is_none() && a3.is_none() && a2.is_none() {
             return None;
@@ -742,7 +860,7 @@ impl TurkishNlpEngine {
             return Vec::new();
         }
 
-        let typed_norm = normalize_apostrophes(typed_raw);
+        let typed_norm = normalize_apostrophes_cow(typed_raw);
         let lower_prefix = tr_to_lowercase(&typed_norm);
         let ends_with_apostrophe = lower_prefix.ends_with('\'');
         let prefix_char_count = lower_prefix.chars().count();
@@ -757,11 +875,14 @@ impl TurkishNlpEngine {
             return Vec::new();
         }
 
-        let prev_words = sentence_previous_words(state, 3);
-        let prev_lower: Vec<String> = prev_words.iter().map(|w| tr_to_lowercase(w)).collect();
-        if let Ok(mut cache) = self.session_cache.lock() {
+        let prev_lower = state.previous_words_in_sentence_lower(3);
+        let mut cache_guard = self.session_cache.lock().ok();
+        if let Some(cache) = cache_guard.as_deref_mut() {
             cache.observe_context(&prev_lower);
         }
+        let cache_ref = cache_guard.as_deref();
+        let last_word_str = prev_lower.last().map(String::as_str).unwrap_or("");
+        let prev_bi_map = cache_ref.and_then(|c| c.bigrams_after(last_word_str));
 
         let ctx = NgramContext::from_prev_lower(
             &self.reader,
@@ -794,38 +915,35 @@ impl TurkishNlpEngine {
         // 2-gram continuations first so high-probability contextual completions are never missed
         // on 2-3 char prefixes even when >512 lexicon words share the prefix.
         if !ends_with_apostrophe {
-            let mut context_word_ids: Vec<u32> = Vec::with_capacity(
-                ctx.fourgrams.len() + ctx.trigrams.len() + ctx.bigrams.len(),
-            );
-            for e in ctx.fourgrams {
-                context_word_ids.push(e.next_word);
-            }
-            for e in ctx.trigrams {
-                context_word_ids.push(e.next_word);
-            }
-            for e in ctx.bigrams {
-                context_word_ids.push(e.next_word);
-            }
+            let iter_wids = ctx
+                .fourgrams
+                .iter()
+                .map(|e| e.next_word)
+                .chain(ctx.trigrams.iter().map(|e| e.next_word))
+                .chain(ctx.bigrams.iter().map(|e| e.next_word));
 
-            for wid in context_word_ids {
+            for wid in iter_wids {
                 let Some(word) = self.reader.word(wid) else {
                     continue;
                 };
-                if word == lower_prefix || pool.contains_key(word) {
+                if word == lower_prefix {
                     continue;
                 }
-                let direct_match = word.starts_with(&lower_prefix);
+                let direct_match = word.starts_with(lower_prefix.as_str());
                 let ascii_match = !direct_match
                     && deasciify_enabled
                     && is_pure_ascii
-                    && ascii_fold_tr(word).starts_with(&ascii_key)
+                    && ascii_folded_starts_with(word, &ascii_key)
                     && preserves_explicit_turkish_diacritics(&lower_prefix, word);
 
                 if !direct_match && !ascii_match {
                     continue;
                 }
+                if pool.contains_key(word) {
+                    continue;
+                }
                 if direct_match && stem_mutates_before_vowel {
-                    if let Some(rest) = word.strip_prefix(&lower_prefix) {
+                    if let Some(rest) = word.strip_prefix(lower_prefix.as_str()) {
                         if rest.chars().next().is_some_and(is_turkish_vowel) {
                             continue;
                         }
@@ -833,12 +951,16 @@ impl TurkishNlpEngine {
                 }
 
                 let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, word);
-                let (backspaces, replacement) = minimal_diff_replace(typed_raw, &cased);
+                let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
                 if backspaces == 0 && replacement.chars().count() < required_append_gain {
                     continue;
                 }
-                if ascii_match && word.chars().count() < prefix_char_count + required_append_gain && word.chars().count() != prefix_char_count {
-                    continue;
+                if ascii_match {
+                    let wlen = word.chars().count();
+                    if wlen < prefix_char_count + required_append_gain && wlen != prefix_char_count
+                    {
+                        continue;
+                    }
                 }
 
                 let Some(meta) = self.reader.lookup_lexicon(word) else {
@@ -852,6 +974,8 @@ impl TurkishNlpEngine {
                     unigram_backoff,
                     app,
                     &prev_lower,
+                    cache_ref,
+                    prev_bi_map,
                     style,
                 );
                 if ascii_match {
@@ -869,6 +993,7 @@ impl TurkishNlpEngine {
                         confidence: 0.0,
                         matched_order,
                         source,
+                        is_tech_synthetic: meta.is_tech_synthetic(),
                     },
                 );
             }
@@ -894,6 +1019,8 @@ impl TurkishNlpEngine {
                     unigram_backoff,
                     app,
                     &prev_lower,
+                    cache_ref,
+                    prev_bi_map,
                     style,
                 );
                 exact_prefix_mass = exact_score;
@@ -907,7 +1034,7 @@ impl TurkishNlpEngine {
             // Enforce Turkish phonology contract: never suggest invalid unsoftened/un-dropped
             // vowel suffixes like `kitapı` or `ağaçı` or `burunu`.
             if stem_mutates_before_vowel {
-                if let Some(rest) = word.strip_prefix(&lower_prefix) {
+                if let Some(rest) = word.strip_prefix(lower_prefix.as_str()) {
                     if rest.chars().next().is_some_and(is_turkish_vowel) {
                         continue;
                     }
@@ -915,7 +1042,7 @@ impl TurkishNlpEngine {
             }
 
             let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &word);
-            let (backspaces, replacement) = minimal_diff_replace(typed_raw, &cased);
+            let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
             if backspaces == 0 && replacement.chars().count() < required_append_gain {
                 continue;
             }
@@ -928,6 +1055,8 @@ impl TurkishNlpEngine {
                 unigram_backoff,
                 app,
                 &prev_lower,
+                cache_ref,
+                prev_bi_map,
                 style,
             );
 
@@ -941,6 +1070,7 @@ impl TurkishNlpEngine {
                     confidence: 0.0,
                     matched_order,
                     source,
+                    is_tech_synthetic: meta.is_tech_synthetic(),
                 },
             );
         }
@@ -967,12 +1097,13 @@ impl TurkishNlpEngine {
                     }
 
                     let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &full_word);
-                    let (backspaces, replacement) = minimal_diff_replace(typed_raw, &cased);
-                    if backspaces == 0 && replacement.chars().count() < 1 {
+                    let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
+                    if backspaces == 0 && replacement.is_empty() {
                         continue;
                     }
 
-                    let (score, wid_opt, matched_order) = if let Some(meta) = lex_meta {
+                    let (score, wid_opt, matched_order, is_tech_syn) = if let Some(meta) = lex_meta
+                    {
                         let (s, _, ord) = self.score_lexicon_candidate_kn(
                             &full_word,
                             meta,
@@ -981,9 +1112,11 @@ impl TurkishNlpEngine {
                             unigram_backoff,
                             app,
                             &prev_lower,
+                            cache_ref,
+                            prev_bi_map,
                             style,
                         );
-                        (s, Some(meta.word_id), ord)
+                        (s, Some(meta.word_id), ord, meta.is_tech_synthetic())
                     } else {
                         let scale = if is_v2 { 0.10 } else { 1.0 };
                         let base = (0.58 - (rank_idx as f32) * 0.06).max(0.20) * scale;
@@ -1001,6 +1134,7 @@ impl TurkishNlpEngine {
                             (base + tech_bonus + 0.25 * style_boost * scale).max(0.0),
                             None,
                             1,
+                            false,
                         )
                     };
 
@@ -1014,6 +1148,7 @@ impl TurkishNlpEngine {
                             confidence: 0.0,
                             matched_order,
                             source: SuggestionSource::Morphology,
+                            is_tech_synthetic: is_tech_syn,
                         },
                     );
                 }
@@ -1022,7 +1157,7 @@ impl TurkishNlpEngine {
 
         // 3. Consonant-softening & vowel-drop inflected completions (`kitap` -> `kitabı`,
         // `ağaç` -> `ağacı`, `burun` -> `burnu`). Always produces `ReplaceCurrentWord` because
-        // `minimal_diff_replace` yields `backspaces >= 1`.
+        // `minimal_diff_slices` yields `backspaces >= 1`.
         if !ends_with_apostrophe && !lower_prefix.contains('\'') {
             for mutated_stem in mutated_stem_variants(&lower_prefix) {
                 let mutated_hits =
@@ -1036,7 +1171,7 @@ impl TurkishNlpEngine {
                     }
 
                     let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &word);
-                    let (backspaces, _) = minimal_diff_replace(typed_raw, &cased);
+                    let (backspaces, _) = minimal_diff_slices(typed_raw, &cased);
                     if backspaces == 0 {
                         // Safety invariant: mutated stem must never emit AppendSuffix.
                         continue;
@@ -1050,6 +1185,8 @@ impl TurkishNlpEngine {
                         unigram_backoff,
                         app,
                         &prev_lower,
+                        cache_ref,
+                        prev_bi_map,
                         style,
                     );
 
@@ -1063,6 +1200,7 @@ impl TurkishNlpEngine {
                             confidence: 0.0,
                             matched_order,
                             source: SuggestionSource::Morphology,
+                            is_tech_synthetic: meta.is_tech_synthetic(),
                         },
                     );
                 }
@@ -1070,12 +1208,14 @@ impl TurkishNlpEngine {
         }
 
         // 4. Contextual Deasciifier (both exact-length restoration and ASCII-prefix completion
-        // evaluated on the same unified Kneser-Ney probability scale).
+        // evaluated on the same unified Kneser-Ney probability scale), reusing `&ctx`!
         if deasciify_enabled && !ends_with_apostrophe {
-            let deasciify_ranked = rank_deasciify_candidates_with_alpha(
+            let deasciify_ranked = rank_deasciify_candidates_with_context(
                 &self.reader,
-                typed_raw,
-                &prev_words,
+                &lower_prefix,
+                &ascii_key,
+                &prev_lower,
+                &ctx,
                 app,
                 style,
                 self.config.stupid_backoff_alpha,
@@ -1094,9 +1234,9 @@ impl TurkishNlpEngine {
                     if beats_typed {
                         let cased =
                             preserve_turkish_case_apostrophe_aware(&typed_norm, &top.word);
-                        let (backspaces, _) = minimal_diff_replace(typed_raw, &cased);
+                        let (backspaces, _) = minimal_diff_slices(typed_raw, &cased);
                         if backspaces > 0 {
-                            let (unified_score, matched_order) =
+                            let (unified_score, matched_order, is_tech_syn) =
                                 if let Some(meta) = self.reader.lookup_lexicon(&top.word) {
                                     let (s, _, ord) = self.score_lexicon_candidate_kn(
                                         &top.word,
@@ -1106,11 +1246,13 @@ impl TurkishNlpEngine {
                                         unigram_backoff,
                                         app,
                                         &prev_lower,
+                                        cache_ref,
+                                        prev_bi_map,
                                         style,
                                     );
-                                    (s, ord.max(top.matched_ngram_order))
+                                    (s, ord.max(top.matched_ngram_order), meta.is_tech_synthetic())
                                 } else {
-                                    (top.score, top.matched_ngram_order)
+                                    (top.score, top.matched_ngram_order, false)
                                 };
 
                             // If the exact-length deasciification beats `lower_prefix`, discount
@@ -1130,6 +1272,7 @@ impl TurkishNlpEngine {
                                     confidence: top.confidence,
                                     matched_order,
                                     source: SuggestionSource::Deasciifier,
+                                    is_tech_synthetic: is_tech_syn,
                                 },
                             );
                         }
@@ -1138,13 +1281,12 @@ impl TurkishNlpEngine {
             }
 
             // Always probe `tr_ascii.fst` by prefix using O(|prefix|) range seek when the user
-            // typed >= 3 pure-ASCII characters so `tesek` -> `teşekkürler`, `gorus` -> `görüşürüz`,
-            // `turkc` -> `türkçe`, `kazas` -> `kazasında` work in microseconds.
+            // typed >= 3 pure-ASCII characters, using the FST value directly (zero extra lookups!).
             if is_pure_ascii && prefix_char_count >= 3 {
                 let prefix_bytes = ascii_key.as_bytes();
                 let mut stream = self.reader.ascii_fst().range().ge(prefix_bytes).into_stream();
                 let mut scanned = 0usize;
-                while let Some((key_bytes, _)) = stream.next() {
+                while let Some((key_bytes, raw_ref)) = stream.next() {
                     if !key_bytes.starts_with(prefix_bytes) || scanned >= 24 {
                         break;
                     }
@@ -1153,41 +1295,46 @@ impl TurkishNlpEngine {
                         if matched_ascii == ascii_key {
                             continue;
                         }
-                        if matched_ascii.chars().count() < prefix_char_count + required_append_gain {
+                        if matched_ascii.len() < prefix_char_count + required_append_gain {
                             continue;
                         }
-                        for cand in self.reader.deasciify_candidates(matched_ascii).into_iter().take(2) {
-                            if pool.contains_key(cand.word)
-                                || !preserves_explicit_turkish_diacritics(&lower_prefix, cand.word)
+                        for entry in self.reader.deasciify_raw_from_ref(raw_ref).iter().take(2) {
+                            let Some(cand_word) = self.reader.word(entry.word_id) else {
+                                continue;
+                            };
+                            if pool.contains_key(cand_word)
+                                || !preserves_explicit_turkish_diacritics(&lower_prefix, cand_word)
                             {
                                 continue;
                             }
-                            if let Some(meta) = self.reader.lookup_lexicon(cand.word) {
+                            if let Some(meta) = self.reader.lookup_lexicon(cand_word) {
                                 let cased = preserve_turkish_case_apostrophe_aware(
                                     &typed_norm,
-                                    cand.word,
+                                    cand_word,
                                 );
                                 let (backspaces, replacement) =
-                                    minimal_diff_replace(typed_raw, &cased);
+                                    minimal_diff_slices(typed_raw, &cased);
                                 if backspaces == 0
                                     && replacement.chars().count() < required_append_gain
                                 {
                                     continue;
                                 }
                                 let (score, _, matched_order) = self.score_lexicon_candidate_kn(
-                                    cand.word,
+                                    cand_word,
                                     meta,
                                     &ctx,
                                     has_context,
                                     unigram_backoff,
                                     app,
                                     &prev_lower,
+                                    cache_ref,
+                                    prev_bi_map,
                                     style,
                                 );
                                 let discounted = score * 0.94;
                                 upsert_mid_word(
                                     &mut pool,
-                                    cand.word.to_owned(),
+                                    cand_word.to_owned(),
                                     ScoredMidWordCandidate {
                                         word_id: Some(meta.word_id),
                                         cased_target: cased,
@@ -1195,6 +1342,7 @@ impl TurkishNlpEngine {
                                         confidence: 0.0,
                                         matched_order,
                                         source: SuggestionSource::Deasciifier,
+                                        is_tech_synthetic: meta.is_tech_synthetic(),
                                     },
                                 );
                             }
@@ -1207,21 +1355,24 @@ impl TurkishNlpEngine {
         // What the user has typed repeatedly in this session, e.g. a name no dictionary has.
         let mut repeated = Vec::new();
         if !ends_with_apostrophe && prefix_char_count >= 3 {
-            if let Ok(cache) = self.session_cache.lock() {
+            if let Some(cache) = cache_ref {
                 repeated = cache.repeated_words(&lower_prefix);
-                repeated.retain(|(w, _)| w.chars().count() >= prefix_char_count + required_append_gain);
+                repeated.retain(|(w, _)| {
+                    w.chars().count() >= prefix_char_count + required_append_gain
+                });
             }
         }
+        drop(cache_guard);
+
         if pool.is_empty() && repeated.is_empty() {
             return Vec::new();
         }
 
-        // Agglutinative Turkish prefix-chain adjustment: if a candidate `w1` in `pool` is a
-        // proper prefix of longer candidates `w2` in `pool` whose combined probability mass
-        // exceeds `0.65 * score(w1)`, penalize premature stopping on `w1` unless `w1` is a
-        // contextual N-gram match of higher order than its extensions (or an apostrophe suffix).
-        if !ends_with_apostrophe && !lower_prefix.contains('\'') && pool.len() > 1 {
-            let snapshot: Vec<(String, String, f32, u8)> = pool
+        // Agglutinative Turkish prefix-chain adjustment: move `pool` into a Vec once and avoid
+        // redundant cloning and double `ascii_fold_tr`.
+        let mut items: Vec<(String, ScoredMidWordCandidate)> = pool.into_iter().collect();
+        if !ends_with_apostrophe && !lower_prefix.contains('\'') && items.len() > 1 {
+            let meta_info: Vec<(String, f32, u8, bool)> = items
                 .iter()
                 .map(|(k, v)| {
                     let fold = if is_pure_ascii {
@@ -1229,31 +1380,33 @@ impl TurkishNlpEngine {
                     } else {
                         String::new()
                     };
-                    (k.clone(), fold, v.score, v.matched_order)
+                    (fold, v.score, v.matched_order, k.contains('\''))
                 })
                 .collect();
-            for (word, cand) in &mut pool {
-                if word.contains('\'') {
+            for i in 0..items.len() {
+                if meta_info[i].3 {
                     continue;
                 }
-                let word_fold = if is_pure_ascii {
-                    ascii_fold_tr(word)
-                } else {
-                    String::new()
-                };
+                let word_len = items[i].0.len();
+                let word_str = items[i].0.as_str();
+                let word_fold = meta_info[i].0.as_str();
                 let mut proper_ext_mass = 0.0f32;
                 let mut max_ext_order = 1u8;
-                for (other_w, other_fold, other_s, other_ord) in &snapshot {
-                    if other_w.len() > word.len()
-                        && !other_w.contains('\'')
-                        && (other_w.starts_with(word.as_str())
-                            || (is_pure_ascii && other_fold.starts_with(&word_fold)))
+                for j in 0..items.len() {
+                    if i == j || meta_info[j].3 || items[j].0.len() <= word_len {
+                        continue;
+                    }
+                    if items[j].0.starts_with(word_str)
+                        || (is_pure_ascii && meta_info[j].0.starts_with(word_fold))
                     {
-                        proper_ext_mass += *other_s;
-                        max_ext_order = max_ext_order.max(*other_ord);
+                        proper_ext_mass += meta_info[j].1;
+                        max_ext_order = max_ext_order.max(meta_info[j].2);
                     }
                 }
-                if proper_ext_mass > cand.score * 0.18 && max_ext_order.saturating_add(1) >= cand.matched_order {
+                let cand = &mut items[i].1;
+                if proper_ext_mass > cand.score * 0.18
+                    && max_ext_order.saturating_add(1) >= cand.matched_order
+                {
                     let ratio = cand.score / (cand.score + proper_ext_mass);
                     cand.score *= ratio;
                 }
@@ -1261,11 +1414,10 @@ impl TurkishNlpEngine {
         }
 
         // Compute calibrated Bayes posterior probability across the prefix subtree:
-        // P(w | h, prefix) = score(w) / (exact_prefix_mass + backed_off_tail_mass + sum_{w' in pool} score(w'))
-        let pool_mass: f32 = pool.values().map(|c| c.score).sum();
-        let has_contextual_mutation = pool
-            .values()
-            .any(|c| c.source == SuggestionSource::Morphology && c.matched_order >= 2);
+        let pool_mass: f32 = items.iter().map(|(_, c)| c.score).sum();
+        let has_contextual_mutation = items
+            .iter()
+            .any(|(_, c)| c.source == SuggestionSource::Morphology && c.matched_order >= 2);
         let effective_exact_mass = if ends_with_apostrophe {
             0.0
         } else if has_contextual_mutation {
@@ -1289,12 +1441,7 @@ impl TurkishNlpEngine {
         } else {
             tail_unigram_mass * tail_scale
         };
-        // Unseen-inflection / pruned-N-gram Bayesian smoothing mass in linear probability space (v2):
-        // 1) When a candidate matched a pruned bigram/trigram, accounts for unobserved continuations
-        //    sharing the same short prefix so weak bigrams (P_KN = 0.002) wait for 5+ chars.
-        // 2) When unigram-only, accounts for unseen Turkish inflections so rare 1-10 PPM words
-        //    cannot receive spurious posterior = 1.0.
-        let has_ngram_match = pool.values().any(|c| c.matched_order >= 2);
+        let has_ngram_match = items.iter().any(|(_, c)| c.matched_order >= 2);
         let is_numeric_apostrophe = ends_with_apostrophe
             && !lower_prefix
                 .trim_end_matches('\'')
@@ -1325,50 +1472,55 @@ impl TurkishNlpEngine {
         let total_subtree_mass =
             (pool_mass + effective_exact_mass + effective_tail_mass + oov_mass).max(1e-7);
 
-        for cand in pool.values_mut() {
+        for (_, cand) in &mut items {
             let posterior = (cand.score / total_subtree_mass).clamp(0.0, 1.0);
             if ends_with_apostrophe && !is_numeric_apostrophe {
                 cand.confidence = cand.score.max(posterior).clamp(0.0, 1.0);
             } else {
-                // Calibrated posterior probability (no sqrt inflation) so `Suggestion.confidence`
-                // directly reflects expected acceptance precision for Daemon/Kumru comparison.
                 cand.confidence = posterior;
             }
         }
 
         for (word, prob) in repeated {
-            let entry = pool.entry(word).or_insert_with_key(|word| ScoredMidWordCandidate {
-                word_id: None,
-                cased_target: preserve_turkish_case_apostrophe_aware(&typed_norm, word),
-                score: 0.0,
-                confidence: 0.0,
-                matched_order: 2,
-                source: SuggestionSource::StyleProfile,
-            });
-            if prob > entry.confidence {
-                entry.confidence = prob;
-                // The score that has this probability among all the others.
-                entry.score = entry.score.max(total_subtree_mass * prob / (1.0 - prob));
+            if let Some((_, entry)) = items.iter_mut().find(|(w, _)| *w == word) {
+                if prob > entry.confidence {
+                    entry.confidence = prob;
+                    entry.score = entry.score.max(total_subtree_mass * prob / (1.0 - prob));
+                }
+            } else {
+                let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &word);
+                let score = total_subtree_mass * prob / (1.0 - prob);
+                items.push((
+                    word,
+                    ScoredMidWordCandidate {
+                        word_id: None,
+                        cased_target: cased,
+                        score,
+                        confidence: prob,
+                        matched_order: 2,
+                        source: SuggestionSource::StyleProfile,
+                        is_tech_synthetic: false,
+                    },
+                ));
             }
         }
 
+        // Hoist `is_known_tech` out of the filter loop.
+        let is_known_tech_stem = ends_with_apostrophe
+            && !is_numeric_apostrophe
+            && tech_phonetic_profile(lower_prefix.trim_end_matches('\'')).is_some();
+
         // Required calibrated posterior confidence adapts to prefix length and N-gram context
         // support for a responsive everyday typing balance while suppressing flat/noisy guesses.
-        let mut ranked: Vec<(String, ScoredMidWordCandidate)> = pool
+        let mut ranked: Vec<(String, ScoredMidWordCandidate)> = items
             .into_iter()
             .filter(|(w, c)| {
                 if ends_with_apostrophe {
                     if is_numeric_apostrophe {
                         return c.matched_order >= 2 && c.confidence >= 0.65;
                     }
-                    let stem = lower_prefix.trim_end_matches('\'');
-                    let is_known_tech = tech_phonetic_profile(stem).is_some();
-                    if is_known_tech
-                        && (matches!(app, AppCategory::Tech)
-                            || self
-                                .reader
-                                .lookup_lexicon(w)
-                                .is_some_and(|m| m.is_tech_synthetic()))
+                    if is_known_tech_stem
+                        && (matches!(app, AppCategory::Tech) || c.is_tech_synthetic)
                     {
                         return c.confidence >= 0.05;
                     }
@@ -1517,51 +1669,112 @@ impl TurkishNlpEngine {
             return Vec::new();
         }
 
-        let prev_words = sentence_previous_words(state, 3);
-        if prev_words.is_empty() {
+        let prev_lower = state.previous_words_in_sentence_lower(3);
+        if prev_lower.is_empty() {
             return Vec::new();
         }
-        let prev_lower: Vec<String> = prev_words.iter().map(|w| tr_to_lowercase(w)).collect();
-        if let Ok(mut cache) = self.session_cache.lock() {
+        let mut cache_guard = self.session_cache.lock().ok();
+        if let Some(cache) = cache_guard.as_deref_mut() {
             cache.observe_context(&prev_lower);
         }
+        let cache_ref = cache_guard.as_deref();
 
         let ctx = NgramContext::from_prev_lower(
             &self.reader,
             &prev_lower,
             self.config.stupid_backoff_alpha,
         );
-        let patterns = self
-            .session_cache
-            .lock()
+        let patterns = cache_ref
             .map(|c| c.patterns_after(&prev_lower))
             .unwrap_or_default();
         if ctx.effective_top_order() < 2 && patterns.is_empty() {
             return Vec::new();
         }
 
-        // Collect all unique candidate word_ids from 4-gram, 3-gram, and 2-gram slices.
-        let mut candidate_ids: Vec<u32> = Vec::with_capacity(64);
-        for e in ctx.fourgrams {
-            candidate_ids.push(e.next_word);
+        // Single O((F+T+B) log (F+T+B)) pass accumulating (a2, a3, a4) per word_id with ZERO O(B^2) `.find()`!
+        let total_entries = ctx.fourgrams.len() + ctx.trigrams.len() + ctx.bigrams.len();
+        let mut raw_hits: Vec<(u32, u8, f32)> = Vec::with_capacity(total_entries);
+        for e in ctx.bigrams {
+            let a = ctx.ngram_prob(e.score_q16) * domain_multiplier(e.domain_flags, app);
+            raw_hits.push((e.next_word, 2, a));
         }
         for e in ctx.trigrams {
-            candidate_ids.push(e.next_word);
+            let a = ctx.ngram_prob(e.score_q16) * domain_multiplier(e.domain_flags, app);
+            raw_hits.push((e.next_word, 3, a));
         }
-        for e in ctx.bigrams {
-            candidate_ids.push(e.next_word);
+        for e in ctx.fourgrams {
+            let a = ctx.ngram_prob(e.score_q16) * domain_multiplier(e.domain_flags, app);
+            raw_hits.push((e.next_word, 4, a));
         }
-        candidate_ids.sort_unstable();
-        candidate_ids.dedup();
+        // Stable sort by (word_id, order) preserves first (highest score_q16) entry per (word_id, order).
+        raw_hits.sort_by_key(|&(wid, ord, _)| (wid, ord));
 
-        if candidate_ids.is_empty() && patterns.is_empty() {
+        if raw_hits.is_empty() && patterns.is_empty() {
             return Vec::new();
         }
 
-        let last_word_str = prev_lower.last().map(String::as_str).unwrap_or("");
-        let mut ranked: Vec<NextWordCandidate> = Vec::with_capacity(candidate_ids.len());
+        let is_v2 = self.reader.ngram_version() >= 2;
+        let has_bi = !ctx.bigrams.is_empty();
+        let has_tri = !ctx.trigrams.is_empty();
+        let has_four = !ctx.fourgrams.is_empty();
+        let g2 = if is_v2 {
+            ctx.gamma2.clamp(0.05, 0.95)
+        } else {
+            ctx.gamma2.clamp(0.12, 0.78) * ctx.alpha
+        };
+        let g3 = if is_v2 {
+            ctx.gamma3.clamp(0.05, 0.95)
+        } else {
+            ctx.gamma3.clamp(0.15, 0.78) * (0.5 + 0.5 * ctx.alpha)
+        };
+        let g4 = if is_v2 {
+            ctx.gamma4.clamp(0.05, 0.95)
+        } else {
+            ctx.gamma4.clamp(0.15, 0.78) * (0.5 + 0.5 * ctx.alpha)
+        };
 
-        for word_id in candidate_ids {
+        let last_word_str = prev_lower.last().map(String::as_str).unwrap_or("");
+        let prev_bi_map = cache_ref.and_then(|c| c.bigrams_after(last_word_str));
+        let mut ranked: Vec<NextWordCandidate> = Vec::with_capacity(raw_hits.len().min(256));
+
+        let mut i = 0usize;
+        while i < raw_hits.len() {
+            let word_id = raw_hits[i].0;
+            let mut a2 = 0.0f32;
+            let mut a3 = 0.0f32;
+            let mut a4 = 0.0f32;
+            let mut has2 = false;
+            let mut has3 = false;
+            let mut has4 = false;
+            while i < raw_hits.len() && raw_hits[i].0 == word_id {
+                let (_, ord, val) = raw_hits[i];
+                match ord {
+                    2 if !has2 => {
+                        a2 = val;
+                        has2 = true;
+                    }
+                    3 if !has3 => {
+                        a3 = val;
+                        has3 = true;
+                    }
+                    4 if !has4 => {
+                        a4 = val;
+                        has4 = true;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let order = if has4 {
+                4
+            } else if has3 {
+                3
+            } else if has2 {
+                2
+            } else {
+                1
+            };
+
             let Some(word) = self.reader.word(word_id) else {
                 continue;
             };
@@ -1570,7 +1783,7 @@ impl TurkishNlpEngine {
                 continue;
             }
             let meta_opt = self.reader.lookup_lexicon(word);
-            let p1 = if self.reader.ngram_version() >= 2 {
+            let p1 = if is_v2 {
                 let cont_p = self.reader.unigram_kn_prob(word_id);
                 let dom_p = meta_opt
                     .map(|m| decode_ppm_q10(m.score_for(app).max(m.general_ppm / 2)))
@@ -1585,7 +1798,9 @@ impl TurkishNlpEngine {
                     .map(|m| ctx.kn_unigram_prob(word_id, m, app))
                     .unwrap_or_else(|| self.reader.unigram_kn_prob(word_id))
             };
-            let (kn_score, order) = ctx.kn_prob_and_order(word_id, p1, app);
+            let p2 = if has_bi { a2 + g2 * p1 } else { p1 };
+            let p3 = if has_tri { a3 + g3 * p2 } else { p2 };
+            let kn_score = if has_four { a4 + g4 * p3 } else { p3 };
 
             let lex_affinity = meta_opt
                 .map(|m| {
@@ -1599,10 +1814,10 @@ impl TurkishNlpEngine {
                 })
                 .unwrap_or(0.85);
 
-            let (recency_uni, recency_bi) = if let Ok(cache) = self.session_cache.lock() {
+            let (recency_uni, recency_bi) = if let Some(cache) = cache_ref {
                 (
                     cache.unigram_boost(word),
-                    cache.bigram_boost(last_word_str, word),
+                    cache.bigram_boost_map(prev_bi_map, word),
                 )
             } else {
                 (0.0, 0.0)
@@ -1612,7 +1827,7 @@ impl TurkishNlpEngine {
                 .map(|s| s.score_boost(app, &prev_lower, word))
                 .unwrap_or(0.0);
 
-            let combined = if self.reader.ngram_version() >= 2 {
+            let combined = if is_v2 {
                 (kn_score
                     * lex_affinity
                     * (1.0 + 1.5 * recency_uni + 3.0 * recency_bi)
@@ -1639,6 +1854,7 @@ impl TurkishNlpEngine {
                 source,
             });
         }
+        drop(cache_guard);
 
         for (word, prob) in patterns {
             if let Some(known) = ranked.iter_mut().find(|c| c.word == word) {
@@ -1835,10 +2051,16 @@ impl TurkishNlpEngine {
             }
         };
 
-        let mut cand2_scores: HashMap<u32, (f32, bool)> = HashMap::with_capacity(16);
+        // Small linear Vec (at most 24 items) beats SipHash HashMap allocation & hashing.
+        let mut cand2_scores: Vec<(u32, f32, bool)> = Vec::with_capacity(24);
         for e in tri2.iter().take(12) {
             let s = prob_fn(e.score_q16) * domain_multiplier(e.domain_flags, app);
-            cand2_scores.insert(e.next_word, (s, true));
+            if let Some(slot) = cand2_scores.iter_mut().find(|x| x.0 == e.next_word) {
+                slot.1 = s;
+                slot.2 = true;
+            } else {
+                cand2_scores.push((e.next_word, s, true));
+            }
         }
         let w2_backoff = if !tri2.is_empty() {
             if is_v2 {
@@ -1851,10 +2073,11 @@ impl TurkishNlpEngine {
         };
         for e in bi2.iter().take(12) {
             let s = w2_backoff * prob_fn(e.score_q16) * domain_multiplier(e.domain_flags, app);
-            cand2_scores
-                .entry(e.next_word)
-                .and_modify(|cur| cur.0 += s)
-                .or_insert((s, false));
+            if let Some(slot) = cand2_scores.iter_mut().find(|x| x.0 == e.next_word) {
+                slot.1 += s;
+            } else {
+                cand2_scores.push((e.next_word, s, false));
+            }
         }
 
         if cand2_scores.is_empty() {
@@ -1864,7 +2087,7 @@ impl TurkishNlpEngine {
         let mut best: Option<(u32, f32, bool)> = None;
         let mut second_best = 0.0f32;
         let mut total_s = 0.0f32;
-        for (wid, (s, from_tri)) in cand2_scores {
+        for (wid, s, from_tri) in cand2_scores {
             if wid == top1.word_id || Some(wid) == prev_last_id {
                 continue;
             }
@@ -1937,6 +2160,8 @@ impl TurkishNlpEngine {
         unigram_backoff: f32,
         app: AppCategory,
         prev_lower: &[String],
+        cache_ref: Option<&SessionRecencyCache>,
+        prev_bi_map: Option<&HashMap<String, (u64, u32)>>,
         style: Option<&dyn StyleProfileStore>,
     ) -> (f32, SuggestionSource, u8) {
         let p1 = ctx.kn_unigram_prob(meta.word_id, meta, app);
@@ -1974,10 +2199,10 @@ impl TurkishNlpEngine {
             }
         };
 
-        let (recency_uni, recency_bi) = if let Ok(cache) = self.session_cache.lock() {
+        let (recency_uni, recency_bi) = if let Some(cache) = cache_ref {
             (
                 cache.unigram_boost(word),
-                cache.bigram_boost(last_word_str, word),
+                cache.bigram_boost_map(prev_bi_map, word),
             )
         } else {
             (0.0, 0.0)
@@ -2035,6 +2260,7 @@ struct ScoredMidWordCandidate {
     confidence: f32,
     matched_order: u8,
     source: SuggestionSource,
+    is_tech_synthetic: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -2078,6 +2304,9 @@ pub(crate) fn fst_prefix_search_top_k(
 /// Same as [`fst_prefix_search_top_k`], additionally returning the unigram weight sum of
 /// scanned entries truncated outside the top `limit` (plus an unseen tail estimate if `max_scan`
 /// was hit) for Bayes subtree normalization.
+///
+/// Uses a zero-String-allocation min-heap of `Copy` entries during the FST scan, materializing
+/// `String`s only for the final top `limit` winners via `reader.word(meta.word_id)`.
 fn fst_prefix_search_top_k_with_mass(
     reader: &ModelBundleReader,
     prefix_lower_nfc: &str,
@@ -2088,80 +2317,100 @@ fn fst_prefix_search_top_k_with_mass(
     if limit == 0 || max_scan == 0 || prefix_lower_nfc.is_empty() {
         return (Vec::new(), 0.0);
     }
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    struct HeapItem {
+        score: u16,
+        general_ppm: u16,
+        seq: u32,
+        meta: LexiconMeta,
+    }
+    impl Ord for HeapItem {
+        #[inline]
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            // Min-heap root is the WORST kept candidate; FST emits keys in UTF-8 lex order so `seq`
+            // preserves identical tie-breaking to `a.0.as_str().cmp(b.0.as_str())`.
+            (other.score, other.general_ppm, self.seq).cmp(&(
+                self.score,
+                self.general_ppm,
+                other.seq,
+            ))
+        }
+    }
+    impl PartialOrd for HeapItem {
+        #[inline]
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let is_v2 = reader.ngram_version() >= 2;
+    let mass_of = |meta: LexiconMeta| -> f32 {
+        let s = meta.score_for(app).max(meta.general_ppm / 2);
+        if is_v2 {
+            decode_ppm_q10(s)
+        } else {
+            q10_lex_weight(s)
+        }
+    };
+
     let prefix_bytes = prefix_lower_nfc.as_bytes();
     let mut stream = reader.lexicon_fst().range().ge(prefix_bytes).into_stream();
-    let mut candidates: Vec<(String, LexiconMeta)> = Vec::with_capacity(limit.min(64));
-    let mut scanned = 0usize;
+    let mut heap: BinaryHeap<HeapItem> = BinaryHeap::with_capacity(limit.min(64) + 1);
+    let mut scanned = 0u32;
+    let mut tail_mass = 0.0f32;
 
     while let Some((key_bytes, val)) = stream.next() {
         if !key_bytes.starts_with(prefix_bytes) {
             break;
         }
-        if let Ok(word) = std::str::from_utf8(key_bytes) {
-            candidates.push((word.to_owned(), LexiconMeta::unpack(val)));
-            scanned += 1;
-            if scanned >= max_scan {
-                break;
-            }
-        }
-    }
+        let meta = LexiconMeta::unpack(val);
+        let item = HeapItem {
+            score: meta.score_for(app),
+            general_ppm: meta.general_ppm,
+            seq: scanned,
+            meta,
+        };
+        scanned += 1;
 
-    candidates.sort_unstable_by(|a, b| {
-        (
-            Reverse(a.1.score_for(app)),
-            Reverse(a.1.general_ppm),
-            a.0.as_str(),
-        )
-            .cmp(&(
-                Reverse(b.1.score_for(app)),
-                Reverse(b.1.general_ppm),
-                b.0.as_str(),
-            ))
-    });
-
-    let mut tail_mass = 0.0f32;
-    let is_v2 = reader.ngram_version() >= 2;
-    if candidates.len() > limit {
-        for &(_, meta) in &candidates[limit..] {
-            let s = meta.score_for(app).max(meta.general_ppm / 2);
-            if is_v2 {
-                tail_mass += decode_ppm_q10(s);
+        if heap.len() < limit {
+            heap.push(item);
+        } else if let Some(mut worst) = heap.peek_mut() {
+            if item < *worst {
+                tail_mass += mass_of(worst.meta);
+                *worst = item;
             } else {
-                tail_mass += q10_lex_weight(s);
+                tail_mass += mass_of(item.meta);
             }
         }
-        if scanned >= max_scan {
-            // Account for remaining unscanned FST entries on short prefixes
-            tail_mass *= 1.5;
+        if scanned as usize >= max_scan {
+            break;
         }
-        candidates.truncate(limit);
     }
+
+    if scanned as usize > limit && scanned as usize >= max_scan {
+        // Account for remaining unscanned FST entries on short prefixes
+        tail_mass *= 1.5;
+    }
+
+    let mut winners: Vec<HeapItem> = heap.into_vec();
+    winners.sort_unstable_by(|a, b| {
+        (Reverse(a.score), Reverse(a.general_ppm), a.seq).cmp(&(
+            Reverse(b.score),
+            Reverse(b.general_ppm),
+            b.seq,
+        ))
+    });
+    let candidates = winners
+        .into_iter()
+        .filter_map(|w| reader.word(w.meta.word_id).map(|s| (s.to_owned(), w.meta)))
+        .collect();
     (candidates, tail_mass)
 }
 
 #[inline]
 fn is_sentence_boundary_char(ch: char) -> bool {
     matches!(ch, '.' | '!' | '?' | '\n' | '\r' | ';' | ':' | '(' | '[' | '{')
-}
-
-/// Returns up to `n` previous completed words from the current sentence (stopping at the last
-/// sentence terminator `.` / `!` / `?` / `\n` before the active word).
-fn sentence_previous_words(state: &InputState, n: usize) -> Vec<String> {
-    let buf = state.buffer();
-    let cur_len = state.current_word().len();
-    let prefix = &buf[..buf.len().saturating_sub(cur_len)];
-
-    let slice = match prefix.rfind(['.', '!', '?', '\n', '\r']) {
-        Some(pos) => &prefix[pos + 1..],
-        None => prefix,
-    };
-
-    let mut tokens = core_types::tokenize_turkish(slice);
-    if tokens.len() > n {
-        let drop_count = tokens.len() - n;
-        tokens.drain(0..drop_count);
-    }
-    tokens
 }
 
 #[cfg(test)]

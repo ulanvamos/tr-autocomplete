@@ -78,3 +78,9 @@ tier15-lm = { path = "crates/tier15-lm" }
 # Unoptimised, one answer of the built-in model would take seconds.
 [profile.dev.package.tier15-lm]
 opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

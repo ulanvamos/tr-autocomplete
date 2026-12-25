@@ -303,9 +303,14 @@ impl PersonalNotesStore {
     }
 
     fn save(&self) -> Result<(), String> {
-        let payload = NotesFilePayload {
+        #[derive(Serialize)]
+        struct NotesFilePayloadRef<'a> {
+            next_id: u64,
+            notes: &'a [PersonalNote],
+        }
+        let payload = NotesFilePayloadRef {
             next_id: self.next_id,
-            notes: self.notes.clone(),
+            notes: &self.notes,
         };
         let json = serde_json::to_vec(&payload)
             .map_err(|e| format!("Notlar JSON olarak serileştirilemedi: {e}"))?;

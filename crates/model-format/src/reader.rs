@@ -196,9 +196,11 @@ impl ModelBundleReader {
         let offsets = self.word_offsets();
         let start = offsets[idx] as usize;
         let end = offsets[idx + 1] as usize;
-        let bytes = &self.ngram_mmap[self.word_bytes_sec.offset + start..self.word_bytes_sec.offset + end];
-        // Validated upfront in `validate_invariants()` as valid UTF-8 on char boundaries.
-        std::str::from_utf8(bytes).ok()
+        let bytes = &self.ngram_mmap
+            [self.word_bytes_sec.offset + start..self.word_bytes_sec.offset + end];
+        // SAFETY: `validate_invariants()` validated the entire `word_bytes` section as valid UTF-8
+        // and verified every `word_offsets` entry lies on a valid UTF-8 char boundary at open time.
+        unsafe { Some(std::str::from_utf8_unchecked(bytes)) }
     }
 
     /// Exact lookup in `tr_lexicon.fst` returning unpacked 64-bit [`LexiconMeta`].
@@ -258,25 +260,76 @@ impl ModelBundleReader {
         if limit == 0 || max_scan == 0 {
             return Vec::new();
         }
-        let mut candidates: Vec<(String, LexiconMeta)> = Vec::new();
-        self.for_each_prefix(prefix_lower_nfc, max_scan, |word, meta| {
-            candidates.push((word.to_owned(), meta));
-            true
-        });
-        candidates.sort_unstable_by(|a, b| {
-            (
-                Reverse(a.1.score_for(app)),
-                Reverse(a.1.general_ppm),
-                a.0.as_str(),
-            )
-                .cmp(&(
-                    Reverse(b.1.score_for(app)),
-                    Reverse(b.1.general_ppm),
-                    b.0.as_str(),
+        // Keep only the top `limit` Copy entries in a min-heap (zero String allocs during scan!).
+        // FST keys arrive in strict UTF-8 lexicographical order, so `seq` preserves exact tie order.
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        struct HeapItem {
+            score: u16,
+            general_ppm: u16,
+            seq: u32,
+            meta: LexiconMeta,
+        }
+        impl Ord for HeapItem {
+            #[inline]
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Min-heap root is the WORST candidate so it can be evicted in O(log k).
+                (other.score, other.general_ppm, self.seq).cmp(&(
+                    self.score,
+                    self.general_ppm,
+                    other.seq,
                 ))
+            }
+        }
+        impl PartialOrd for HeapItem {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let prefix_bytes = prefix_lower_nfc.as_bytes();
+        let mut stream = self.lexicon.range().ge(prefix_bytes).into_stream();
+        let mut heap: std::collections::BinaryHeap<HeapItem> =
+            std::collections::BinaryHeap::with_capacity(limit.min(64) + 1);
+        let mut visited = 0u32;
+
+        while let Some((k, v)) = stream.next() {
+            if !k.starts_with(prefix_bytes) {
+                break;
+            }
+            let meta = LexiconMeta::unpack(v);
+            let item = HeapItem {
+                score: meta.score_for(app),
+                general_ppm: meta.general_ppm,
+                seq: visited,
+                meta,
+            };
+            visited += 1;
+            if heap.len() < limit {
+                heap.push(item);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                // `item < *worst` means `item` is BETTER than the current worst entry in the min-heap.
+                if item < *worst {
+                    *worst = item;
+                }
+            }
+            if visited as usize >= max_scan {
+                break;
+            }
+        }
+
+        let mut winners: Vec<HeapItem> = heap.into_vec();
+        winners.sort_unstable_by(|a, b| {
+            (Reverse(a.score), Reverse(a.general_ppm), a.seq).cmp(&(
+                Reverse(b.score),
+                Reverse(b.general_ppm),
+                b.seq,
+            ))
         });
-        candidates.truncate(limit);
-        candidates
+        winners
+            .into_iter()
+            .filter_map(|w| self.word(w.meta.word_id).map(|s| (s.to_owned(), w.meta)))
+            .collect()
     }
 
     /// O(1) zero-copy bigram slice for preceding word `w1`.
@@ -359,25 +412,35 @@ impl ModelBundleReader {
         if start >= entries.len() {
             return (&[], 1.0);
         }
+        let first = &entries[start];
+        if (first.w1, first.w2, first.w3) != target {
+            return (&[], 1.0);
+        }
         let tail = &entries[start..];
-        let count = tail.partition_point(|e| (e.w1, e.w2, e.w3) == target);
-        let slice = &tail[..count];
-        let gamma = match slice.first() {
-            Some(first) if (first._pad & 0xFFFF) != 0 => {
-                decode_backoff_q16((first._pad & 0xFFFF) as u16)
+        // Fourgram runs are typically 1..16 elements; check linearly before binary-searching.
+        let mut count = 1usize;
+        while count < tail.len() && count < 16 {
+            let e = &tail[count];
+            if (e.w1, e.w2, e.w3) != target {
+                break;
             }
-            Some(_) => 0.35,
-            None => 1.0,
+            count += 1;
+        }
+        if count == 16 && count < tail.len() {
+            count += tail[count..].partition_point(|e| (e.w1, e.w2, e.w3) == target);
+        }
+        let slice = &tail[..count];
+        let gamma = if (first._pad & 0xFFFF) != 0 {
+            decode_backoff_q16((first._pad & 0xFFFF) as u16)
+        } else {
+            0.35
         };
         (slice, gamma)
     }
 
-    /// Looks up raw deasciifier target entries for an ASCII-folded lowercase word.
+    /// Resolves raw deasciifier target entries directly from a packed FST value (`(offset, count)`).
     #[inline]
-    pub fn deasciify_raw(&self, ascii_lower: &str) -> &[AsciiTargetEntry] {
-        let Some(raw_ref) = self.ascii.get(ascii_lower.as_bytes()) else {
-            return &[];
-        };
+    pub fn deasciify_raw_from_ref(&self, raw_ref: u64) -> &[AsciiTargetEntry] {
         let (offset, count) = unpack_ascii_ref(raw_ref);
         let start = offset as usize;
         let end = start.saturating_add(count as usize);
@@ -387,6 +450,37 @@ impl ModelBundleReader {
         } else {
             &[]
         }
+    }
+
+    /// Looks up raw deasciifier target entries for an ASCII-folded lowercase word.
+    #[inline]
+    pub fn deasciify_raw(&self, ascii_lower: &str) -> &[AsciiTargetEntry] {
+        let Some(raw_ref) = self.ascii.get(ascii_lower.as_bytes()) else {
+            return &[];
+        };
+        self.deasciify_raw_from_ref(raw_ref)
+    }
+
+    /// Zero-allocation iterator over resolved Turkish diacritic candidates.
+    #[inline]
+    pub fn deasciify_candidates_iter(
+        &self,
+        ascii_lower: &str,
+    ) -> impl Iterator<Item = DeasciifyCandidate<'_>> {
+        self.deasciify_raw(ascii_lower).iter().filter_map(|e| {
+            self.word(e.word_id).map(|word| DeasciifyCandidate {
+                word_id: e.word_id,
+                word,
+                prior_q16: e.prior_q16,
+                domain_flags: e.domain_flags,
+            })
+        })
+    }
+
+    /// Zero-allocation helper returning the highest-prior deasciifier candidate (if any).
+    #[inline]
+    pub fn deasciify_first(&self, ascii_lower: &str) -> Option<DeasciifyCandidate<'_>> {
+        self.deasciify_candidates_iter(ascii_lower).next()
     }
 
     /// Looks up resolved Turkish diacritic candidates for an ASCII-folded lowercase word.

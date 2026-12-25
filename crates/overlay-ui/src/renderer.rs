@@ -45,10 +45,10 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
     RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST,
-    WM_SETFOCUS, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CS_VREDRAW, HTTRANSPARENT, HWND_TOPMOST, MA_NOACTIVATE, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_ERASEBKGND,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WM_SETFOCUS, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use core_types::{CoreError, OverlayRenderer, Rect, RenderCommand, RenderMode};
@@ -90,13 +90,8 @@ impl From<RendererError> for CoreError {
 }
 
 enum UiRequest {
-    Render {
-        cmd: Box<RenderCommand>,
-        reply: Sender<Result<(), CoreError>>,
-    },
-    Hide {
-        reply: Sender<Result<(), CoreError>>,
-    },
+    Render(Box<RenderCommand>),
+    Hide,
     SetBadgeLabel(String),
     Shutdown,
 }
@@ -110,6 +105,7 @@ pub struct Direct2DOverlayRenderer {
     tx: Sender<UiRequest>,
     hwnd_raw: isize,
     badge_label: String,
+    visible: bool,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -144,6 +140,7 @@ impl Direct2DOverlayRenderer {
                 tx: cmd_tx,
                 hwnd_raw,
                 badge_label: DEFAULT_ACCEPT_BADGE_LABEL.to_string(),
+                visible: false,
                 worker: Some(worker),
             }),
             Ok(Err(err)) => {
@@ -188,28 +185,28 @@ impl Direct2DOverlayRenderer {
 
 impl OverlayRenderer for Direct2DOverlayRenderer {
     fn render(&mut self, cmd: &RenderCommand) -> Result<(), CoreError> {
-        let (reply_tx, reply_rx) = bounded(1);
+        if cmd.mode == RenderMode::Suppressed || cmd.suggestion.is_none() || cmd.caret.rect.is_none() {
+            return self.hide();
+        }
         self.tx
-            .send(UiRequest::Render {
-                cmd: Box::new(cmd.clone()),
-                reply: reply_tx,
-            })
+            .send(UiRequest::Render(Box::new(cmd.clone())))
             .map_err(|_| CoreError::from(RendererError::ThreadDisconnected))?;
+        self.visible = true;
         self.wake_ui_thread();
-        reply_rx
-            .recv()
-            .map_err(|_| CoreError::from(RendererError::ThreadDisconnected))?
+        Ok(())
     }
 
     fn hide(&mut self) -> Result<(), CoreError> {
-        let (reply_tx, reply_rx) = bounded(1);
+        // Fast-path: never wake the UI thread or context-switch when overlay is already hidden!
+        if !self.visible {
+            return Ok(());
+        }
         self.tx
-            .send(UiRequest::Hide { reply: reply_tx })
+            .send(UiRequest::Hide)
             .map_err(|_| CoreError::from(RendererError::ThreadDisconnected))?;
+        self.visible = false;
         self.wake_ui_thread();
-        reply_rx
-            .recv()
-            .map_err(|_| CoreError::from(RendererError::ThreadDisconnected))?
+        Ok(())
     }
 }
 
@@ -255,6 +252,9 @@ impl Drop for ComGuard {
 
 /// Offscreen 32-bit premultiplied BGRA DIBSection selected into a memory DC for
 /// Direct2D `ID2D1DCRenderTarget` + `UpdateLayeredWindow`.
+///
+/// Uses 64-px bucketed high-water-mark capacity so width changes during typing/prefix-consumption
+/// reuse the existing GDI DIBSection without kernel `CreateDIBSection`/`DeleteObject` churn.
 struct SurfaceBuffer {
     mem_dc: HDC,
     bitmap: HBITMAP,
@@ -262,6 +262,8 @@ struct SurfaceBuffer {
     bits: *mut u8,
     width: i32,
     height: i32,
+    cap_width: i32,
+    cap_height: i32,
 }
 
 impl SurfaceBuffer {
@@ -282,6 +284,8 @@ impl SurfaceBuffer {
             bits: std::ptr::null_mut(),
             width: 0,
             height: 0,
+            cap_width: 0,
+            cap_height: 0,
         })
     }
 
@@ -289,17 +293,27 @@ impl SurfaceBuffer {
         let width = width.max(1);
         let height = height.max(1);
 
-        if self.width == width && self.height == height && !self.bitmap.is_invalid() {
-            self.clear_transparent();
+        // Reuse existing DIBSection whenever active dimensions fit within capacity (and aren't >4x oversized).
+        let fits = !self.bitmap.is_invalid()
+            && width <= self.cap_width
+            && height <= self.cap_height
+            && self.cap_width <= width.saturating_mul(4).max(256)
+            && self.cap_height <= height.saturating_mul(4).max(128);
+        if fits {
+            self.width = width;
+            self.height = height;
             return Ok(());
         }
+
+        let cap_w = ((width + 63) & !63).max(64);
+        let cap_h = ((height + 63) & !63).max(64);
 
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
+                biWidth: cap_w,
                 // Negative height produces a top-down DIB matching Direct2D's coordinate origin.
-                biHeight: -height,
+                biHeight: -cap_h,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -354,21 +368,9 @@ impl SurfaceBuffer {
         self.bits = bits_ptr.cast::<u8>();
         self.width = width;
         self.height = height;
-        self.clear_transparent();
+        self.cap_width = cap_w;
+        self.cap_height = cap_h;
         Ok(())
-    }
-
-    fn clear_transparent(&mut self) {
-        if !self.bits.is_null() && self.width > 0 && self.height > 0 {
-            let byte_len = (self.width as usize)
-                .saturating_mul(self.height as usize)
-                .saturating_mul(4);
-            // SAFETY: `self.bits` points to `width * height * 4` contiguous bytes owned by
-            // the active 32bpp DIBSection.
-            unsafe {
-                std::ptr::write_bytes(self.bits, 0, byte_len);
-            }
-        }
     }
 }
 
@@ -389,11 +391,32 @@ impl Drop for SurfaceBuffer {
     }
 }
 
+#[inline]
+fn d2d_color(c: ColorRgba) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: c.a,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TextFormatKey {
+    family: Option<String>,
+    size_bits: u32,
+    weight: i32,
+}
+
 struct UiThreadState {
     hwnd: HWND,
     d2d_factory: ID2D1Factory,
     dc_target: ID2D1DCRenderTarget,
+    /// Single reusable D2D solid color brush (updated via `SetColor`, recreated on target loss).
+    solid_brush: ID2D1SolidColorBrush,
     dwrite_factory: IDWriteFactory,
+    /// Tiny LRU cache of `IDWriteTextFormat` objects so typing never recreates COM text formats.
+    format_cache: Vec<(TextFormatKey, IDWriteTextFormat)>,
     surface: SurfaceBuffer,
     theme_resolver: ThemeResolver,
     badge_label: String,
@@ -413,6 +436,7 @@ impl UiThreadState {
             )?;
 
         let dc_target = create_dc_render_target(&d2d_factory)?;
+        let solid_brush = create_solid_brush(&dc_target, ColorRgba::from_u8(0, 0, 0, 255))?;
 
         let dwrite_factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.map_err(|source| {
@@ -428,7 +452,9 @@ impl UiThreadState {
             hwnd,
             d2d_factory,
             dc_target,
+            solid_brush,
             dwrite_factory,
+            format_cache: Vec::with_capacity(8),
             surface,
             theme_resolver: ThemeResolver::new(),
             badge_label: DEFAULT_ACCEPT_BADGE_LABEL.to_string(),
@@ -436,17 +462,19 @@ impl UiThreadState {
         })
     }
 
+    /// Drains all pending requests, coalescing bursty `Render` / `Hide` commands so fast typing
+    /// only paints the single newest state.
     fn drain_commands(&mut self, rx: &Receiver<UiRequest>) -> bool {
+        let mut latest_cmd: Option<Option<Box<RenderCommand>>> = None; // Some(Some(cmd))=Render, Some(None)=Hide
         let mut should_shutdown = false;
+
         while let Ok(req) = rx.try_recv() {
             match req {
-                UiRequest::Render { cmd, reply } => {
-                    let res = self.render_command(&cmd).map_err(CoreError::from);
-                    let _ = reply.send(res);
+                UiRequest::Render(cmd) => {
+                    latest_cmd = Some(Some(cmd));
                 }
-                UiRequest::Hide { reply } => {
-                    self.hide_window();
-                    let _ = reply.send(Ok(()));
+                UiRequest::Hide => {
+                    latest_cmd = Some(None);
                 }
                 UiRequest::SetBadgeLabel(label) => {
                     self.badge_label = if label.trim().is_empty() {
@@ -460,6 +488,18 @@ impl UiThreadState {
                     should_shutdown = true;
                     break;
                 }
+            }
+        }
+
+        if !should_shutdown {
+            match latest_cmd {
+                Some(Some(cmd)) => {
+                    if let Err(err) = self.render_command(&cmd) {
+                        debug!(error = %err, "Overlay render failed");
+                    }
+                }
+                Some(None) => self.hide_window(),
+                None => {}
             }
         }
         should_shutdown
@@ -664,37 +704,43 @@ impl UiThreadState {
             radiusX: radius,
             radiusY: radius,
         };
-        self.execute_d2d_frame(geom.width, geom.height, |rt| {
-            let background = create_solid_brush(rt, theme.pill_background)?;
-            let border = create_solid_brush(rt, theme.pill_border)?;
-            let text = create_solid_brush(rt, theme.pill_text)?;
-            let marker = create_solid_brush(rt, theme.tab_badge_background)?;
-            let marked_text = create_solid_brush(rt, theme.tab_badge_text)?;
+        self.execute_d2d_frame(geom.width, geom.height, |rt, brush| {
             let frame = rounded(0.5, 0.5, width - 0.5, height - 0.5, 7.0 * scale);
-            // SAFETY: `rt` is between `BeginDraw` and `EndDraw`, and all brushes and layouts were
-            // created from compatible factories.
+            // SAFETY: `rt` is between `BeginDraw` and `EndDraw`, and `brush`/layouts are valid.
             unsafe {
-                rt.FillRoundedRectangle(&frame, &background);
-                rt.DrawRoundedRectangle(&frame, &border, 1.0, None);
+                brush.SetColor(&d2d_color(theme.pill_background));
+                rt.FillRoundedRectangle(&frame, brush);
+                brush.SetColor(&d2d_color(theme.pill_border));
+                rt.DrawRoundedRectangle(&frame, brush, 1.0, None);
                 for (i, (selected, layout, text_height)) in rows.iter().enumerate() {
                     let top = edge + row_h * i as f32;
                     let at = |x: f32, h: f32| D2D_POINT_2F { x, y: top + (row_h - h) * 0.5 };
                     if *selected {
                         let row = rounded(edge, top, width - edge, top + row_h, 4.0 * scale);
-                        rt.FillRoundedRectangle(&row, &marker);
+                        brush.SetColor(&d2d_color(theme.tab_badge_background));
+                        rt.FillRoundedRectangle(&row, brush);
+                        brush.SetColor(&d2d_color(theme.tab_badge_text));
                         rt.DrawTextLayout(
                             at(width - edge - pad_x - badge_w, badge_size.height),
                             &badge,
-                            &marked_text,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                        rt.DrawTextLayout(
+                            at(edge + pad_x, *text_height),
+                            layout,
+                            brush,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    } else {
+                        brush.SetColor(&d2d_color(theme.pill_text));
+                        rt.DrawTextLayout(
+                            at(edge + pad_x, *text_height),
+                            layout,
+                            brush,
                             D2D1_DRAW_TEXT_OPTIONS_NONE,
                         );
                     }
-                    rt.DrawTextLayout(
-                        at(edge + pad_x, *text_height),
-                        layout,
-                        if *selected { &marked_text } else { &text },
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    );
                 }
             }
             Ok(())
@@ -703,16 +749,22 @@ impl UiThreadState {
     }
 
     fn create_text_format(
-        &self,
+        &mut self,
         font_family: Option<&str>,
         font_size_px: f32,
         weight: DWRITE_FONT_WEIGHT,
     ) -> Result<IDWriteTextFormat, RendererError> {
-        let custom_family = font_family
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(HSTRING::from);
+        let trimmed_family = font_family.map(str::trim).filter(|s| !s.is_empty());
+        let key = TextFormatKey {
+            family: trimmed_family.map(str::to_owned),
+            size_bits: font_size_px.to_bits(),
+            weight: weight.0,
+        };
+        if let Some((_, fmt)) = self.format_cache.iter().find(|(k, _)| *k == key) {
+            return Ok(fmt.clone());
+        }
 
+        let custom_family = trimmed_family.map(HSTRING::from);
         let family_ptr = match &custom_family {
             Some(h) => PCWSTR(h.as_ptr()),
             None => DEFAULT_FONT_FAMILY,
@@ -740,6 +792,10 @@ impl UiThreadState {
             let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         }
 
+        if self.format_cache.len() >= 8 {
+            self.format_cache.remove(0);
+        }
+        self.format_cache.push((key, fmt.clone()));
         Ok(fmt)
     }
 
@@ -769,15 +825,15 @@ impl UiThreadState {
         metrics: &DWRITE_TEXT_METRICS,
         theme: &ThemeColors,
     ) -> Result<(), RendererError> {
-        self.execute_d2d_frame(geom.width, geom.height, |rt| {
-            let brush = create_solid_brush(rt, theme.ghost_text)?;
+        self.execute_d2d_frame(geom.width, geom.height, |rt, brush| {
             let y_offset = ((geom.height as f32 - metrics.height) * 0.5).max(0.0);
             // SAFETY: `rt` is between `BeginDraw` and `EndDraw`, and `layout`/`brush` are valid.
             unsafe {
+                brush.SetColor(&d2d_color(theme.ghost_text));
                 rt.DrawTextLayout(
                     D2D_POINT_2F { x: 0.0, y: y_offset },
                     layout,
-                    &brush,
+                    brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
             }
@@ -796,14 +852,7 @@ impl UiThreadState {
         let width_f = geom.width as f32;
         let height_f = geom.height as f32;
 
-        self.execute_d2d_frame(geom.width, geom.height, |rt| {
-            let bg_brush = create_solid_brush(rt, theme.pill_background)?;
-            let border_brush = create_solid_brush(rt, theme.pill_border)?;
-            let text_brush = create_solid_brush(rt, theme.pill_text)?;
-            let badge_bg_brush = create_solid_brush(rt, theme.tab_badge_background)?;
-            let badge_border_brush = create_solid_brush(rt, theme.tab_badge_border)?;
-            let badge_text_brush = create_solid_brush(rt, theme.tab_badge_text)?;
-
+        self.execute_d2d_frame(geom.width, geom.height, |rt, brush| {
             let pill_radius = 7.0 * pl.scale;
             let pill_rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
@@ -834,32 +883,38 @@ impl UiThreadState {
             let badge_text_x = badge_x + ((pl.badge_w - pl.badge_text_w) * 0.5).max(0.0);
             let badge_text_y = badge_y + ((pl.badge_h - pl.badge_text_h) * 0.5).max(0.0);
 
-            // SAFETY: `rt` is actively inside a `BeginDraw`/`EndDraw` pair and all brushes
-            // and layouts were created from compatible factories.
+            // SAFETY: `rt` is actively inside a `BeginDraw`/`EndDraw` pair and `brush`/layouts
+            // were created from compatible factories.
             unsafe {
-                rt.FillRoundedRectangle(&pill_rect, &bg_brush);
-                rt.DrawRoundedRectangle(&pill_rect, &border_brush, 1.0, None);
+                brush.SetColor(&d2d_color(theme.pill_background));
+                rt.FillRoundedRectangle(&pill_rect, brush);
+                brush.SetColor(&d2d_color(theme.pill_border));
+                rt.DrawRoundedRectangle(&pill_rect, brush, 1.0, None);
 
+                brush.SetColor(&d2d_color(theme.pill_text));
                 rt.DrawTextLayout(
                     D2D_POINT_2F {
                         x: pl.pad_x,
                         y: text_y,
                     },
                     text_layout,
-                    &text_brush,
+                    brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
 
-                rt.FillRoundedRectangle(&badge_rect, &badge_bg_brush);
-                rt.DrawRoundedRectangle(&badge_rect, &badge_border_brush, 1.0, None);
+                brush.SetColor(&d2d_color(theme.tab_badge_background));
+                rt.FillRoundedRectangle(&badge_rect, brush);
+                brush.SetColor(&d2d_color(theme.tab_badge_border));
+                rt.DrawRoundedRectangle(&badge_rect, brush, 1.0, None);
 
+                brush.SetColor(&d2d_color(theme.tab_badge_text));
                 rt.DrawTextLayout(
                     D2D_POINT_2F {
                         x: badge_text_x,
                         y: badge_text_y,
                     },
                     badge_layout,
-                    &badge_text_brush,
+                    brush,
                     D2D1_DRAW_TEXT_OPTIONS_NONE,
                 );
             }
@@ -875,7 +930,7 @@ impl UiThreadState {
         mut draw: F,
     ) -> Result<(), RendererError>
     where
-        F: FnMut(&ID2D1DCRenderTarget) -> Result<(), RendererError>,
+        F: FnMut(&ID2D1DCRenderTarget, &ID2D1SolidColorBrush) -> Result<(), RendererError>,
     {
         for attempt in 0..2 {
             self.surface.ensure_size(width, height)?;
@@ -909,7 +964,7 @@ impl UiThreadState {
                     .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             }
 
-            let draw_result = draw(&self.dc_target);
+            let draw_result = draw(&self.dc_target, &self.solid_brush);
             let end_result = unsafe { self.dc_target.EndDraw(None, None) };
 
             draw_result?;
@@ -919,6 +974,8 @@ impl UiThreadState {
                 Err(err) if err.code() == D2DERR_RECREATE_TARGET && attempt == 0 => {
                     debug!("Direct2D DC render target lost; recreating");
                     self.dc_target = create_dc_render_target(&self.d2d_factory)?;
+                    self.solid_brush =
+                        create_solid_brush(&self.dc_target, ColorRgba::from_u8(0, 0, 0, 255))?;
                 }
                 Err(source) => {
                     return Err(RendererError::Com {
@@ -972,8 +1029,8 @@ impl UiThreadState {
             detail: e.to_string(),
         })?;
 
-        // SAFETY: Always show with `SW_SHOWNOACTIVATE` and `SWP_NOACTIVATE | SWP_SHOWWINDOW`
-        // so the overlay stays topmost without ever stealing input focus.
+        // SAFETY: `UpdateLayeredWindow` already set the window position and size;
+        // only assert `HWND_TOPMOST` and visibility without redundant move/resize passes.
         unsafe {
             if !self.visible {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -981,11 +1038,11 @@ impl UiThreadState {
             SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
         }
         .map_err(|e| RendererError::Win32 {

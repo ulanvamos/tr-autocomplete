@@ -2,10 +2,11 @@
 //! (`tokenizer.ggml.tokens` & `tokenizer.ggml.merges`), with precomputed Turkish
 //! word-start / word-continuation token masks for zero-overhead space-boundary decoding.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use core_types::{is_apostrophe, tr_to_lowercase};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 
 use crate::gguf::{GgufError, GgufFile, MetadataValue};
 
@@ -34,10 +35,12 @@ pub struct BpeTokenizer {
     pub bos_id: u32,
     pub eos_id: u32,
     pub tokens: Vec<TokenMeta>,
-    token_to_id: HashMap<String, u32>,
-    merge_ranks: HashMap<(String, String), u32>,
-    byte_to_char: [char; 256],
-    char_to_byte: HashMap<char, u8>,
+    /// Direct raw-UTF8-bytes -> token ID map for zero-alloc whole-piece fast path.
+    raw_bytes_to_id: HashMap<Vec<u8>, u32>,
+    /// Direct byte value (0..=255) -> single-byte BPE token ID.
+    byte_to_id: [u32; 256],
+    /// Integer-keyed BPE merge table: `(left_id, right_id) -> (rank, merged_id)`.
+    merge_ranks: HashMap<(u32, u32), (u32, u32)>,
 }
 
 impl BpeTokenizer {
@@ -49,12 +52,11 @@ impl BpeTokenizer {
             .and_then(MetadataValue::as_string_array)
             .ok_or_else(|| GgufError::MissingMetadata("tokenizer.ggml.tokens".into()))?;
 
-        let raw_merges = gguf
+        let raw_merges: &[String] = gguf
             .metadata
             .get("tokenizer.ggml.merges")
             .and_then(MetadataValue::as_string_array)
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
+            .unwrap_or(&[]);
 
         let bos_id = gguf
             .metadata
@@ -79,16 +81,18 @@ impl BpeTokenizer {
 
         let vocab_size = raw_tokens.len();
         let mut tokens = Vec::with_capacity(vocab_size);
-        let mut token_to_id = HashMap::with_capacity(vocab_size * 2);
+        let mut token_to_id: HashMap<&str, u32> = HashMap::with_capacity(vocab_size * 2);
+        let mut raw_bytes_to_id: HashMap<Vec<u8>, u32> = HashMap::with_capacity(vocab_size * 2);
 
         for (idx, tok_str) in raw_tokens.iter().enumerate() {
-            token_to_id.insert(tok_str.clone(), idx as u32);
+            let id = idx as u32;
+            token_to_id.insert(tok_str.as_str(), id);
             let is_ctrl_type = token_types
                 .and_then(|tt| tt.get(idx))
                 .is_some_and(|&t| t == 3 || t == 4); // GGML_TOKEN_TYPE_CONTROL=3, USER_DEFINED=4
             let is_special = is_ctrl_type
-                || idx as u32 == bos_id
-                || idx as u32 == eos_id
+                || id == bos_id
+                || id == eos_id
                 || (tok_str.starts_with('<') && tok_str.ends_with('>') && tok_str.len() >= 3);
 
             let (raw_bytes, text) = if is_special {
@@ -96,6 +100,7 @@ impl BpeTokenizer {
             } else {
                 let bytes = decode_gpt2_piece(tok_str, &char_to_byte);
                 let s = String::from_utf8_lossy(&bytes).into_owned();
+                raw_bytes_to_id.entry(bytes.clone()).or_insert(id);
                 (bytes, s)
             };
 
@@ -115,10 +120,28 @@ impl BpeTokenizer {
             });
         }
 
-        let mut merge_ranks = HashMap::with_capacity(raw_merges.len() * 2);
+        let mut byte_to_id = [u32::MAX; 256];
+        let mut char_buf = [0u8; 4];
+        for b in 0..256usize {
+            let s = byte_to_char[b].encode_utf8(&mut char_buf);
+            if let Some(&id) = token_to_id.get(s) {
+                byte_to_id[b] = id;
+            }
+        }
+
+        let mut merge_ranks: HashMap<(u32, u32), (u32, u32)> =
+            HashMap::with_capacity(raw_merges.len() * 2);
+        let mut merged_buf = String::with_capacity(64);
         for (rank, line) in raw_merges.iter().enumerate() {
             if let Some((a, b)) = line.split_once(' ') {
-                merge_ranks.insert((a.to_string(), b.to_string()), rank as u32);
+                if let (Some(&id_a), Some(&id_b)) = (token_to_id.get(a), token_to_id.get(b)) {
+                    merged_buf.clear();
+                    merged_buf.push_str(a);
+                    merged_buf.push_str(b);
+                    if let Some(&merged_id) = token_to_id.get(merged_buf.as_str()) {
+                        merge_ranks.insert((id_a, id_b), (rank as u32, merged_id));
+                    }
+                }
             }
         }
 
@@ -127,22 +150,27 @@ impl BpeTokenizer {
             bos_id,
             eos_id,
             tokens,
-            token_to_id,
+            raw_bytes_to_id,
+            byte_to_id,
             merge_ranks,
-            byte_to_char,
-            char_to_byte,
         })
     }
 
     /// Encodes a UTF-8 Turkish string into BPE token IDs (optionally prepending `bos_id`).
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
-        let nfc: String = text.nfc().collect();
+        let nfc: Cow<'_, str> = if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes
+        {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Owned(text.nfc().collect())
+        };
         let mut out = Vec::with_capacity(nfc.len() / 3 + 2);
+        let mut scratch = Vec::with_capacity(32);
         if add_bos {
             out.push(self.bos_id);
         }
         for piece in pretokenize_llama3(&nfc) {
-            self.encode_piece(piece, &mut out);
+            self.encode_piece(piece, &mut scratch, &mut out);
         }
         out
     }
@@ -160,63 +188,50 @@ impl BpeTokenizer {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) {
-        // Convert UTF-8 bytes into GPT-2 ByteLevel alphabet characters
-        let mut syms: Vec<String> = Vec::with_capacity(piece.len());
-        let mut full = String::with_capacity(piece.len() * 2);
-        for &b in piece.as_bytes() {
-            let ch = self.byte_to_char[b as usize];
-            full.push(ch);
-            let mut s = String::with_capacity(ch.len_utf8());
-            s.push(ch);
-            syms.push(s);
+    fn encode_piece(&self, piece: &str, syms: &mut Vec<u32>, out: &mut Vec<u32>) {
+        let bytes = piece.as_bytes();
+        if bytes.is_empty() {
+            return;
         }
-
-        // Fast path: whole pre-tokenized piece is already a single vocab token!
-        if let Some(&id) = self.token_to_id.get(&full) {
+        // Fast path: whole pre-tokenized piece is already a single vocab token (zero allocations!)
+        if let Some(&id) = self.raw_bytes_to_id.get(bytes) {
             out.push(id);
             return;
         }
 
+        syms.clear();
+        for &b in bytes {
+            let id = self.byte_to_id[b as usize];
+            if id != u32::MAX {
+                syms.push(id);
+            }
+        }
         if syms.is_empty() {
             return;
         }
 
-        // Standard BPE greedy lowest-rank merge loop
+        // Standard BPE greedy lowest-rank merge loop using pure u32 integer IDs (zero heap allocs!)
         while syms.len() >= 2 {
             let mut best_rank = u32::MAX;
             let mut best_idx = usize::MAX;
+            let mut best_merged = 0u32;
             for i in 0..(syms.len() - 1) {
-                if let Some(&r) = self.merge_ranks.get(&(syms[i].clone(), syms[i + 1].clone())) {
+                if let Some(&(r, merged_id)) = self.merge_ranks.get(&(syms[i], syms[i + 1])) {
                     if r < best_rank {
                         best_rank = r;
                         best_idx = i;
+                        best_merged = merged_id;
                     }
                 }
             }
             if best_idx == usize::MAX {
                 break;
             }
-            let merged = format!("{}{}", syms[best_idx], syms[best_idx + 1]);
-            syms[best_idx] = merged;
+            syms[best_idx] = best_merged;
             syms.remove(best_idx + 1);
         }
 
-        for sym in syms {
-            if let Some(&id) = self.token_to_id.get(&sym) {
-                out.push(id);
-            } else {
-                // Fallback byte-by-byte if an unknown composite occurred
-                for ch in sym.chars() {
-                    if let Some(&b) = self.char_to_byte.get(&ch) {
-                        let single = self.byte_to_char[b as usize].to_string();
-                        if let Some(&id) = self.token_to_id.get(&single) {
-                            out.push(id);
-                        }
-                    }
-                }
-            }
-        }
+        out.extend_from_slice(syms);
     }
 }
 

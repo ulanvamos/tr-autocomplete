@@ -318,6 +318,13 @@ fn resolve_best_local_llm(args: &CliArgs, settings: &UserSettings) -> PathBuf {
     }
 
     for candidate in [
+        "trflow-bilge-5b-wsp-IQ4_XS-imatrix.gguf",
+        "trflow-bilge-5b-wsp-Q4_K_M-imatrix.gguf",
+        "trflow-bilge-5b-wsp-IQ3_M-imatrix.gguf",
+        "trflow-kumru-2b-wsp-Q4_K_M-imatrix.gguf",
+        "trflow-kumru-2b-wsp-IQ4_XS-imatrix.gguf",
+        "trflow-kumru-mini-15l-wsp-IQ4_XS-imatrix.gguf",
+        "trflow-kumru-2b-wsp-Q8_0.gguf",
         "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ4_XS-imatrix.gguf",
         "ulanvamos-bilge-5b-tr-autocomplete-wsp-Q4_K_M-imatrix.gguf",
         "ulanvamos-bilge-5b-tr-autocomplete-wsp-IQ3_M-imatrix.gguf",
@@ -354,6 +361,12 @@ fn resolve_best_embedding_model(args: &CliArgs, settings: &UserSettings) -> Path
         }
     }
     for candidate in [
+        "trflow-bilge-mini-13l-rag-Q4_K_M.gguf",
+        "trflow-bilge-mini-13l-rag-Q3_K_M.gguf",
+        "trflow-bilge-mini-13l-rag-Q8_0.gguf",
+        "trflow-bilge-1b-rag-Q4_K_M.gguf",
+        "trflow-bilge-1b-rag-IQ4_XS.gguf",
+        "trflow-bilge-1b-rag-Q3_K_M.gguf",
         "ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf",
         "ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf",
         "ulanvamos-bilge-mini-13l-rag-Q8_0.gguf",
@@ -393,6 +406,7 @@ struct CloudChoice {
     model: String,
     custom_url: String,
     key: Option<String>,
+    key_unreadable: bool,
 }
 
 impl CloudChoice {
@@ -405,11 +419,14 @@ impl CloudChoice {
                 service.default_model.to_string()
             }
         });
+        let key = resolve_api_key(args, service.id);
+        let key_unreadable = key.is_none() && api_key_unreadable(service.id);
         Self {
             service,
             model,
             custom_url: settings.cloud_custom_url.clone(),
-            key: resolve_api_key(args, service.id),
+            key,
+            key_unreadable,
         }
     }
 
@@ -437,7 +454,7 @@ impl CloudChoice {
             model: self.model.clone(),
             custom_url: self.custom_url.clone(),
             key_set: self.key.is_some(),
-            key_unreadable: api_key_unreadable(self.service.id),
+            key_unreadable: self.key_unreadable,
             ready: self.is_ready(),
         }
     }
@@ -1027,8 +1044,13 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
 
-    let poll_timeout = Duration::from_millis(15);
+    let active_poll_timeout = Duration::from_millis(15);
+    let idle_poll_timeout = Duration::from_millis(120);
     let mut last_dashboard_sync = Instant::now();
+    let mut last_usage_day_check = Instant::now();
+    let mut last_activity_at = Instant::now();
+    let mut dock_needs_sync = true;
+    let mut last_metrics_sig = (0u64, 0u64, 0u64, 0u64);
 
     let mut restart: Option<PathBuf> = None;
     #[cfg(windows)]
@@ -1461,7 +1483,16 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             }
         }
 
+        let poll_timeout = if controller.active_suggestion().is_some()
+            || reload_pending
+            || last_activity_at.elapsed() < Duration::from_secs(2)
+        {
+            active_poll_timeout
+        } else {
+            idle_poll_timeout
+        };
         if let Some(action) = controller.platform_mut().recv_event_timeout(poll_timeout) {
+            last_activity_at = Instant::now();
             if auto_rag_enabled
                 && !controller.is_paused()
                 && !controller
@@ -1558,9 +1589,19 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             ui_dirty = true;
         }
 
-        // On every pass, so activity is counted on the day it happened even around midnight or when
-        // the dashboard could not start.
-        usage.absorb(&metrics, local_day());
+        let metrics_sig = (
+            metrics.suggestions_shown,
+            metrics.accepted_count,
+            metrics.undone_count,
+            metrics.keystrokes_saved,
+        );
+        if metrics_sig != last_metrics_sig
+            || last_usage_day_check.elapsed() >= Duration::from_secs(5)
+        {
+            last_metrics_sig = metrics_sig;
+            last_usage_day_check = Instant::now();
+            usage.absorb(&metrics, local_day());
+        }
         usage.save_if_due();
 
         // Activate newly installed or selected models without a restart.
@@ -1618,7 +1659,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
 
         if let Some(ref mut dock) = dock_window {
+            let mut dock_changed = false;
             for event in dock.events() {
+                dock_changed = true;
                 match event {
                     DockEvent::Moved(place) => user_settings.dock_place = place,
                     DockEvent::Closed => {
@@ -1634,16 +1677,21 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                 }
                 persist_settings(&user_settings);
             }
-            dock.update(build_dock_state(
-                &controller,
-                dock_visible,
-                active_accept_key,
-                &active_model_display,
-            ));
+            if ui_dirty || dock_changed || dock_needs_sync {
+                dock.update(build_dock_state(
+                    &controller,
+                    dock_visible,
+                    active_accept_key,
+                    &active_model_display,
+                ));
+                dock_needs_sync = false;
+            }
         }
 
         if let Some(ref srv) = dashboard_server {
-            if ui_dirty || last_dashboard_sync.elapsed() >= Duration::from_millis(300) {
+            let periodic_refresh = srv.has_recent_client(now_ms, 5_000)
+                && last_dashboard_sync.elapsed() >= Duration::from_millis(300);
+            if ui_dirty || periodic_refresh {
                 srv.update_state(build_dashboard_snapshot(
                     &controller,
                     dock_visible,
@@ -1665,7 +1713,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     usage.flush();
     clear_active_dashboard_url();
     let _ = controller.set_paused(true);
-    if let Err(err) = controller.style().flush() {
+    if let Err(err) = controller.style().flush_if_dirty() {
         warn!(error = %err, "Failed to flush style profile on shutdown");
     }
     tray.shutdown();
@@ -1786,6 +1834,7 @@ mod tests {
             model: "m".into(),
             custom_url: url.into(),
             key: key.map(ToOwned::to_owned),
+            key_unreadable: false,
         };
         assert!(choice(CUSTOM_SERVICE_ID, "http://localhost:11434/v1", None).is_ready());
         assert!(!choice(CUSTOM_SERVICE_ID, "https://ornek.com/v1", None).is_ready());

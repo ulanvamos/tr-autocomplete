@@ -20,7 +20,7 @@ use core_types::{
     SemanticProvider, StyleProfileStore, Suggestion, SuggestionEngine, SuggestionSource,
     LIST_KEYS_OFF, LIST_KEYS_OPEN, LIST_KEYS_READY,
 };
-use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{unbounded, Receiver, Sender};
 use semantic_llm::{
     build_prompt_context, BuiltinProvider, CloudSemanticProvider, KumruSemanticProvider, PowerProbe, SemanticBackend,
     SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
@@ -243,10 +243,9 @@ fn run_generic_semantic_loop(
     res_tx: Sender<SemanticPredictionResult>,
 ) {
     loop {
-        let first = match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+        let first = match cmd_rx.recv() {
             Ok(cmd) => cmd,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(_) => break,
         };
 
         let mut latest_req: Option<GenericSemanticRequest> = None;
@@ -1886,11 +1885,20 @@ where
         self.cancel_pending_semantic_requests();
         self.pending_semantic_pause = false;
 
-        let caret = self
-            .platform
-            .query_caret()
-            .unwrap_or_else(|_| self.last_caret.clone());
-        self.last_caret = caret.clone();
+        // Reuse `last_caret` when valid (already queried on render) to avoid an extra blocking
+        // UIA COM round-trip right on Tab/Accept!
+        let caret = if self.last_caret.rect.is_some()
+            || !self.last_caret.process_name.is_empty()
+        {
+            self.last_caret.clone()
+        } else {
+            let c = self
+                .platform
+                .query_caret()
+                .unwrap_or_else(|_| self.last_caret.clone());
+            self.last_caret = c.clone();
+            c
+        };
 
         match &suggestion {
             Suggestion::AppendSuffix { suffix, .. } => {
@@ -1985,17 +1993,9 @@ where
     }
 
     /// Extracts the exact last `count` extended grapheme clusters from `self.input_state.buffer()`
-    /// using `InputState`'s canonical grapheme-safe `backspace()` implementation.
+    /// without cloning `InputState`.
     fn extract_trailing_graphemes(&self, count: usize) -> String {
-        if count == 0 || self.input_state.buffer().is_empty() {
-            return String::new();
-        }
-        let mut tmp = self.input_state.clone();
-        for _ in 0..count {
-            tmp.backspace();
-        }
-        let prefix_len = tmp.buffer().len();
-        self.input_state.buffer()[prefix_len..].to_string()
+        self.input_state.trailing_graphemes(count).to_string()
     }
 
     fn render_active_suggestion(&mut self, now_ms: u64) -> Result<bool, CoreError> {
