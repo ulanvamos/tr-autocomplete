@@ -369,9 +369,9 @@ impl PlatformAdapter for WinPlatformAdapter {
         &mut self,
         backspaces: usize,
         replacement: &str,
-        is_electron: bool,
+        _is_electron: bool,
     ) -> Result<(), CoreError> {
-        inject::inject_replace(backspaces, replacement, is_electron)
+        inject::inject_replace(backspaces, replacement)
     }
 
     fn is_hwkb_text_prediction_enabled(&self) -> bool {

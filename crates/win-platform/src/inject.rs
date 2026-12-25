@@ -22,9 +22,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 /// third-party synthetic input tools (PowerToys, AutoHotkey, Kanata) fully functional.
 pub const OUR_MAGIC_TAG: usize = 0x5452_4143_4B31_0001;
 
-/// Milliseconds to pace between `VK_BACK` deletions and Unicode replacement in Electron/Chromium
-/// apps so Slate/ProseMirror/Draft.js editors commit the deletes before inserting text.
-pub const ELECTRON_REPLACE_DELAY_MS: u64 = 3;
+/// Pause after every key. Sent all at once, some applications (Windows 11 Notepad) look a character
+/// up only when they get to its key and then find the last one sent, so that "ediyorum" came out as
+/// "mmmmmmmm"; ordinary keys got lost there. 3 ms was still too short. It also gives editors in
+/// Electron and Chromium the time to commit deletions before the text that follows.
+const KEY_GAP: Duration = Duration::from_millis(12);
 
 /// Builds a paired KEYDOWN + KEYUP `SendInput` batch for `backspaces` presses of `VK_BACK`,
 /// all tagged with [`OUR_MAGIC_TAG`].
@@ -100,35 +102,30 @@ fn dispatch_inputs(inputs: &[INPUT]) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Dispatches one batch per keystroke, [`KEY_GAP`] apart.
+fn dispatch_paced(keystrokes: impl Iterator<Item = Vec<INPUT>>) -> Result<(), CoreError> {
+    for inputs in keystrokes {
+        dispatch_inputs(&inputs)?;
+        thread::sleep(KEY_GAP);
+    }
+    Ok(())
+}
+
+/// The keystrokes of `text`, one per character. Both halves of a surrogate pair stay together.
+fn keystrokes(text: &str) -> impl Iterator<Item = Vec<INPUT>> + '_ {
+    text.chars().map(|ch| build_unicode_inputs(ch.encode_utf8(&mut [0; 4])))
+}
+
 /// Injects `text` at the current caret via `KEYEVENTF_UNICODE` UTF-16 pairs tagged with
 /// [`OUR_MAGIC_TAG`].
 pub fn inject_append(text: &str) -> Result<(), CoreError> {
-    if text.is_empty() {
-        return Ok(());
-    }
-    let inputs = build_unicode_inputs(text);
-    dispatch_inputs(&inputs)
+    dispatch_paced(keystrokes(text))
 }
 
-/// Performs a minimal-diff replacement: sends `backspaces` × `VK_BACK`, sleeps 3ms when
-/// `is_electron` is `true`, then sends the UTF-16 `KEYEVENTF_UNICODE` batch for `replacement`.
-pub fn inject_replace(
-    backspaces: usize,
-    replacement: &str,
-    is_electron: bool,
-) -> Result<(), CoreError> {
-    if backspaces > 0 {
-        let bs_inputs = build_backspace_inputs(backspaces);
-        dispatch_inputs(&bs_inputs)?;
-        if is_electron && !replacement.is_empty() {
-            thread::sleep(Duration::from_millis(ELECTRON_REPLACE_DELAY_MS));
-        }
-    }
-    if !replacement.is_empty() {
-        let text_inputs = build_unicode_inputs(replacement);
-        dispatch_inputs(&text_inputs)?;
-    }
-    Ok(())
+/// Performs a minimal-diff replacement: sends `backspaces` × `VK_BACK`, then `replacement`.
+pub fn inject_replace(backspaces: usize, replacement: &str) -> Result<(), CoreError> {
+    dispatch_paced((0..backspaces).map(|_| build_backspace_inputs(1)))?;
+    inject_append(replacement)
 }
 
 /// Checks `HKCU\Software\Microsoft\Input\Settings\EnableHwkbTextPrediction`.
@@ -195,6 +192,12 @@ mod tests {
             assert_eq!(up.dwFlags, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP);
             assert_eq!(up.dwExtraInfo, OUR_MAGIC_TAG);
         }
+    }
+
+    #[test]
+    fn text_goes_out_one_character_at_a_time() {
+        let sizes: Vec<usize> = keystrokes("aş😀").map(|k| k.len()).collect();
+        assert_eq!(sizes, [2, 2, 4]);
     }
 
     #[test]
