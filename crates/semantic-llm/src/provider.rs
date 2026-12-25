@@ -168,6 +168,31 @@ impl SentenceNote {
     }
 }
 
+/// Finds the note that fits a sentence, ready to be put before it.
+pub type NoteSearch = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Where notes come from: the memory model, or the search of the built-in model without it.
+#[derive(Default)]
+struct NoteSources {
+    engine: Option<Arc<TurkishRagEngine>>,
+    built_in: Option<NoteSearch>,
+}
+
+impl NoteSources {
+    fn find(&self, prompt: &str, sentence: &str) -> Option<String> {
+        match (&self.engine, &self.built_in) {
+            (Some(engine), None) => engine.retrieve_context(prompt, 1, 260),
+            (Some(engine), _) if engine.status().healthy => engine.retrieve_context(prompt, 1, 260),
+            (_, Some(search)) => search(sentence),
+            (None, None) => None,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.engine.is_none() && self.built_in.is_none()
+    }
+}
+
 enum WorkerBackend {
     Managed(Box<LlamaServerProcess>),
     External {
@@ -198,7 +223,7 @@ pub struct KumruSemanticProvider {
     healthy: Arc<AtomicBool>,
     restart_count: Arc<AtomicU32>,
     shortlist_cache: Arc<Mutex<CachedShortlist>>,
-    rag_engine: Arc<Mutex<Option<Arc<TurkishRagEngine>>>>,
+    notes: Arc<Mutex<NoteSources>>,
     cmd_tx: Sender<WorkerCommand>,
     res_rx: Receiver<SemanticPredictionResult>,
     worker_handle: Mutex<Option<JoinHandle<()>>>,
@@ -265,7 +290,7 @@ impl KumruSemanticProvider {
         let healthy = Arc::new(AtomicBool::new(false));
         let restart_count = Arc::new(AtomicU32::new(0));
         let shortlist_cache = Arc::new(Mutex::new(CachedShortlist::default()));
-        let rag_engine: Arc<Mutex<Option<Arc<TurkishRagEngine>>>> = Arc::new(Mutex::new(None));
+        let notes: Arc<Mutex<NoteSources>> = Arc::default();
 
         let worker_cfg = config.clone();
         let worker_mode = Arc::clone(&mode);
@@ -275,7 +300,7 @@ impl KumruSemanticProvider {
         let worker_healthy = Arc::clone(&healthy);
         let worker_restarts = Arc::clone(&restart_count);
         let worker_cache = Arc::clone(&shortlist_cache);
-        let worker_rag = Arc::clone(&rag_engine);
+        let worker_notes = Arc::clone(&notes);
 
         let handle = thread::Builder::new()
             .name("tr-autocomplete-kumru-worker".to_string())
@@ -290,7 +315,7 @@ impl KumruSemanticProvider {
                     worker_healthy,
                     worker_restarts,
                     worker_cache,
-                    worker_rag,
+                    worker_notes,
                     cmd_rx,
                     res_tx,
                 );
@@ -309,7 +334,7 @@ impl KumruSemanticProvider {
             healthy,
             restart_count,
             shortlist_cache,
-            rag_engine,
+            notes,
             cmd_tx,
             res_rx,
             worker_handle: Mutex::new(Some(handle)),
@@ -319,8 +344,15 @@ impl KumruSemanticProvider {
     /// Attaches a [`TurkishRagEngine`] (`Bilge-embedding-1B`) so matching personal note snippets
     /// are prepended to Kumru's prompt context automatically on the worker thread.
     pub fn set_rag_engine(&self, rag: Arc<TurkishRagEngine>) {
-        if let Ok(mut guard) = self.rag_engine.lock() {
-            *guard = Some(rag);
+        if let Ok(mut notes) = self.notes.lock() {
+            notes.engine = Some(rag);
+        }
+    }
+
+    /// Search to use while there is no memory model or it is not ready.
+    pub fn set_note_search(&self, search: NoteSearch) {
+        if let Ok(mut notes) = self.notes.lock() {
+            notes.built_in = Some(search);
         }
     }
 
@@ -545,7 +577,7 @@ impl KumruSemanticProvider {
         let effective_timeout = self
             .config
             .effective_timeout(self.power_probe.is_on_ac_power());
-        let rag_budget = if self.rag_engine.lock().is_ok_and(|g| g.is_some()) {
+        let rag_budget = if self.notes.lock().is_ok_and(|n| !n.is_empty()) {
             Duration::from_millis(crate::embedding::DEFAULT_RAG_QUERY_TIMEOUT_MS)
         } else {
             Duration::ZERO
@@ -599,7 +631,7 @@ fn run_worker_loop(
     healthy: Arc<AtomicBool>,
     restart_count: Arc<AtomicU32>,
     shortlist_cache: Arc<Mutex<CachedShortlist>>,
-    rag_engine: Arc<Mutex<Option<Arc<TurkishRagEngine>>>>,
+    notes: Arc<Mutex<NoteSources>>,
     cmd_rx: Receiver<WorkerCommand>,
     res_tx: Sender<SemanticPredictionResult>,
 ) {
@@ -721,9 +753,13 @@ fn run_worker_loop(
             continue;
         }
 
-        let prefix = note.for_prompt(&req.context.prompt, |_| {
-            let rag = rag_engine.lock().ok().and_then(|g| g.as_ref().cloned())?;
-            rag.retrieve_context(&req.context.prompt, 1, 260)
+        let prefix = note.for_prompt(&req.context.prompt, |sentence| {
+            // Copied out, so that attaching another source never waits for a search.
+            let sources = {
+                let now = notes.lock().ok()?;
+                NoteSources { engine: now.engine.clone(), built_in: now.built_in.clone() }
+            };
+            sources.find(&req.context.prompt, sentence)
         });
         let enriched_prompt = format!("{prefix}{}", req.context.prompt);
         let next_word = req.context.current_word.is_empty();

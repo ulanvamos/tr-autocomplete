@@ -47,7 +47,7 @@ pub use power::{
     query_os_ac_power, PowerOverride, PowerProbe, SemanticMode, SystemPowerProbe,
 };
 pub use provider::{
-    KumruConfig, KumruSemanticProvider, SemanticPredictionResult, DEFAULT_BATTERY_HARD_TIMEOUT_MS,
+    KumruConfig, KumruSemanticProvider, NoteSearch, SemanticPredictionResult, DEFAULT_BATTERY_HARD_TIMEOUT_MS,
     DEFAULT_HARD_TIMEOUT_MS, DEFAULT_N_PREDICT, DEFAULT_N_PROBS, GPU_N_PREDICT,
 };
 pub use server::{

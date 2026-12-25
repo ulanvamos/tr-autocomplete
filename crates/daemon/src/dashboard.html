@@ -225,6 +225,7 @@
     .choice.on { box-shadow: inset 0 0 0 2.5px var(--ink); }
     .choice h2 { font-size: 34px; letter-spacing: -1px; }
     .choice p { font-size: 17px; }
+    #btn-add-memory { align-self: flex-start; }
     .choice .license { color: var(--soft); font-size: 14px; }
     .choice-end { display: flex; align-items: center; min-height: 44px; margin-top: auto; padding-top: 8px; }
     .choice .tag, .choice.on .btn-primary { display: none; }
@@ -497,6 +498,7 @@
             <p id="strong-text">Bilgisayarına bakılıyor…</p>
             <p class="license" id="strong-name"></p>
             <div class="choice-end"><button class="btn-primary" id="btn-choice-strong"></button><span class="tag m">Çalışıyor</span></div>
+            <button class="btn-secondary sm" id="btn-add-memory" style="display:none;"></button>
           </div>
         </div>
         <p id="simple-note" class="soft"></p>
@@ -530,7 +532,7 @@
       <div class="models-top">
         <div>
           <h2>Hafıza modeli</h2>
-          <p class="soft">İsteğe bağlı, ayrıca iner. Hafıza bölümündeki notların ve cümlelerin arasından yazdığınla ilgili olanı bulur, öneriler ona göre gelir. <span id="rag-status"></span></p>
+          <p class="soft">Hafıza bölümündeki notların ve cümlelerin arasından yazdığınla ilgili olanı bulur, başka kelimelerle yazsan da. Kurulu değilse yalnızca aynı kelimeler geçince bulunur. <span id="rag-status"></span></p>
           <p id="custom-rag-bar" style="display:none;">Kendi dosyan: <strong id="custom-rag-name"></strong> <span class="custom-rag-badge tag">Çalışıyor</span></p>
         </div>
         <button id="btn-browse-rag" class="btn-secondary sm" title="Bilgisayarından bir embedding .gguf dosyası seç">Dosyadan seç</button>
@@ -627,7 +629,7 @@
         <p>Parola alanlarında, kod editörlerinde ve terminalde kendini kapatır. Kimlik, IBAN, kart ve doğrulama kodu kaydetmez.</p>
         <p>Yalnızca kendi API anahtarını kullanırsan, tamamlanan cümle seçtiğin servise gönderilir.</p>
         <p><button id="btn-open-legal" class="btn-secondary sm">KVKK ve koşulların tamamı</button></p>
-        <p class="small">TR Flow: PolyForm Noncommercial 1.0.0 (ticari olmayan kullanım), © 2026 Abdullah Kasım Özkan. Kumru: Apache-2.0. llama.cpp: MIT. Hafif motorun modeli FineWeb-2 (ODC-BY 1.0) ve OPUS-100 metinleriyle eğitildi. Ulanvamos-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong>: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir. <span id="app-version"></span></p>
+        <p class="small">TR Flow: PolyForm Noncommercial 1.0.0 (ticari olmayan kullanım), © 2026 Abdullah Kasım Özkan. Kumru: Apache-2.0. llama.cpp: MIT. Hafif motorun modeli FineWeb-2 (ODC-BY 1.0) ve OPUS-100 metinleriyle eğitildi. TRFlow-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong>: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir. <span id="app-version"></span></p>
       </div>
       <div>
         <div class="row"><div><b>Ne kaydettiğini gör</b><p>Notların, hatırlanan cümleler, öğrenilen kelimeler ve kısayolların.</p></div><button id="btn-see-memory" class="btn-primary sm">Göster</button></div>
@@ -687,7 +689,7 @@
         </div>
         <div>
           <h3>4. Model Lisansları ve Atıflar</h3>
-          TR Flow uygulama kodu PolyForm Noncommercial 1.0.0 (© 2026 Abdullah Kasım Özkan), Kumru-2B taban modeli Apache-2.0 lisanslıdır. Ulanvamos-Bilge türev modelleri <strong>Bilge ile geliştirilmiştir</strong> (Built with Bilge):
+          TR Flow uygulama kodu PolyForm Noncommercial 1.0.0 (© 2026 Abdullah Kasım Özkan), Kumru-2B taban modeli Apache-2.0 lisanslıdır. TRFlow-Bilge türev modelleri <strong>Bilge ile geliştirilmiştir</strong> (Built with Bilge):
           <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.
         </div>
       </div>
@@ -841,7 +843,7 @@
 
     function fmtSize(mb) {
       if (!mb || mb <= 0) return "0 MB";
-      return mb >= 1024 ? (mb / 1024).toFixed(2).replace(".", ",") + " GB" : mb + " MB";
+      return mb >= 1024 ? (mb / 1024).toFixed(2).replace(".", ",") + " GB" : Math.round(mb) + " MB";
     }
 
     function switchTab(tab) {
@@ -1258,9 +1260,12 @@
 
       const text = document.getElementById("strong-text");
       const btn = document.getElementById("btn-choice-strong");
-      const size = model ? fmtSize(model.expected_mb) : "";
+      const card = hwReport && (hwReport.cards || []).find((c) => c.recommended);
+      const memory = own || model ? memoryModel(card) : null;
+      const mb = missing(model, memory).reduce((sum, m) => sum + m.expected_mb, 0);
+      const size = fmtSize(mb || (model ? model.expected_mb : 0));
       setTextIfChanged(text, own ? "Kendi seçtiğin model. Pildeyken yerine hafif olan çalışır."
-        : model ? "Biraz daha iyi tahmin eder. Diskte " + size + " yer kaplar ve bilgisayarı daha çok yorar. Pildeyken yerine hafif olan çalışır."
+        : model ? "Biraz daha iyi tahmin eder" + (memory ? " ve başka kelimelerle anlatsan da notlarını bulur" : "") + ". Bilgisayarı daha çok yorar, pildeyken yerine hafif olan çalışır. " + sizeParts(model, memory)
         : hwReport ? "Bu bilgisayar için önermiyorum: burada hafif olan daha iyi sonuç verir."
         : "Bilgisayarına bakılıyor…");
       setTextIfChanged(document.getElementById("strong-name"), own ? modelsSnap.active_llm_file || modelsSnap.pending_llm_file || ""
@@ -1270,6 +1275,13 @@
       setTextIfChanged(btn, busy || (!ready ? "Kur (" + size + " iner)" : !modelsSnap.llama_server_present ? "Eksik parçayı indir" : "Bunu kullan"));
       btn.disabled = !!busy;
       setDisplayIfChanged(btn, (own || model) ? "" : "none");
+      // A larger model installed before, without the memory model.
+      const memoryBtn = document.getElementById("btn-add-memory");
+      const memoryLoading = modelsSnap.models.find((m) => m.role === "rag" && m.downloading);
+      setDisplayIfChanged(memoryBtn, ready && (memory || memoryLoading) ? "" : "none");
+      memoryBtn.disabled = !!memoryLoading;
+      setTextIfChanged(memoryBtn, memoryLoading ? "Hafıza modeli iniyor, %" + Math.floor(memoryLoading.progress_pct)
+        : memory ? "Hafıza modelini ekle (" + fmtSize(memory.expected_mb) + " iner)" : "");
       setTextIfChanged(document.getElementById("simple-note"), cloud ? "Şu an önerileri kendi API’n üretiyor. Buradan birini seçersen ona geçilir."
         : (model && model.error) || (ready && rt.error) || "");
     }
@@ -1278,7 +1290,7 @@
       const model = modelsSnap.custom_llm_path ? null : strongModel();
       try {
         if (model && !model.installed && !model.active) {
-          await putToUse(model);
+          await putToUse(model, memoryModel((hwReport && hwReport.cards || []).find((c) => c.recommended)));
           toast("İniyor, bitince kendiliğinden devreye girer. Yazmaya devam edebilirsin.");
         } else if (!modelsSnap.llama_server_present) {
           document.getElementById("btn-install-runtime").click();
@@ -1293,6 +1305,18 @@
     }
 
     document.getElementById("btn-choice-strong").addEventListener("click", useStrong);
+    document.getElementById("btn-add-memory").addEventListener("click", async () => {
+      const memory = memoryModel((hwReport && hwReport.cards || []).find((c) => c.recommended));
+      if (!memory) return;
+      try {
+        await postJson("/api/models/download", { id: memory.id });
+        await postJson("/api/models/select", { id: memory.id });
+        toast("Hafıza modeli iniyor, bitince kendiliğinden devreye girer.");
+      } catch (err) {
+        toast("Olmadı: " + errorText(err));
+      }
+      refreshModels();
+    });
     document.getElementById("btn-choice-light").addEventListener("click", () => patchSettings({ semantic_mode: "off" }, "Hafif motor seçildi"));
     document.querySelectorAll("#models-view button").forEach((b) => b.addEventListener("click", () => showModelsView(b.dataset.view)));
 
@@ -1347,10 +1371,10 @@
       ];
       ribbon.textContent = facts.join(", ");
 
-      // Only the model itself, as in the simple view and the list below; the memory model is its own choice.
+      // The same sum as in the simple view.
       const download = (card) => {
-        const model = findModelById(card.llm_id);
-        return model && !model.installed && !model.active ? fmtSize(model.expected_mb) : "";
+        const mb = missing(findModelById(card.llm_id), memoryModel(card)).reduce((sum, m) => sum + m.expected_mb, 0);
+        return mb ? fmtSize(mb) : "";
       };
       const family = (card) => {
         const model = findModelById(card.llm_id);
@@ -1367,7 +1391,7 @@
       const rest = cards.filter((c, i) => c !== best && c.llm_id !== best.llm_id && cards.findIndex((o) => o.llm_id === c.llm_id) === i);
       if (!best) return;
       document.getElementById("hw-best-title").innerHTML = 'Sana <span class="m go">' + escapeHtml(name(best)) + "</span> uygun";
-      document.getElementById("hw-best-text").textContent = note(best).replace("İyi bir ekran kartı ister.", "Ekran kartın bunun için yeterli.") + " İnerken yazmaya devam edebilirsin.";
+      document.getElementById("hw-best-text").textContent = note(best).replace("İyi bir ekran kartı ister.", "Ekran kartın bunun için yeterli.") + " " + sizeParts(findModelById(best.llm_id), memoryModel(best)) + "İnerken yazmaya devam edebilirsin.";
       const bestBtn = document.getElementById("btn-hw-best");
       bestBtn.textContent = download(best) ? "Kur (" + download(best) + " iner)" : "Bunu kullan";
       bestBtn.onclick = () => applyChoice(best, name(best));
@@ -1396,18 +1420,36 @@
     });
 
     /** Puts a model to use; if it is not on the disk yet, once it has been downloaded. */
-    async function putToUse(model) {
-      if (!model.installed && !model.active) await postJson("/api/models/download", { id: model.id });
+    async function putToUse(model, memory) {
+      for (const m of missing(model, memory)) await postJson("/api/models/download", { id: m.id });
+      if (memory) await postJson("/api/models/select", { id: memory.id });
       if (!model.active) await postJson("/api/models/select", { id: model.id });
       await patchSettings({ semantic_mode: "auto" });
+    }
+
+    const onDisk = (m) => m.installed || m.active;
+    const missing = (...models) => models.filter((m) => m && !onDisk(m));
+
+    /** The memory model to install with a larger model: none if there is one already, or if the
+        computer has no room for it. Without it notes are found only by the words they share. */
+    function memoryModel(card) {
+      const rags = modelsSnap.models.filter((m) => m.role === "rag");
+      if (modelsSnap.custom_rag_path || rags.some((m) => onDisk(m))) return null;
+      return rags.find((m) => m.id === (card || {}).rag_id) || null;
+    }
+
+    function sizeParts(model, memory) {
+      return memory && missing(model).length
+        ? "Model " + fmtSize(model.expected_mb) + ", notlarını bulan hafıza modeli " + fmtSize(memory.expected_mb) + ". " : "";
     }
 
     async function applyChoice(card, name) {
       clearHwBundleError();
       const model = findModelById(card.llm_id);
-      const loading = !!model && !model.installed && !model.active;
+      const memory = model && memoryModel(card);
+      const loading = missing(model, memory).length > 0;
       try {
-        await (model ? putToUse(model) : patchSettings({ semantic_mode: "off" }));
+        await (model ? putToUse(model, memory) : patchSettings({ semantic_mode: "off" }));
         hideSuggestion();
         toast(loading ? name + " iniyor, bitince kendiliğinden devreye girer" : name + " seçildi");
       } catch (err) {

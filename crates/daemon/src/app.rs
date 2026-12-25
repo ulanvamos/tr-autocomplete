@@ -842,8 +842,16 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
     share_notes(&notes_store);
-    if let (Some(kumru), Some(rag)) = (controller.kumru_provider(), rag_engine.as_ref()) {
-        kumru.set_rag_engine(Arc::clone(rag));
+    let attach_notes = |provider: &KumruSemanticProvider, rag: &Option<Arc<TurkishRagEngine>>| {
+        if let Some(model) = builtin.as_ref().filter(|_| !args.no_rag) {
+            provider.set_note_search(model.note_search());
+        }
+        if let Some(rag) = rag {
+            provider.set_rag_engine(Arc::clone(rag));
+        }
+    };
+    if let Some(kumru) = controller.kumru_provider() {
+        attach_notes(kumru, &rag_engine);
     }
 
     let model_manager = Arc::new(ModelManager::new(
@@ -1247,9 +1255,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                                 &resolved_llm_model,
                                                 mode,
                                             );
-                                            if let Some(ref rag) = rag_engine {
-                                                provider.set_rag_engine(Arc::clone(rag));
-                                            }
+                                            attach_notes(&provider, &rag_engine);
                                             controller = controller.with_kumru_provider(provider);
                                             active_model_display =
                                                 friendly_model_label(&resolved_llm_model);
@@ -1611,9 +1617,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         &resolved_llm_model,
                         provider_mode,
                     );
-                    if let Some(ref rag) = rag_engine {
-                        provider.set_rag_engine(Arc::clone(rag));
-                    }
+                    attach_notes(&provider, &rag_engine);
                     controller = controller.with_kumru_provider(provider);
                     if local_ready {
                         active_model_display = friendly_model_label(&resolved_llm_model);

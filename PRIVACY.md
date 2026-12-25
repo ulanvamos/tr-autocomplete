@@ -26,4 +26,4 @@ Tamamlama varsayılan olarak çevrimdışı çalışır. Ağ erişimi yalnızca 
 ## 4. Model Lisansları ve Atıflar
 
 - **Kumru-2B Tabanı:** Apache-2.0 (`vngrs/Kumru-2B-Base`).
-- **Ulanvamos-Bilge Türev Modelleri:** **Bilge ile geliştirilmiştir / Built with Bilge** — [TÜBİTAK Bilge Topluluk Lisansı (`bilge-community-1.0`)](https://bilge.gov.tr/license). Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.
+- **TRFlow-Bilge Türev Modelleri:** **Bilge ile geliştirilmiştir / Built with Bilge** — [TÜBİTAK Bilge Topluluk Lisansı (`bilge-community-1.0`)](https://bilge.gov.tr/license). Resmi bir TÜBİTAK veya TÜBİTAK BİLGEM ürünü değildir.

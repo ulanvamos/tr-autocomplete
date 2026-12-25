@@ -26,19 +26,19 @@ use crate::server::{allocate_free_local_port, CREATE_NO_WINDOW_FLAG, DEFAULT_LLA
 /// Default legacy fallback path to a local Bilge GGUF model.
 pub const DEFAULT_EMBEDDING_MODEL_PATH: &str = "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf";
 
-/// Preferred path to the pruned & distilled 13-layer `Ulanvamos-Bilge-Mini-13L-RAG` (`Q4_K_M`, 720 MB).
+/// Preferred path to the pruned & distilled 13-layer `TRFlow-Bilge-Mini-13L-RAG` (`Q4_K_M`, 720 MB).
 pub const DEFAULT_BILGE_MINI_13L_Q4_MODEL_PATH: &str =
     "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf";
 
-/// Ultra-compact path to `Ulanvamos-Bilge-Mini-13L-RAG` (`Q3_K_M`, 626 MB).
+/// Ultra-compact path to `TRFlow-Bilge-Mini-13L-RAG` (`Q3_K_M`, 626 MB).
 pub const DEFAULT_BILGE_MINI_13L_Q3_MODEL_PATH: &str =
     "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf";
 
-/// Preferred path to the 16-layer `Ulanvamos-Bilge-1B-RAG` (`Q4_K_M`, 793 MB, native `bilge` pre-tokenizer).
+/// Preferred path to the 16-layer `TRFlow-Bilge-1B-RAG` (`Q4_K_M`, 793 MB, native `bilge` pre-tokenizer).
 pub const DEFAULT_BILGE_MINI_Q4_MODEL_PATH: &str =
     "./artifacts/llm/ulanvamos-bilge-1b-rag-Q4_K_M.gguf";
 
-/// Compact path to 16-layer `Ulanvamos-Bilge-1B-RAG` (`Q3_K_M`, 682 MB).
+/// Compact path to 16-layer `TRFlow-Bilge-1B-RAG` (`Q3_K_M`, 682 MB).
 pub const DEFAULT_BILGE_MINI_IQ4_MODEL_PATH: &str =
     "./artifacts/llm/ulanvamos-bilge-1b-rag-Q3_K_M.gguf";
 
@@ -525,8 +525,8 @@ impl TurkishRagEngine {
             .and_then(|s| s.to_str())
             .filter(|s| s.to_ascii_lowercase().contains("mini"))
             .map_or_else(
-                || "Ulanvamos-Bilge-1B-RAG".to_string(),
-                |_| "Ulanvamos-Bilge-Mini-13L-RAG".to_string(),
+                || "TRFlow-Bilge-1B-RAG".to_string(),
+                |_| "TRFlow-Bilge-Mini-13L-RAG".to_string(),
             );
         let inner = Arc::new(Mutex::new(RagStoreInner {
             docs: initial_docs.clone(),
