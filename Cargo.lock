@@ -88,7 +88,7 @@ checksum = "c3e64b0cc0439b12df2fa678eae89a1c56a529fd067a9115f7827f1fffd22b32"
 
 [[package]]
 name = "core-types"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "corpus-builder"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "core-types",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "daemon"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "core-types",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "model-format"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "core-types",
  "fst",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "nlp-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "core-types",
  "fst",
@@ -325,7 +325,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "overlay-ui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "core-types",
  "crossbeam-channel",
@@ -420,7 +420,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "replay_eval"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "core-types",
@@ -452,7 +452,7 @@ dependencies = [
 
 [[package]]
 name = "semantic-llm"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "core-types",
@@ -546,7 +546,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "style-profile"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "bincode",
  "core-types",
@@ -738,7 +738,7 @@ checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "win-platform"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "core-types",
  "crossbeam-channel",

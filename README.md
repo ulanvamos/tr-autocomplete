@@ -1,9 +1,9 @@
 # TR Flow
 
 <p align="center">
-  <img src="./docs/demo.gif" width="720" alt="Chrome'da yazarken TR Flow kelimeleri hayalet metin olarak tamamlıyor; Sağ Ok ile kabul ediliyor" />
+  <img src="./docs/demo.gif" width="720" alt="TR Flow penceresinde yazılırken kelimeler soluk olarak tamamlanıyor, sağ okla kabul edilen kısım fosforlu kalemle boyanıyor; ardından Ayarlar, Modeller, Hafıza ve Gizlilik bölümleri geziliyor" />
   <br />
-  <em>Chrome'da gerçek ekran kaydı, yalnızca Tier-1: 53 karakterlik cümle 24 tuşla yazılıyor.</em>
+  <em>Uygulama penceresinden kayıt (örnek verilerle). Aynı öneriler tarayıcıda, e-postada ve masaüstü uygulamalarında yazarken de çıkar.</em>
 </p>
 
 Windows 10/11 için **%100 saf Rust**, tamamen cihaz içi çalışan sistem geneli Türkçe otomatik tamamlama uygulaması.
@@ -25,7 +25,7 @@ Klavye & Odak (WH_KEYBOARD_LL + UIA Fail-Closed Parola/Uygulama Kapısı)
   │
   ├──▶ Katman 2 · Yerel Türkçe LLM (llama-server, prizde otomatik / pilde kapalı)
   │      Ulanvamos-Bilge-5B WSP · Kumru-2B WSP · Kumru-Mini-15L WSP
-  │      (İsteğe bağlı Gemini API desteği)
+  │      (İsteğe bağlı: kendi API anahtarın)
   │
   └──▶ Katman 3 · Kişisel Hafıza & Auto-RAG
          Ulanvamos-Bilge-Mini-13L RAG / Ulanvamos-Bilge-1B RAG
@@ -58,7 +58,7 @@ Direct2D / DirectWrite Arayüzü
 
 ## Modeller (Hugging Face)
 
-Tüm quantization sürümleri uygulama içindeki **Modeller** (LLM) ve **Hafıza & RAG** (Embedding) sekmelerinden tek tıkla indirilebilir; ilk açılışta isteğe bağlı **Sistemimi Tara** özelliği donanımınıza (GPU/VRAM, RAM, CPU) göre 3 hazır paket önerir.
+Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek tıkla indirilebilir (önce önerilen boyutlar görünür, diğerleri "Diğer boyutları göster" ile açılır); ilk açılışta isteğe bağlı **Bilgisayarımı tara** özelliği donanımınıza (GPU/VRAM, RAM, CPU) göre 3 hazır paket önerir.
 
 | Rol | Model | Repo | Quantizationlar |
 | :--- | :--- | :--- | :--- |
@@ -102,7 +102,9 @@ Kendi sisteminizde ölçmek için: `cargo run --release -p semantic-llm --bin ku
 [Releases](https://github.com/ulanvamos/tr-autocomplete/releases/latest) sayfasından `TRFlow-v<sürüm>-win64.zip` paketini indirip açın ve `TRFlow.exe` dosyasına çift tıklayın (konsol penceresi açılmaz).
 
 - Model listesi [catalog/models.json](./catalog/models.json) üzerinden otomatik güncellenir; yeni model/quantization eklendiğinde `.exe` yeniden derlenmez.
-- Kendi bilgisayarınızdaki herhangi bir `.gguf` modelini (LLM veya RAG) uygulama içindeki **Yerel .gguf Seç…** düğmesiyle doğrudan seçebilirsiniz.
+- Kendi bilgisayarınızdaki herhangi bir `.gguf` modelini (LLM veya RAG) Modeller bölümündeki **Dosyadan seç** düğmesiyle doğrudan seçebilirsiniz.
+- Yerel model yerine kendi API anahtarınızı kullanabilirsiniz (**Ayarlar → Kendi API'm**): Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok ve Ollama, LM Studio gibi OpenAI uyumlu her adres. Anahtar şifreli saklanır; tamamlanan cümle seçtiğiniz servise gönderilir.
+- **Hafıza** bölümünde TR Flow'un kaydettiği her şeyi (notlar, hatırlanan cümleler, öğrenilen kelimeler) okuyabilirsiniz; not ve cümleler tek tek silinebilir.
 - Yerel AI motoru (`llama-server`) ilk model seçildiğinde **otomatik kurulur**: ekran kartı varsa Vulkan (~37 MB), yoksa CPU sürümü (~24 MB). llama.cpp'nin resmî GitHub sürümünden indirilir, SHA-256 ile doğrulanır ve uygulama yeniden başlatılmadan devreye girer.
 - NVIDIA kartlarda biraz daha düşük gecikme için CUDA derlemesini `./artifacts/llm/llama/` klasörüne kendiniz de koyabilirsiniz; klasörde `llama-server.exe` varsa otomatik kurulum yapılmaz.
 
@@ -118,7 +120,7 @@ cargo build --release -p daemon
 powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -SkipBuild
 ```
 
-- **Geliştirici / CLI:** `.\target\release\daemon.exe --open-dashboard` (`--semantic off|auto|on|gemini`, `--llm-preset bilge-mini|mini-15l`).
+- **Geliştirici / CLI:** `.\target\release\daemon.exe --open-dashboard` (`--semantic off|auto|on|gemini`; `gemini`, ayarlarda seçilen API servisini kullanır, `--llm-preset bilge-mini|mini-15l`).
 - **Testler:** `cargo clippy --workspace --all-targets -- -D warnings` ve `cargo test --workspace`.
 
 ---
