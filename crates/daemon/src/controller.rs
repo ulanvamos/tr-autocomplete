@@ -1123,8 +1123,9 @@ where
                         .map(|m| m.is_chromium_or_electron)
                         .unwrap_or(self.last_caret.is_chromium_or_electron);
 
+                    let done = usize::from(self.platform.undo_key_deletes());
                     let typed = self.platform.inject_replace(
-                        edit.undo_backspaces(),
+                        edit.undo_backspaces().saturating_sub(done),
                         edit.restore_text(),
                         is_electron,
                     );
@@ -2165,6 +2166,7 @@ mod tests {
         caret: CaretContext,
         injections: Vec<InjectionCall>,
         cut_short: bool,
+        undo_key_deletes: bool,
         hwkb_enabled: bool,
     }
 
@@ -2198,6 +2200,7 @@ mod tests {
                 },
                 injections: Vec::new(),
                 cut_short: false,
+                undo_key_deletes: false,
                 hwkb_enabled: false,
             }
         }
@@ -2236,6 +2239,10 @@ mod tests {
                 is_electron,
             });
             Ok(())
+        }
+
+        fn undo_key_deletes(&self) -> bool {
+            self.undo_key_deletes
         }
 
         fn is_hwkb_text_prediction_enabled(&self) -> bool {
@@ -2902,6 +2909,18 @@ mod tests {
             assert_eq!(ctrl.input_state().buffer(), "teşekkür");
             assert!(ctrl.active_suggestion().is_none());
         }
+    }
+
+    #[test]
+    fn undo_leaves_out_what_the_key_itself_has_deleted() {
+        let mut ctrl = make_controller();
+        ctrl.platform_mut().undo_key_deletes = true;
+        type_text(&mut ctrl, "merh", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 350 }).unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "merh");
+        let last = ctrl.platform().injections.last();
+        assert!(matches!(last, Some(InjectionCall::Replace { backspaces: 2, .. })), "{last:?}");
     }
 
     #[test]

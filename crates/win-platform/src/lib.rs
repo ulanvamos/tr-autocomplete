@@ -383,6 +383,11 @@ impl PlatformAdapter for WinPlatformAdapter {
         inject::inject_replace(backspaces, replacement, || self.hook_thread.modifiers())
     }
 
+    /// The keyboard hook lets Backspace pass to the application.
+    fn undo_key_deletes(&self) -> bool {
+        true
+    }
+
     fn is_hwkb_text_prediction_enabled(&self) -> bool {
         inject::is_hwkb_text_prediction_enabled()
     }
