@@ -127,6 +127,26 @@ struct CliArgs {
     #[arg(long)]
     personal: Option<PathBuf>,
 
+    /// Optional TSV file (`<domain>\t<sentence>`) used to prefill Tier-1.5 word memory before `--heldout`.
+    #[arg(long)]
+    prefill_memory: Option<PathBuf>,
+
+    /// Number of full passes over `--prefill-memory` (each pass advances the session counter; default 3).
+    #[arg(long, default_value_t = 3)]
+    prefill_rounds: usize,
+
+    /// Split `--prefill-memory` chronologically into this many distinct sessions per pass (default 1).
+    #[arg(long, default_value_t = 1)]
+    prefill_sessions: usize,
+
+    /// Optional path to save the prefilled Tier-1.5 word memory binary (for reuse via `--load-memory`).
+    #[arg(long)]
+    save_memory: Option<PathBuf>,
+
+    /// Optional path to load a prefilled Tier-1.5 word memory binary and freeze learning during `--heldout`.
+    #[arg(long)]
+    load_memory: Option<PathBuf>,
+
     /// Skip the default 4 built-in scenarios (useful when running only `--personal` or `--heldout`).
     #[arg(long, default_value_t = false)]
     skip_default_scenarios: bool,
@@ -316,10 +336,43 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
         all_passed = all_passed && personal_passed;
     }
 
-    if let Some(heldout_dir) = &args.heldout {
-        // Reset memory so heldout starts completely clean and learns strictly as it goes.
+    if let Some(prefill_path) = &args.prefill_memory {
         if let Some(SemanticBackend::Builtin(b)) = options.llm.as_deref() {
-            b.reset_memory();
+            prefill_builtin_memory(
+                b,
+                prefill_path,
+                args.prefill_rounds.max(1),
+                args.prefill_sessions.max(1),
+                args.save_memory.as_deref(),
+            )?;
+            if args.heldout.is_none() && args.personal.is_none() {
+                return Ok(all_passed);
+            }
+        }
+    }
+
+    if let Some(heldout_dir) = &args.heldout {
+        // Reset memory unless a prefilled memory was explicitly loaded or just built.
+        if let Some(SemanticBackend::Builtin(b)) = options.llm.as_deref() {
+            if let Some(load_path) = &args.load_memory {
+                let bytes = std::fs::read(load_path).map_err(|e| {
+                    format!("Failed to read memory file '{}': {e}", load_path.display())
+                })?;
+                b.load_memory_bytes(&bytes)?;
+                b.set_learning_enabled(false);
+                let snap = b.memory_snapshot();
+                println!(
+                    "Loaded Tier-1.5 memory ({}): promoted={} contexts={} oov={} (learning frozen)",
+                    load_path.display(),
+                    snap.promoted_count,
+                    snap.total_contexts,
+                    snap.oov_count
+                );
+            } else if args.prefill_memory.is_some() {
+                b.set_learning_enabled(false);
+            } else {
+                b.reset_memory();
+            }
         }
         let heldout_scenarios = load_heldout_scenarios(heldout_dir, args.heldout_limit)?;
         let mut heldout_results = Vec::with_capacity(heldout_scenarios.len());
@@ -523,6 +576,89 @@ fn run_personal_eval(
         pct(o.blended_next_word.top3, o.blended_next_word.answers),
     );
     Ok(report.all_scenarios_passed)
+}
+
+/// Prefills `BuiltinProvider`'s Tier-1.5 word memory from a `<domain>\t<sentence>` TSV file,
+/// optionally saving the binary snapshot for reproducible filled-memory evaluations.
+fn prefill_builtin_memory(
+    builtin: &BuiltinProvider,
+    path: &std::path::Path,
+    rounds: usize,
+    sessions_per_round: usize,
+    save_path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use core_types::{AppCategory, InputState};
+    use semantic_llm::{build_prompt_context, DEFAULT_PROMPT_WINDOW_WORDS};
+
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read prefill file '{}': {e}", path.display()))?;
+    let rows: Vec<(AppCategory, &str)> = raw
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let (dom, sent) = trimmed.split_once('\t')?;
+            let app = match dom {
+                "chat" => AppCategory::Chat,
+                "email" => AppCategory::Email,
+                "docs" => AppCategory::Docs,
+                "tech" => AppCategory::Tech,
+                _ => AppCategory::General,
+            };
+            Some((app, sent))
+        })
+        .collect();
+
+    builtin.reset_memory();
+    builtin.set_learning_enabled(true);
+    let chunk_size = (rows.len() / sessions_per_round.max(1)).max(1);
+
+    for round in 0..rounds {
+        for (idx, &(app, sentence)) in rows.iter().enumerate() {
+            if sessions_per_round > 1 && idx > 0 && idx % chunk_size == 0 {
+                builtin.start_new_memory_session();
+            }
+            let mut st = InputState::new();
+            let mut prev: Option<String> = None;
+            for (i, w) in sentence.split_whitespace().enumerate() {
+                if i > 0 {
+                    st.push_char(' ');
+                    // Compute the hidden state once on the first pass; subsequent passes reuse
+                    // the already-stored prototypes without redundant forward passes.
+                    if round == 0 {
+                        let _ = builtin.predict_sync_for_app(&st, app);
+                    }
+                }
+                let key = build_prompt_context(&st, DEFAULT_PROMPT_WINDOW_WORDS)
+                    .map(|c| c.context_key)
+                    .unwrap_or_default();
+                builtin.record_word(&key, prev.as_deref(), w, app);
+                st.push_text(w);
+                prev = Some(w.to_string());
+            }
+        }
+        builtin.start_new_memory_session();
+    }
+
+    let snap = builtin.memory_snapshot();
+    println!(
+        "Prefilled Tier-1.5 memory ({} rows, rounds={}, sessions/round={}): promoted={} session={} contexts={} oov={}",
+        rows.len(),
+        rounds,
+        sessions_per_round,
+        snap.promoted_count,
+        snap.session_count,
+        snap.total_contexts,
+        snap.oov_count
+    );
+    if let Some(out) = save_path {
+        let bytes = builtin.export_memory_bytes()?;
+        std::fs::write(out, &bytes)
+            .map_err(|e| format!("Failed to write memory snapshot '{}': {e}", out.display()))?;
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {

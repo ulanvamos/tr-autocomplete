@@ -795,10 +795,35 @@ impl Tier15Model {
             }
         } else if !query.candidates.is_empty() {
             // Mid-word personal / OOV prefix completion.
-            // Keep base LM calibration intact for in-vocab words unless supported by context or promoted/pinned;
-            // allow OOV personal words (which the 16K BPE word_index cannot score as a single token) directly.
+            // - Base-vocabulary words are only boosted under a genuinely strong context match so
+            //   a filled 1,000+ word memory never overrides the 30M model on general Turkish text.
+            // - Uncontextualized OOV words only intervene when the base 30M model has neither a
+            //   matching piece nor a plausible >=4-char known Turkish stem (`long_stem_mass`),
+            //   separating true personal OOV terms ("PoyrazAPI", "Nihan", "VadiDB") from ordinary
+            //   Turkish inflections of known stems ("güncelledim", "bağlantısını", "sunucusunda").
             let min_sim = mem.config().min_knn_sim;
             let base_all = fitting.all;
+            let base_had_pieces = !fitting.pieces.is_empty();
+            let mut long_stem_mass = 0.0f32;
+            if next.probs.len() == self.word_index.len() {
+                for (char_idx, (at, _)) in typed_lower.char_indices().enumerate() {
+                    if char_idx < 4 {
+                        continue;
+                    }
+                    let key = &typed_lower[..at];
+                    let from = self.word_index.partition_point(|(w, _)| w.as_str() < key);
+                    for (i, (w, _)) in self.word_index[from..].iter().enumerate() {
+                        if w != key {
+                            break;
+                        }
+                        long_stem_mass += next.probs[from + i];
+                    }
+                }
+            }
+            let base_knows_stem = base_had_pieces
+                || base_all >= 0.002
+                || long_stem_mass >= 0.0005
+                || fitting.shorter >= 0.01;
             let mut added_prior = false;
             for cand in query.candidates {
                 if cand.prob <= 1e-6 {
@@ -806,25 +831,27 @@ impl Tier15Model {
                 }
                 let in_vocab = self.has_word_start(&cand.lower);
                 let sim_req = if cand.promoted || cand.pinned {
-                    min_sim
+                    if in_vocab {
+                        (min_sim + 0.18).min(0.82)
+                    } else {
+                        (min_sim + 0.14).min(0.78)
+                    }
+                } else if in_vocab {
+                    0.92
                 } else {
                     0.90
                 };
                 let has_ctx = cand.context_sim >= sim_req;
-                if in_vocab && !has_ctx && !cand.promoted && !cand.pinned {
+                if in_vocab && !has_ctx && !cand.pinned {
                     continue;
                 }
-                // For unpromoted, uncontextualized session words, only intervene on genuine OOV
-                // personal words where the base 30M model has virtually zero mass (including shorter stems).
-                if !cand.promoted
-                    && !cand.pinned
-                    && !has_ctx
-                    && (in_vocab || (base_all + 0.1 * fitting.shorter) >= 0.002)
-                {
+                if !has_ctx && !cand.pinned && base_knows_stem {
                     continue;
                 }
-                let eff_prob = if !has_ctx && !cand.pinned && in_vocab {
-                    cand.prob * 0.35
+                let eff_prob = if in_vocab && !cand.pinned {
+                    let ramp = ((cand.context_sim - sim_req) / (0.94 - sim_req).max(0.05))
+                        .clamp(0.15, 1.0);
+                    cand.prob * 0.45 * ramp
                 } else {
                     cand.prob
                 };
@@ -845,10 +872,14 @@ impl Tier15Model {
                         whole: Some(1.0),
                     });
                     fitting.all += eff_prob;
-                    // Bayesian smoothing prior once per slot so an uncontextualized OOV injection
-                    // doesn't artificially normalize `0.018 / 0.018 = 1.00` over an uncertain prefix.
                     if !added_prior && !cand.pinned {
-                        fitting.all += if cand.promoted || has_ctx { 0.012 } else { 0.075 };
+                        fitting.all += if has_ctx {
+                            0.020
+                        } else if cand.promoted {
+                            0.045
+                        } else {
+                            0.075
+                        };
                         added_prior = true;
                     }
                 }
