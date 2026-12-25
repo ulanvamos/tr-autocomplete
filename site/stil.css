@@ -159,6 +159,10 @@ td:last-child, th:last-child { padding-right: 0; white-space: nowrap; }
 .page { min-height: 100svh; padding-top: 0; }
 .page h1.big { max-width: 17ch; margin-top: clamp(28px, 6vw, 72px); font: 700 clamp(40px, 6.2vw, 84px)/1.06 var(--display); letter-spacing: -0.038em; text-wrap: balance; }
 .page .lead { margin-top: 24px; }
+.short { max-width: 760px; margin-top: clamp(32px, 4vw, 48px); padding: 26px 30px; border-radius: 18px; background: #fff; }
+.short h2 { font-size: 30px; letter-spacing: -0.025em; }
+.short p { margin-top: 10px; font-size: 20px; }
+.short .soft { font-size: 16px; }
 .prose { max-width: 72ch; margin-top: clamp(40px, 5vw, 64px); }
 .prose h2 { max-width: none; text-wrap: wrap; margin-top: 52px; font-size: clamp(26px, 2.8vw, 36px); line-height: 1.2; letter-spacing: -0.025em; }
 .prose p, .prose li { margin-top: 14px; }
@@ -166,7 +170,9 @@ td:last-child, th:last-child { padding-right: 0; white-space: nowrap; }
 .prose code { padding: 0.1em 0.35em; border-radius: 5px; background: #ffffff8c; font-size: 0.9em; overflow-wrap: anywhere; }
 .news { margin-top: clamp(40px, 5vw, 64px); }
 .news article { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2.4fr); gap: 12px 48px; padding: 32px 0; border-top: 1.5px solid var(--line); }
-.news h2 { font-size: clamp(30px, 3.4vw, 44px); }
+.news h2 { max-width: none; padding-bottom: 18px; font-size: clamp(26px, 2.8vw, 36px); letter-spacing: -0.025em; }
+.news article + h2 { margin-top: 40px; }
+.news h3 { font-weight: 700; font-size: clamp(30px, 3.4vw, 44px); line-height: 1.1; }
 .news ul { list-style: none; }
 .news li + li { margin-top: 14px; }
 .news li b { font-weight: 700; }
