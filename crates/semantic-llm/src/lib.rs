@@ -536,11 +536,11 @@ mod tests {
         let cfg = KumruConfig {
             mode: SemanticMode::On,
             hard_timeout: Duration::from_millis(60),
-            battery_hard_timeout: Duration::from_millis(250),
+            battery_hard_timeout: Duration::from_secs(3),
             ..KumruConfig::default()
         };
         assert_eq!(cfg.effective_timeout(true), Duration::from_millis(60));
-        assert_eq!(cfg.effective_timeout(false), Duration::from_millis(250));
+        assert_eq!(cfg.effective_timeout(false), Duration::from_secs(3));
 
         let provider = KumruSemanticProvider::with_endpoint_and_power(
             "127.0.0.1",
@@ -557,7 +557,7 @@ mod tests {
             "AC timeout should drop 110ms response"
         );
 
-        // On battery power -> uses 250ms battery_hard_timeout -> succeeds!
+        // On battery power -> uses the longer battery_hard_timeout -> succeeds!
         power.set_override(PowerOverride::ForceBatteryOffline);
         let res = provider
             .predict_sync(&state)

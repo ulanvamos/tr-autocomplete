@@ -10,30 +10,44 @@ mkdir -p "$out"
 app=target/package-mac/TRFlow.app
 data="$HOME/Library/Application Support/TRFlow"
 
-shot() { screencapture -x "$out/$1.png" || true; }
-text() { osascript -e 'tell application "TextEdit" to get text of document 1'; }
-type_text() { osascript -e "tell application \"System Events\" to keystroke \"$1\""; }
-press() { osascript -e "tell application \"System Events\" to key code $1"; }
+# Nothing here may wait for an answer to a question nobody sees.
+limit() { perl -e 'alarm shift; exec @ARGV' "$@"; }
+events() { limit 20 osascript -e "tell application \"System Events\" to $1"; }
+shot() { limit 20 screencapture -x "$out/$1.png" || true; }
+text() { events 'get value of text area 1 of scroll area 1 of window 1 of process "TextEdit"'; }
+type_text() { events "keystroke \"$1\""; }
+press() { events "key code $1"; }
+start() {
+    open --stdout "$out/$1.log" --stderr "$out/$1.log" --env RUST_LOG=info /Applications/TRFlow.app --args "${@:2}"
+}
+quit() { pkill -TERM -x TRFlow; sleep 2; }
+
+cp -R "$app" /Applications/
 
 # Without the permission: the window opens and shows the card.
-RUST_LOG=info "$app/Contents/MacOS/TRFlow" > "$out/first.log" 2>&1 &
-sleep 12
+mkdir -p "$data"
+echo '{"onboarding_dismissed": true}' > "$data/settings.json"
+start first
+sleep 10
 shot 1-without-permission
-kill %1; wait %1 2>/dev/null
+grep -q "Waiting for the Accessibility permission" "$out/first.log" || echo "note: the permission was there already"
 
 for db in "/Library/Application Support/com.apple.TCC/TCC.db" "$HOME/Library/Application Support/com.apple.TCC/TCC.db"; do
     sudo sqlite3 "$db" "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags) VALUES ('kTCCServiceAccessibility', 'dev.trflow.TRFlow', 0, 2, 3, 1, 'UNUSED', 0);" || true
 done
+sleep 4
+status=0
+# The same process, without a restart.
+grep -q "Keyboard is being read" "$out/first.log" || { echo "FAILED: the permission did not take effect"; status=1; }
+quit
 
-cp -R "$app" /Applications/
-open --stdout "$out/app.log" --stderr "$out/app.log" --env RUST_LOG=info /Applications/TRFlow.app --args --minimized
-sleep 8
+start app --minimized
+sleep 6
 open -a TextEdit
 sleep 3
-osascript -e 'tell application "TextEdit" to make new document' -e 'tell application "TextEdit" to activate'
+events 'keystroke "n" using command down'
 sleep 2
 
-status=0
 type_text "Merhaba nas"
 sleep 2
 shot 2-suggestion
@@ -60,10 +74,28 @@ sleep 1
 press 126
 sleep 1
 shot 4-list
-press 53
+press 126
+sleep 1
+press 124
+sleep 1
+echo "from the list: [$(text)]"
+
+# A password field: nothing may be suggested or remembered there.
+cat > /tmp/parola.html <<'HTML'
+<!doctype html><title>Deneme</title><input id=a style="font-size:30px" autofocus><input id=b type=password style="font-size:30px">
+HTML
+open -a Safari /tmp/parola.html
+sleep 8
+type_text "Merhaba nas"
+sleep 2
+shot 5-safari
+press 48
+type_text "Merhaba nas"
+sleep 2
+shot 6-password
 open /Applications/TRFlow.app
 sleep 5
-shot 5-window
+shot 7-window
 ls -la "$data"
 tail -40 "$out/app.log"
 exit $status
