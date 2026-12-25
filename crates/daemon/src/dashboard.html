@@ -286,10 +286,10 @@
     .modal-shell { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 1040px; max-height: 100%; padding: 32px 38px 26px; border-radius: 20px; background: var(--page); overflow-y: auto; animation: rise 0.36s var(--out); }
     @keyframes rise { from { opacity: 0; transform: translateY(26px) scale(0.98); } }
     .modal-shell.narrow { max-width: 760px; }
-    .modal-intro { flex-direction: column; gap: 16px; max-width: 700px; margin: 0 auto; padding: 6px 0; }
+    .modal-intro { display: flex; flex-direction: column; gap: 16px; max-width: 700px; margin: 0 auto; padding: 6px 0; }
     .modal-intro h2 { font-size: 46px; line-height: 1.08; letter-spacing: -1.6px; }
     .modal-intro > p { font-size: 18px; }
-    .consent-box { flex-direction: column; gap: 14px; padding: 18px 20px; border-radius: 14px; background: var(--card); font-size: 15px; }
+    .consent-box { display: flex; flex-direction: column; gap: 14px; padding: 18px 20px; border-radius: 14px; background: var(--card); font-size: 15px; }
     .consent-check { display: flex; align-items: center; gap: 12px; font-weight: 600; font-size: 16px; cursor: pointer; }
     .consent-check input { flex-shrink: 0; width: 22px; height: 22px; accent-color: var(--ink); }
     .hw-header, .modal-footer { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
@@ -298,8 +298,10 @@
     .hw-error-banner { display: none; flex-direction: column; gap: 4px; padding: 12px 16px; border-radius: 12px; background: var(--card); color: var(--danger); }
     .icon-btn { display: grid; place-items: center; flex-shrink: 0; width: 38px; height: 38px; border-radius: 10px; }
     .icon-btn:hover { background: var(--fill); }
-    .best { display: grid; gap: 14px; justify-items: start; }
-    .best p { max-width: 56ch; font-size: 18px; }
+    .suggestion { display: none; flex-direction: column; gap: 14px; padding: 24px 28px; border-radius: 20px; background: var(--card); animation: rise 0.36s var(--out); }
+    .suggestion.open { display: flex; }
+    .suggestion > p { max-width: 56ch; font-size: 18px; }
+    .suggestion .link { margin-left: 8px; }
     .others { display: none; }
     .others.open { display: block; }
     .others .row { padding: 14px 0; }
@@ -447,6 +449,20 @@
         <button id="btn-install-runtime" class="btn-primary sm" style="display:none;">Motoru kur</button>
         <span id="custom-llm-chip" class="tag" style="display:none;"></span>
       </div>
+      <div id="suggestion" class="suggestion">
+        <div>
+          <h2 id="hw-best-title"></h2>
+          <div id="hw-ribbon" class="hw-ribbon"></div>
+        </div>
+        <div id="hw-bundle-error" class="hw-error-banner" role="alert"></div>
+        <p id="hw-best-text"></p>
+        <div class="tools">
+          <button id="btn-hw-best" class="btn-primary"></button>
+          <button id="btn-hw-others" class="btn-secondary" aria-expanded="false" aria-controls="hw-others">Diğer seçenekler</button>
+          <button id="btn-hide-suggestion" class="link">Şimdi değil</button>
+        </div>
+        <div id="hw-others" class="others"></div>
+      </div>
       <div id="models-grid"><div class="empty-state">Model listesi yükleniyor…</div></div>
       <div class="tools" style="padding-bottom:26px;">
         <button id="btn-browse-llm" class="btn-secondary sm" title="Bilgisayarından bir .gguf modeli seç">Dosyadan seç</button>
@@ -551,15 +567,15 @@
     </section>
   </main>
 
-  <!-- First run and hardware scan -->
-  <div id="hw-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="hw-modal-title">
+  <!-- First run -->
+  <div id="welcome-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="welcome-title">
     <div class="modal-shell">
-      <div id="hw-stage-intro" class="modal-intro" style="display:flex;">
-        <h2 id="hw-modal-title">Bilgisayarına <span class="m">uygun modeli</span> bulalım</h2>
-        <p>Ekran kartına, işlemcine ve belleğine bakıp üç seçenek önerelim. Tarama bu bilgisayarda yapılır. İstersen atlayıp modeli sonra kendin seçebilirsin.</p>
-        <div id="first-run-consent" class="consent-box" style="display:flex;">
+      <div class="modal-intro">
+        <h2 id="welcome-title">Yazdıkların <span class="m">sende kalır</span></h2>
+        <p>Tuş vuruşların, metinlerin ve kullanım verilerin hiçbir sunucuya gönderilmez. Yalnızca kendi API anahtarını eklersen, tamamlanan metnin bağlamı seçtiğin servise iletilir.</p>
+        <div class="consent-box">
           <div>
-            <strong>Yazdıkların bu bilgisayarda kalır (KVKK).</strong> Tuş vuruşların, metinlerin ve kullanım verilerin hiçbir sunucuya gönderilmez. Yalnızca kendi API anahtarını eklersen, tamamlanan metnin bağlamı seçtiğin servise iletilir. Yazdığın cümleler, öneriler sana uysun diye hassas veri filtresinden geçirilip bilgisayarında şifreli saklanır; Hafıza bölümünden kapatabilirsin.
+            Yazdığın cümleler, öneriler sana uysun diye hassas veri filtresinden geçirilip bilgisayarında şifreli saklanır; Hafıza bölümünden kapatabilirsin.
             <button type="button" id="btn-intro-read-legal" class="link">KVKK, Gizlilik ve Kullanım Koşulları'nı oku</button>
           </div>
           <label class="consent-check">
@@ -568,33 +584,7 @@
           </label>
         </div>
         <div class="tools">
-          <button id="btn-run-hw-scan" class="btn-primary">Bilgisayarımı tara</button>
-          <button id="btn-skip-hw-scan" class="btn-secondary">Şimdilik atla</button>
-        </div>
-      </div>
-
-      <div id="hw-stage-cards" style="display:none;flex-direction:column;gap:18px;">
-        <div class="hw-header">
-          <div>
-            <h2 id="hw-best-title"></h2>
-            <div id="hw-ribbon" class="hw-ribbon"></div>
-          </div>
-          <button id="btn-close-hw" class="icon-btn" title="Kapat" aria-label="Kapat">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M18 6L6 18M6 6l12 12"/></svg>
-          </button>
-        </div>
-        <div id="hw-bundle-error" class="hw-error-banner" role="alert"></div>
-        <div class="best">
-          <p id="hw-best-text"></p>
-          <div class="tools">
-            <button id="btn-hw-best" class="btn-primary"></button>
-            <button id="btn-hw-others" class="btn-secondary" aria-expanded="false" aria-controls="hw-others">Diğer seçenekler</button>
-          </div>
-        </div>
-        <div id="hw-others" class="others"></div>
-        <div class="modal-footer">
-          <span>Bilge modelleri Bilge ile geliştirilmiştir (<a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>). Seçimini sonra değiştirebilirsin.</span>
-          <button id="btn-hw-later" class="link">Şimdilik atla</button>
+          <button id="btn-welcome-start" class="btn-primary" disabled>Başla</button>
         </div>
       </div>
     </div>
@@ -795,7 +785,7 @@
       paintPage(tab);
       moveNavMark(from);
       document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === "tab-" + tab));
-      if (tab === "models") refreshModels();
+      if (tab === "models") refreshModels().then(offerModel);
       if (tab === "notes") refreshMemory();
       if (tab === "flow") renderSandboxMirror();
     }
@@ -1000,19 +990,12 @@
       });
     });
 
-    // ==================== HARDWARE SCANNER & 3-CARD MODAL ====================
-    const hwModal = document.getElementById("hw-modal");
-    const hwIntro = document.getElementById("hw-stage-intro");
-    const hwCardsStage = document.getElementById("hw-stage-cards");
+    // ==================== WELCOME AND MODEL SUGGESTION ====================
+    const welcomeModal = document.getElementById("welcome-modal");
+    const suggestion = document.getElementById("suggestion");
     const hwBundleError = document.getElementById("hw-bundle-error");
     const legalModal = document.getElementById("legal-modal");
-    const consentBox = document.getElementById("first-run-consent");
     const chkLegal = document.getElementById("chk-accept-legal");
-    const btnRunScan = document.getElementById("btn-run-hw-scan");
-    const btnSkipScan = document.getElementById("btn-skip-hw-scan");
-    let requireFirstRunConsent = false;
-    let firstRun = false;
-    let hwModalOpener = null;
     let legalModalOpener = null;
 
     const FOCUSABLE_SELECTOR = [
@@ -1104,61 +1087,51 @@
       restoreFocus(opener);
     }
 
-    function syncConsentButtons() {
-      const locked = requireFirstRunConsent && !chkLegal.checked;
-      btnRunScan.disabled = locked;
-      btnSkipScan.disabled = locked;
-    }
-
-    chkLegal.addEventListener("change", syncConsentButtons);
+    const btnStart = document.getElementById("btn-welcome-start");
+    chkLegal.addEventListener("change", () => { btnStart.disabled = !chkLegal.checked; });
     document.getElementById("btn-intro-read-legal").addEventListener("click", openLegalModal);
+    btnStart.addEventListener("click", () => {
+      welcomeModal.classList.remove("open");
+      patchSettings({ onboarding_dismissed: true }).catch(() => {});
+      coach(0);
+    });
 
-    function openScannerModal(autoScan, isFirstRun) {
-      if (!hwModal.classList.contains("open")) {
-        hwModalOpener = document.activeElement;
-      }
+    // Offered on the Models page while there is no model, or on request.
+    let suggestionHidden = false;
+
+    const isLocalLlm = (m) => m.role === "llm" && (m.installed || m.downloading || m.pending_restart);
+    const hasLocalLlm = () => !!modelsSnap && (!!modelsSnap.custom_llm_path || modelsSnap.models.some(isLocalLlm));
+
+    async function showSuggestion() {
+      const btn = document.getElementById("btn-models-scan");
+      btn.disabled = true;
       clearHwBundleError();
-      requireFirstRunConsent = !!isFirstRun;
-      firstRun = !!isFirstRun;
-      consentBox.style.display = requireFirstRunConsent ? "flex" : "none";
-      if (!requireFirstRunConsent) chkLegal.checked = true;
-      syncConsentButtons();
-      hwModal.classList.add("open");
-      if (autoScan && !requireFirstRunConsent) {
-        runHardwareScan();
-      } else {
-        hwIntro.style.display = "flex";
-        hwCardsStage.style.display = "none";
-        focusFirstInModal(hwModal);
+      try {
+        hwReport = hwReport || await getJson("/api/hardware");
+        renderHardwareCards(hwReport);
+        suggestion.classList.add("open");
+        setDisplayIfChanged(btn, "none");
+      } catch (err) {
+        toast("Bilgisayar taranamadı: " + errorText(err));
+      } finally {
+        btn.disabled = false;
       }
     }
 
-    function closeScannerModal(dismissPermanent) {
-      if (requireFirstRunConsent && !chkLegal.checked) {
-        toast("Devam etmek için KVKK ve Kullanım Koşulları'nı onaylayın");
-        if (chkLegal) chkLegal.focus();
-        return;
-      }
-      requireFirstRunConsent = false;
-      clearHwBundleError();
-      hwModal.classList.remove("open");
-      const opener = hwModalOpener;
-      hwModalOpener = null;
-      if (firstRun) {
-        firstRun = false;
-        coach(0);
-      } else {
-        restoreFocus(opener);
-      }
-      if (dismissPermanent && state && !state.onboarding_dismissed) {
-        patchSettings({ onboarding_dismissed: true }).catch(() => {});
-      }
+    function hideSuggestion() {
+      suggestionHidden = true;
+      suggestion.classList.remove("open");
+      setDisplayIfChanged(document.getElementById("btn-models-scan"), "");
+    }
+
+    function offerModel() {
+      if (currentTab === "models" && modelsSnap && !suggestionHidden && !hasLocalLlm()) showSuggestion();
     }
 
     document.addEventListener("keydown", (e) => {
       const topModal = legalModal.classList.contains("open")
         ? legalModal
-        : (hwModal.classList.contains("open") ? hwModal : null);
+        : (welcomeModal.classList.contains("open") ? welcomeModal : null);
       if (!topModal) return;
 
       if (e.key === "Escape") {
@@ -1166,7 +1139,8 @@
         if (topModal === legalModal) {
           closeLegalModal();
         } else {
-          closeScannerModal(true);
+          toast("Devam etmek için KVKK ve Kullanım Koşulları'nı onaylayın");
+          chkLegal.focus();
         }
         return;
       }
@@ -1193,23 +1167,6 @@
         }
       }
     });
-
-    async function runHardwareScan() {
-      const btn = document.getElementById("btn-run-hw-scan");
-      if (btn) btn.textContent = "Donanım taranıyor…";
-      clearHwBundleError();
-      try {
-        hwReport = await getJson("/api/hardware");
-        renderHardwareCards(hwReport);
-        hwIntro.style.display = "none";
-        hwCardsStage.style.display = "flex";
-        focusFirstInModal(hwModal);
-      } catch (err) {
-        toast("Sistem taraması başarısız oldu");
-      } finally {
-        if (btn) btn.textContent = "Bilgisayarımı tara";
-      }
-    }
 
     function renderHardwareCards(report) {
       const p = report.profile;
@@ -1285,10 +1242,8 @@
           showHwBundleError(downloading ? "Bir kısmı kurulamadı:" : "Kurulamadı:", errors.length ? errors : ["Bilinmeyen bir hata oluştu."]);
           return;
         }
-        const wasFirstRun = firstRun;
-        closeScannerModal(false);
+        hideSuggestion();
         toast(downloading ? name + " iniyor, bitince kendiliğinden devreye girer" : name + " seçildi");
-        if (!wasFirstRun && downloading) switchTab("models");
       } catch (err) {
         showHwBundleError("Kurulamadı:", [errorText(err)]);
       }
@@ -1339,7 +1294,7 @@
       if (e.target === legalModal) closeLegalModal();
     });
 
-    document.getElementById("btn-models-scan").addEventListener("click", () => openScannerModal(true));
+    document.getElementById("btn-models-scan").addEventListener("click", showSuggestion);
     document.getElementById("btn-refresh-catalog").addEventListener("click", async () => {
       try {
         const res = await postJson("/api/models/refresh-catalog", {});
@@ -1382,13 +1337,7 @@
         toast("Dosya seçici açılamadı");
       }
     });
-    document.getElementById("btn-run-hw-scan").addEventListener("click", runHardwareScan);
-    document.getElementById("btn-skip-hw-scan").addEventListener("click", () => closeScannerModal(true));
-    document.getElementById("btn-close-hw").addEventListener("click", () => closeScannerModal(true));
-    document.getElementById("btn-hw-later").addEventListener("click", () => closeScannerModal(true));
-    hwModal.addEventListener("click", (e) => {
-      if (e.target === hwModal) closeScannerModal(true);
-    });
+    document.getElementById("btn-hide-suggestion").addEventListener("click", hideSuggestion);
 
     // ==================== RENDER LLM MODELS (3 FAMILIES, ALL QUANTIZATIONS) ====================
     // What each family is good for, in one sentence; new families fall back to the catalog text.
@@ -2004,7 +1953,7 @@
       document.getElementById("dot-dl").classList.toggle("on", (snap.models || []).some((m) => m.downloading));
       renderLlmModels(snap);
       renderRagModels(snap);
-      maybeOpenFirstRunScanner();
+      maybeWelcome();
     }
 
     async function refreshModels() {
@@ -2013,11 +1962,12 @@
       } catch (_) {}
     }
 
-    function maybeOpenFirstRunScanner() {
-      if (onboardingChecked || !state || !modelsSnap) return;
+    function maybeWelcome() {
+      if (onboardingChecked || !state) return;
       onboardingChecked = true;
       if (!state.onboarding_dismissed) {
-        openScannerModal(false, true);
+        welcomeModal.classList.add("open");
+        focusFirstInModal(welcomeModal);
       }
     }
 
@@ -2369,7 +2319,7 @@
       }
 
       renderRecent(m.recent_completions || []);
-      maybeOpenFirstRunScanner();
+      maybeWelcome();
     }
 
     async function refreshState() {
@@ -2636,9 +2586,10 @@
     document.querySelectorAll("#seg-ai .seg-btn").forEach((b) => {
       b.addEventListener("click", () => {
         const local = b.dataset.ai === "auto" || b.dataset.ai === "on";
-        if (local && modelsSnap && !modelsSnap.custom_llm_path && !modelsSnap.models.some((m) => m.role === "llm" && m.installed)) {
-          // Nothing to run yet: offer the model that suits this computer.
-          openScannerModal(true, false);
+        if (local && modelsSnap && !hasLocalLlm()) {
+          // Nothing to run yet: the Models page suggests one.
+          suggestionHidden = false;
+          switchTab("models");
           return;
         }
         patchSettings({ semantic_mode: b.dataset.ai }, "Tahmin motoru değişti");

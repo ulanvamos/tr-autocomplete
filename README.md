@@ -58,7 +58,7 @@ Direct2D / DirectWrite Arayüzü
 
 ## Modeller (Hugging Face)
 
-Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek tıkla indirilebilir (önce önerilen boyutlar görünür, diğerleri "Diğer boyutları göster" ile açılır); ilk açılışta isteğe bağlı **Bilgisayarımı tara** özelliği donanımınıza (GPU/VRAM, RAM, CPU) göre 3 hazır paket önerir.
+Tüm quantization sürümleri uygulama içindeki **Modeller** bölümünden tek tıkla indirilebilir (önce önerilen boyutlar görünür, diğerleri "Diğer boyutları göster" ile açılır); henüz modeliniz yoksa bu bölüm donanımınıza (GPU/VRAM, RAM, CPU) göre size uygun olanı önerir. İlk açılışta model sorulmaz.
 
 | Rol | Model | Repo | Quantizationlar |
 | :--- | :--- | :--- | :--- |
