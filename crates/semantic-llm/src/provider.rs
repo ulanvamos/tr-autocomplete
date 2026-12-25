@@ -709,9 +709,19 @@ fn run_worker_loop(
         }
 
         // Ensure backend is healthy (or auto-restart with backoff on crash).
+        // Throttle Managed `/health` HTTP probes when the child process is already alive and
+        // healthy (re-probing immediately if a `/completion` fails or the child exits!).
         let (is_ok, client) = match &mut backend {
             WorkerBackend::Managed(proc) => {
-                let ok = proc.ensure_healthy_or_restart().unwrap_or(false);
+                let recently_checked = healthy.load(Ordering::Acquire)
+                    && last_health_check.is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
+                    && proc.is_child_alive_and_healthy();
+                let ok = if recently_checked {
+                    true
+                } else {
+                    last_health_check = Some(Instant::now());
+                    proc.ensure_healthy_or_restart().unwrap_or(false)
+                };
                 restart_count.store(proc.restart_count(), Ordering::Release);
                 (ok, proc.http_client())
             }
@@ -761,14 +771,19 @@ fn run_worker_loop(
             };
             sources.find(&req.context.prompt, sentence)
         });
-        let enriched_prompt = format!("{prefix}{}", req.context.prompt);
         let next_word = req.context.current_word.is_empty();
         let spaces_last = config.space_style == SpaceStyle::Last;
-        let prompt = if next_word && spaces_last {
-            format!("{enriched_prompt} ")
+        let mut prompt = if prefix.is_empty() {
+            req.context.prompt
         } else {
-            enriched_prompt
+            let mut p = String::with_capacity(prefix.len() + req.context.prompt.len() + 1);
+            p.push_str(prefix);
+            p.push_str(&req.context.prompt);
+            p
         };
+        if next_word && spaces_last {
+            prompt.push(' ');
+        }
         let mut http_req =
             CompletionRequest::for_prompt(prompt, config.n_predict, config.n_probs);
         if next_word && !spaces_last && config.rules.force_new_word {
@@ -843,7 +858,7 @@ fn run_worker_loop(
         let answer = LocalAnswer::read(&resp, typed, config.space_style, &config.rules);
         let shortlist = answer.rank(&[], typed, &config.rules);
         let suggestion = answer
-            .choose(&[], typed, &config.rules)
+            .choose_from_ranked(&shortlist, typed, &config.rules)
             .and_then(|c| c.to_suggestion_for_prefix(typed));
 
         // Remember the answer for the rest of the word.

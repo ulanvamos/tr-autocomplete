@@ -249,25 +249,51 @@ fn classify_tier_label(vram_mb: u64, total_ram_mb: u64, has_cuda: bool) -> Strin
 
 #[cfg(windows)]
 fn probe_hardware() -> HardwareProfile {
-    let cpu_cores = std::thread::available_parallelism()
-        .map(std::num::NonZeroUsize::get)
-        .unwrap_or(4);
-    let cpu_name = read_cpu_name_registry().unwrap_or_else(|| format!("{cpu_cores} Çekirdek CPU"));
-    let (total_ram_mb, avail_ram_mb) = query_memory_mb();
-    let (gpu_name, gpu_vendor, vram_mb, vendor_id) = query_best_dxgi_gpu();
-    let has_cuda_gpu = vendor_id == 0x10DE && vram_mb >= 2_048;
-    let tier_label = classify_tier_label(vram_mb, total_ram_mb, has_cuda_gpu);
+    use std::sync::OnceLock;
+    struct StaticHw {
+        cpu_name: String,
+        cpu_cores: usize,
+        total_ram_mb: u64,
+        gpu_name: String,
+        gpu_vendor: String,
+        vram_mb: u64,
+        has_cuda_gpu: bool,
+        tier_label: String,
+    }
+    static STATIC_HW: OnceLock<StaticHw> = OnceLock::new();
+    let hw = STATIC_HW.get_or_init(|| {
+        let cpu_cores = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4);
+        let cpu_name =
+            read_cpu_name_registry().unwrap_or_else(|| format!("{cpu_cores} Çekirdek CPU"));
+        let (total_ram_mb, _) = query_memory_mb();
+        let (gpu_name, gpu_vendor, vram_mb, vendor_id) = query_best_dxgi_gpu();
+        let has_cuda_gpu = vendor_id == 0x10DE && vram_mb >= 2_048;
+        let tier_label = classify_tier_label(vram_mb, total_ram_mb, has_cuda_gpu);
+        StaticHw {
+            cpu_name,
+            cpu_cores,
+            total_ram_mb,
+            gpu_name,
+            gpu_vendor,
+            vram_mb,
+            has_cuda_gpu,
+            tier_label,
+        }
+    });
+    let (_, avail_ram_mb) = query_memory_mb();
 
     HardwareProfile {
-        cpu_name,
-        cpu_cores,
-        total_ram_mb,
+        cpu_name: hw.cpu_name.clone(),
+        cpu_cores: hw.cpu_cores,
+        total_ram_mb: hw.total_ram_mb,
         avail_ram_mb,
-        gpu_name,
-        gpu_vendor,
-        vram_mb,
-        has_cuda_gpu,
-        tier_label,
+        gpu_name: hw.gpu_name.clone(),
+        gpu_vendor: hw.gpu_vendor.clone(),
+        vram_mb: hw.vram_mb,
+        has_cuda_gpu: hw.has_cuda_gpu,
+        tier_label: hw.tier_label.clone(),
     }
 }
 

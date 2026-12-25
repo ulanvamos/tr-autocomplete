@@ -23,42 +23,48 @@ use tracing::{debug, info, warn};
 
 use crate::server::{allocate_free_local_port, CREATE_NO_WINDOW_FLAG, DEFAULT_LLAMA_SERVER_PATH};
 
-/// Default legacy fallback path to a local Bilge GGUF model.
-pub const DEFAULT_EMBEDDING_MODEL_PATH: &str = "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf";
+/// Default fallback path to a local Bilge GGUF model.
+pub const DEFAULT_EMBEDDING_MODEL_PATH: &str = "./artifacts/llm/trflow-bilge-mini-13l-rag-Q4_K_M.gguf";
 
 /// Preferred path to the pruned & distilled 13-layer `TRFlow-Bilge-Mini-13L-RAG` (`Q4_K_M`, 720 MB).
 pub const DEFAULT_BILGE_MINI_13L_Q4_MODEL_PATH: &str =
-    "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf";
+    "./artifacts/llm/trflow-bilge-mini-13l-rag-Q4_K_M.gguf";
 
 /// Ultra-compact path to `TRFlow-Bilge-Mini-13L-RAG` (`Q3_K_M`, 626 MB).
 pub const DEFAULT_BILGE_MINI_13L_Q3_MODEL_PATH: &str =
-    "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf";
+    "./artifacts/llm/trflow-bilge-mini-13l-rag-Q3_K_M.gguf";
 
 /// Preferred path to the 16-layer `TRFlow-Bilge-1B-RAG` (`Q4_K_M`, 793 MB, native `bilge` pre-tokenizer).
 pub const DEFAULT_BILGE_MINI_Q4_MODEL_PATH: &str =
-    "./artifacts/llm/ulanvamos-bilge-1b-rag-Q4_K_M.gguf";
+    "./artifacts/llm/trflow-bilge-1b-rag-Q4_K_M.gguf";
 
 /// Compact path to 16-layer `TRFlow-Bilge-1B-RAG` (`Q3_K_M`, 682 MB).
 pub const DEFAULT_BILGE_MINI_IQ4_MODEL_PATH: &str =
-    "./artifacts/llm/ulanvamos-bilge-1b-rag-Q3_K_M.gguf";
+    "./artifacts/llm/trflow-bilge-1b-rag-Q3_K_M.gguf";
 
 /// Resolves the best available local Turkish embedding GGUF in priority order:
-/// 1. `ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf` (720 MB, 13L pruned + InfoNCE distilled, recommended)
-/// 2. `ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf` (626 MB, 13L ultra-compact)
-/// 3. `ulanvamos-bilge-mini-13l-rag-Q8_0.gguf` (1.16 GB, 13L full 8-bit)
-/// 4. `ulanvamos-bilge-1b-rag-Q4_K_M.gguf` (793 MB, 16L native `bilge` pre-tokenizer)
-/// 5. `ulanvamos-bilge-1b-rag-IQ4_XS.gguf` (737 MB)
-/// 6. `ulanvamos-bilge-1b-rag-Q3_K_M.gguf` (682 MB)
-/// 7. Legacy local filenames (`bilge-mini-13l-tr-rag-*.gguf`, `bilge-embedding-1b-*.gguf`)
+/// 1. `trflow-bilge-mini-13l-rag-Q4_K_M.gguf` (720 MB, 13L pruned + InfoNCE distilled, recommended)
+/// 2. `trflow-bilge-mini-13l-rag-Q3_K_M.gguf` (626 MB, 13L ultra-compact)
+/// 3. `trflow-bilge-mini-13l-rag-Q8_0.gguf` (1.16 GB, 13L full 8-bit)
+/// 4. `trflow-bilge-1b-rag-Q4_K_M.gguf` (793 MB, 16L native `bilge` pre-tokenizer)
+/// 5. `trflow-bilge-1b-rag-IQ4_XS.gguf` (737 MB)
+/// 6. `trflow-bilge-1b-rag-Q3_K_M.gguf` (682 MB)
+/// 7. Legacy local filenames (`ulanvamos-bilge-*`, `bilge-mini-13l-tr-rag-*.gguf`, `bilge-embedding-1b-*.gguf`)
 #[must_use]
 pub fn resolve_default_embedding_model_path() -> PathBuf {
     for candidate in [
         DEFAULT_BILGE_MINI_13L_Q4_MODEL_PATH,
         DEFAULT_BILGE_MINI_13L_Q3_MODEL_PATH,
-        "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q8_0.gguf",
+        "./artifacts/llm/trflow-bilge-mini-13l-rag-Q8_0.gguf",
         DEFAULT_BILGE_MINI_Q4_MODEL_PATH,
-        "./artifacts/llm/ulanvamos-bilge-1b-rag-IQ4_XS.gguf",
+        "./artifacts/llm/trflow-bilge-1b-rag-IQ4_XS.gguf",
         DEFAULT_BILGE_MINI_IQ4_MODEL_PATH,
+        "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q4_K_M.gguf",
+        "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q3_K_M.gguf",
+        "./artifacts/llm/ulanvamos-bilge-mini-13l-rag-Q8_0.gguf",
+        "./artifacts/llm/ulanvamos-bilge-1b-rag-Q4_K_M.gguf",
+        "./artifacts/llm/ulanvamos-bilge-1b-rag-IQ4_XS.gguf",
+        "./artifacts/llm/ulanvamos-bilge-1b-rag-Q3_K_M.gguf",
         "./artifacts/llm/bilge-mini-13l-tr-rag-Q4_K_M.gguf",
         "./artifacts/llm/bilge-embedding-1b-tr-rag-Q4_K_M.gguf",
         "./artifacts/llm/bilge-embedding-1b-Q4_K_M.gguf",
@@ -331,25 +337,39 @@ pub fn l2_normalize(v: &mut [f32]) {
     }
 }
 
-/// Computes cosine similarity between two equal-length vectors (assuming L2-normalized or raw).
+/// Computes cosine similarity between two equal-length vectors (8-way unrolled for SIMD/FMA).
 #[must_use]
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() || a.len() != b.len() {
         return 0.0;
     }
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
+    let mut dot = [0.0f32; 8];
+    let mut na = [0.0f32; 8];
+    let mut nb = [0.0f32; 8];
+    let ((ca, a_rest), (cb, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut dot_r = 0.0f32;
+    let mut na_r = 0.0f32;
+    let mut nb_r = 0.0f32;
+    for (&x, &y) in a_rest.iter().zip(b_rest) {
+        dot_r += x * y;
+        na_r += x * x;
+        nb_r += y * y;
     }
-    let denom = (na * nb).sqrt();
+    for (x, y) in ca.iter().zip(cb) {
+        for i in 0..8 {
+            dot[i] += x[i] * y[i];
+            na[i] += x[i] * x[i];
+            nb[i] += y[i] * y[i];
+        }
+    }
+    let dot_s = dot.iter().sum::<f32>() + dot_r;
+    let na_s = na.iter().sum::<f32>() + na_r;
+    let nb_s = nb.iter().sum::<f32>() + nb_r;
+    let denom = (na_s * nb_s).sqrt();
     if denom <= 1e-12 {
         0.0
     } else {
-        (dot / denom).clamp(-1.0, 1.0)
+        (dot_s / denom).clamp(-1.0, 1.0)
     }
 }
 
@@ -406,6 +426,13 @@ impl EmbeddingServerProcess {
             .arg(self.config.n_gpu_layers.to_string())
             .arg("--host")
             .arg(&self.config.host)
+            .arg("-np")
+            .arg("1")
+            .arg("-b")
+            .arg("512")
+            .arg("-ub")
+            .arg("512")
+            .arg("--no-webui")
             .arg("--port")
             .arg(self.config.port.to_string())
             .stdin(Stdio::null())
@@ -831,7 +858,12 @@ fn run_rag_worker(
     let mut dirty = true;
 
     loop {
-        match cmd_rx.recv_timeout(Duration::from_millis(500)) {
+        let wait = if dirty {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(1_500)
+        };
+        match cmd_rx.recv_timeout(wait) {
             Ok(RagCmd::SyncDocs) => {
                 dirty = true;
             }
@@ -844,10 +876,12 @@ fn run_rag_worker(
         }
 
         // Deleted notes must also disappear from the on-disk vector cache.
-        if let Ok(mut g) = inner.lock() {
-            if std::mem::take(&mut g.vectors_removed) {
-                save_vector_cache(&cache_path, &g.vectors);
-            }
+        // Clone outside the lock so DPAPI encryption + disk I/O never stalls live RAG queries.
+        let vectors_to_save = inner.lock().ok().and_then(|mut g| {
+            std::mem::take(&mut g.vectors_removed).then(|| g.vectors.clone())
+        });
+        if let Some(vecs) = vectors_to_save {
+            save_vector_cache(&cache_path, &vecs);
         }
 
         let pending_docs: Vec<RagDocument> = inner

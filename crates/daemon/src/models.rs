@@ -1617,7 +1617,7 @@ mod tests {
 
         // parse_catalog_json rejects malicious alias_filename and URL
         let bad_json = EMBEDDED_CATALOG_JSON.replace(
-            "bilge-embedding-1b-Q4_K_M.gguf",
+            "ulanvamos-bilge-1b-rag-Q4_K_M.gguf",
             "..\\\\..\\\\evil.gguf",
         );
         assert!(parse_catalog_json(&bad_json).is_err());

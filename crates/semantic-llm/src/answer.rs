@@ -310,6 +310,17 @@ impl LocalAnswer {
         rules: &SemanticRules,
     ) -> Option<SemanticCandidate> {
         let ranked = self.rank(words, typed, rules);
+        self.choose_from_ranked(&ranked, typed, rules)
+    }
+
+    /// Same as [`Self::choose`], reusing an already-computed `rank()` slice to avoid duplicate work.
+    #[must_use]
+    pub fn choose_from_ranked(
+        &self,
+        ranked: &[SemanticCandidate],
+        typed: &str,
+        rules: &SemanticRules,
+    ) -> Option<SemanticCandidate> {
         let mut best = ranked.first()?.clone();
         let second = ranked.get(1).map_or(0.0, |c| c.confidence);
 

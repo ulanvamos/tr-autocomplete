@@ -6,11 +6,14 @@
 //! - Only promoted entries are serialized with `bincode`, encrypted with Windows DPAPI
 //!   ([`crate::dpapi`]), and persisted into `redb` so zero plaintext user words exist on disk.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use core_types::{normalize_apostrophes, tr_to_lowercase, AppCategory, CoreError, StyleProfileStore};
+use core_types::{
+    normalize_apostrophes_cow, tr_to_lowercase_cow, AppCategory, CoreError, StyleProfileStore,
+};
 use redb::{Database, TableDefinition, TableError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -65,6 +68,27 @@ pub struct StagingEntry {
     pub count: u32,
 }
 
+/// Compact zero-heap-allocation staging counter (only ever tracks up to `MIN_SESSIONS_FOR_PROMOTION` sessions).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CompactStagingEntry {
+    sessions: [u64; MIN_SESSIONS_FOR_PROMOTION],
+    seen_len: u8,
+    count: u32,
+}
+
+impl CompactStagingEntry {
+    #[inline]
+    fn record(&mut self, session: u64) -> bool {
+        self.count = self.count.saturating_add(1);
+        let len = self.seen_len as usize;
+        if !self.sessions[..len].contains(&session) && len < MIN_SESSIONS_FOR_PROMOTION {
+            self.sessions[len] = session;
+            self.seen_len += 1;
+        }
+        (self.seen_len as usize) >= MIN_SESSIONS_FOR_PROMOTION
+    }
+}
+
 /// Persistent promoted entry stored in memory and encrypted on disk inside `redb`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromotedEntry {
@@ -74,15 +98,144 @@ pub struct PromotedEntry {
     pub last_session: u64,
 }
 
-type UnigramKey = (AppCategory, String);
-type BigramKey = (AppCategory, String, String);
-type TrigramKey = (AppCategory, String, String, String);
+// Transparent key wrappers preserving 100% bincode v1 schema compatibility while enabling
+// zero-allocation borrowed HashMap lookups via `Borrow<dyn ...Ref>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+struct UnigramKey((AppCategory, String));
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+struct BigramKey((AppCategory, String, String));
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+struct TrigramKey((AppCategory, String, String, String));
+
+trait UniKeyRef {
+    fn parts(&self) -> (AppCategory, &str);
+}
+impl UniKeyRef for UnigramKey {
+    #[inline]
+    fn parts(&self) -> (AppCategory, &str) {
+        (self.0 .0, self.0 .1.as_str())
+    }
+}
+impl UniKeyRef for (AppCategory, &str) {
+    #[inline]
+    fn parts(&self) -> (AppCategory, &str) {
+        (self.0, self.1)
+    }
+}
+impl<'a> std::borrow::Borrow<dyn UniKeyRef + 'a> for UnigramKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn UniKeyRef + 'a) {
+        self
+    }
+}
+impl PartialEq for dyn UniKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+impl Eq for dyn UniKeyRef + '_ {}
+impl std::hash::Hash for dyn UniKeyRef + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (app, w) = self.parts();
+        app.hash(state);
+        w.hash(state);
+    }
+}
+
+trait BiKeyRef {
+    fn parts(&self) -> (AppCategory, &str, &str);
+}
+impl BiKeyRef for BigramKey {
+    #[inline]
+    fn parts(&self) -> (AppCategory, &str, &str) {
+        (self.0 .0, self.0 .1.as_str(), self.0 .2.as_str())
+    }
+}
+impl BiKeyRef for (AppCategory, &str, &str) {
+    #[inline]
+    fn parts(&self) -> (AppCategory, &str, &str) {
+        (self.0, self.1, self.2)
+    }
+}
+impl<'a> std::borrow::Borrow<dyn BiKeyRef + 'a> for BigramKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn BiKeyRef + 'a) {
+        self
+    }
+}
+impl PartialEq for dyn BiKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+impl Eq for dyn BiKeyRef + '_ {}
+impl std::hash::Hash for dyn BiKeyRef + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (app, p, w) = self.parts();
+        app.hash(state);
+        p.hash(state);
+        w.hash(state);
+    }
+}
+
+trait TriKeyRef {
+    fn parts(&self) -> (AppCategory, &str, &str, &str);
+}
+impl TriKeyRef for TrigramKey {
+    #[inline]
+    fn parts(&self) -> (AppCategory, &str, &str, &str) {
+        (
+            self.0 .0,
+            self.0 .1.as_str(),
+            self.0 .2.as_str(),
+            self.0 .3.as_str(),
+        )
+    }
+}
+impl TriKeyRef for (AppCategory, &str, &str, &str) {
+    #[inline]
+    fn parts(&self) -> (AppCategory, &str, &str, &str) {
+        (self.0, self.1, self.2, self.3)
+    }
+}
+impl<'a> std::borrow::Borrow<dyn TriKeyRef + 'a> for TrigramKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn TriKeyRef + 'a) {
+        self
+    }
+}
+impl PartialEq for dyn TriKeyRef + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+impl Eq for dyn TriKeyRef + '_ {}
+impl std::hash::Hash for dyn TriKeyRef + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (app, p2, p1, w) = self.parts();
+        app.hash(state);
+        p2.hash(state);
+        p1.hash(state);
+        w.hash(state);
+    }
+}
 
 #[derive(Debug, Default)]
 struct VolatileStaging {
-    unigrams: HashMap<UnigramKey, StagingEntry>,
-    bigrams: HashMap<BigramKey, StagingEntry>,
-    trigrams: HashMap<TrigramKey, StagingEntry>,
+    unigrams: HashMap<UnigramKey, CompactStagingEntry>,
+    bigrams: HashMap<BigramKey, CompactStagingEntry>,
+    trigrams: HashMap<TrigramKey, CompactStagingEntry>,
     /// In-memory rejection counts for non-promoted (e.g. base-lexicon) suggestions.
     /// Never persisted to disk so the 3-session persistence rule is strictly preserved.
     unpromoted_unigram_rejects: HashMap<UnigramKey, u32>,
@@ -122,6 +275,14 @@ struct PersistedProfile {
     schema_version: u32,
     current_session: u64,
     promoted: PromotedData,
+}
+
+/// Zero-clone borrowed serialization view matching `PersistedProfile` byte-for-byte in bincode.
+#[derive(Serialize)]
+struct PersistedProfileRef<'a> {
+    schema_version: u32,
+    current_session: u64,
+    promoted: &'a PromotedData,
 }
 
 /// Human-readable JSON export structure (promoted entries only; sorted deterministically).
@@ -195,21 +356,6 @@ impl LocalStyleProfile {
         let db = Database::create(db_path)
             .map_err(|e| StyleProfileError::Database(format!("open redb failed: {e}")))?;
 
-        // Ensure the profile table exists on disk.
-        {
-            let write_txn = db
-                .begin_write()
-                .map_err(|e| StyleProfileError::Database(format!("begin write failed: {e}")))?;
-            {
-                let _table = write_txn
-                    .open_table(PROFILE_TABLE)
-                    .map_err(|e| StyleProfileError::Database(format!("open table failed: {e}")))?;
-            }
-            write_txn
-                .commit()
-                .map_err(|e| StyleProfileError::Database(format!("commit init failed: {e}")))?;
-        }
-
         let loaded = load_persisted_blob(&db)?;
         let (current_session, promoted) = match loaded {
             Some(persisted) => {
@@ -225,7 +371,21 @@ impl LocalStyleProfile {
                     persisted.promoted,
                 )
             }
-            None => (1, PromotedData::default()),
+            None => {
+                // Ensure the profile table exists on first creation without fsyncing on every warm boot.
+                let write_txn = db
+                    .begin_write()
+                    .map_err(|e| StyleProfileError::Database(format!("begin write failed: {e}")))?;
+                {
+                    let _table = write_txn.open_table(PROFILE_TABLE).map_err(|e| {
+                        StyleProfileError::Database(format!("open table failed: {e}"))
+                    })?;
+                }
+                write_txn
+                    .commit()
+                    .map_err(|e| StyleProfileError::Database(format!("commit init failed: {e}")))?;
+                (1, PromotedData::default())
+            }
         };
 
         Ok(Self {
@@ -248,22 +408,18 @@ impl LocalStyleProfile {
         })
     }
 
-    /// Serializes promoted entries, encrypts them with DPAPI, and commits the ciphertext
-    /// blob to `redb`. No-op for [`Self::in_memory`] profiles.
+    /// Serializes promoted entries (zero clones), encrypts them with DPAPI, and commits the
+    /// ciphertext blob to `redb`. No-op for [`Self::in_memory`] profiles.
     pub fn flush(&self) -> Result<(), CoreError> {
         let Some(db) = self.db.as_ref() else {
             self.dirty.store(false, Ordering::Relaxed);
             return Ok(());
         };
 
-        let persisted = PersistedProfile {
+        let persisted = PersistedProfileRef {
             schema_version: PROFILE_SCHEMA_VERSION,
             current_session: self.current_session,
-            promoted: PromotedData {
-                unigrams: self.promoted.unigrams.clone(),
-                bigrams: self.promoted.bigrams.clone(),
-                trigrams: self.promoted.trigrams.clone(),
-            },
+            promoted: &self.promoted,
         };
 
         let serialized = bincode::serialize(&persisted)
@@ -295,28 +451,45 @@ impl LocalStyleProfile {
         Ok(())
     }
 
+    /// Flushes to disk only when promoted data has changed since the last flush.
+    pub fn flush_if_dirty(&self) -> Result<(), CoreError> {
+        if self.dirty.load(Ordering::Acquire) {
+            self.flush()
+        } else {
+            Ok(())
+        }
+    }
+
     /// Returns `true` if `word` has passed the 3-session gate and is persisted for `app`.
     pub fn is_persisted_word(&self, app: AppCategory, word: &str) -> bool {
+        if self.promoted.unigrams.is_empty() {
+            return false;
+        }
         let raw = word.trim();
         if raw.is_empty() || pii::is_sensitive_or_pii(raw) {
             return false;
         }
-        let norm = normalize_token(raw);
+        let norm = normalize_token_cow(raw);
         if norm.is_empty() {
             return false;
         }
-        self.promoted.unigrams.contains_key(&(app, norm))
+        let key: &(dyn UniKeyRef + '_) = &(app, norm.as_ref());
+        self.promoted.unigrams.contains_key(key)
     }
 
     /// Returns `true` if bigram `(app, prev -> word)` has passed the 3-session gate.
     pub fn is_persisted_bigram(&self, app: AppCategory, prev: &str, word: &str) -> bool {
-        let Some(p) = sanitize_and_normalize(prev) else {
+        if self.promoted.bigrams.is_empty() {
+            return false;
+        }
+        let Some(p) = sanitize_and_normalize_cow(prev) else {
             return false;
         };
-        let Some(w) = sanitize_and_normalize(word) else {
+        let Some(w) = sanitize_and_normalize_cow(word) else {
             return false;
         };
-        self.promoted.bigrams.contains_key(&(app, p, w))
+        let key: &(dyn BiKeyRef + '_) = &(app, p.as_ref(), w.as_ref());
+        self.promoted.bigrams.contains_key(key)
     }
 
     /// Returns `true` if trigram `(app, prev2, prev1 -> word)` has passed the 3-session gate.
@@ -327,24 +500,32 @@ impl LocalStyleProfile {
         prev1: &str,
         word: &str,
     ) -> bool {
-        let Some(p2) = sanitize_and_normalize(prev2) else {
+        if self.promoted.trigrams.is_empty() {
+            return false;
+        }
+        let Some(p2) = sanitize_and_normalize_cow(prev2) else {
             return false;
         };
-        let Some(p1) = sanitize_and_normalize(prev1) else {
+        let Some(p1) = sanitize_and_normalize_cow(prev1) else {
             return false;
         };
-        let Some(w) = sanitize_and_normalize(word) else {
+        let Some(w) = sanitize_and_normalize_cow(word) else {
             return false;
         };
-        self.promoted.trigrams.contains_key(&(app, p2, p1, w))
+        let key: &(dyn TriKeyRef + '_) = &(app, p2.as_ref(), p1.as_ref(), w.as_ref());
+        self.promoted.trigrams.contains_key(key)
     }
 
     /// Returns `true` if `word` is currently sitting in volatile staging for `app`.
     pub fn is_staged_word(&self, app: AppCategory, word: &str) -> bool {
-        let Some(norm) = sanitize_and_normalize(word) else {
+        if self.staging.unigrams.is_empty() {
+            return false;
+        }
+        let Some(norm) = sanitize_and_normalize_cow(word) else {
             return false;
         };
-        self.staging.unigrams.contains_key(&(app, norm))
+        let key: &(dyn UniKeyRef + '_) = &(app, norm.as_ref());
+        self.staging.unigrams.contains_key(key)
     }
 
     /// Returns the active monotonic session counter.
@@ -372,50 +553,52 @@ impl LocalStyleProfile {
     }
 
     /// Observes a single key against promoted/staging maps, enforcing the 3-session gate.
-    /// Returns `true` if the key is now promoted (either previously or newly promoted).
-    fn observe_key<K>(
-        promoted: &mut HashMap<K, PromotedEntry>,
-        staging: &mut HashMap<K, StagingEntry>,
+    /// Returns a mutable reference to the `PromotedEntry` if the key is now promoted.
+    fn observe_key<'a, K>(
+        promoted: &'a mut HashMap<K, PromotedEntry>,
+        staging: &mut HashMap<K, CompactStagingEntry>,
         unpromoted_rejects: &mut HashMap<K, u32>,
         key: K,
         current_session: u64,
         dirty: &AtomicBool,
-    ) -> bool
+    ) -> Option<&'a mut PromotedEntry>
     where
-        K: Eq + std::hash::Hash + Clone,
+        K: Eq + std::hash::Hash,
     {
-        if let Some(entry) = promoted.get_mut(&key) {
+        if promoted.contains_key(&key) {
+            let entry = promoted.get_mut(&key)?;
             entry.count = entry.count.saturating_add(1);
             entry.last_session = current_session;
             dirty.store(true, Ordering::Relaxed);
-            return true;
+            return Some(entry);
         }
 
-        let should_promote = {
-            let staged = staging.entry(key.clone()).or_default();
-            staged.seen_sessions.insert(current_session);
-            staged.count = staged.count.saturating_add(1);
-            staged.seen_sessions.len() >= MIN_SESSIONS_FOR_PROMOTION
+        let should_promote = if let Some(staged) = staging.get_mut(&key) {
+            staged.record(current_session)
+        } else {
+            let mut fresh = CompactStagingEntry::default();
+            let ready = fresh.record(current_session);
+            staging.insert(key, fresh);
+            // Newly inserted entry can only have 1 session < MIN_SESSIONS_FOR_PROMOTION (3).
+            debug_assert!(!ready);
+            return None;
         };
 
         if should_promote {
-            if let Some(staged) = staging.remove(&key) {
-                let prior_rejects = unpromoted_rejects.remove(&key).unwrap_or(0);
-                promoted.insert(
-                    key,
-                    PromotedEntry {
-                        count: staged.count,
-                        accepted: 0,
-                        rejected: prior_rejects,
-                        last_session: current_session,
-                    },
-                );
+            if let Some((owned_key, staged)) = staging.remove_entry(&key) {
+                let prior_rejects = unpromoted_rejects.remove(&owned_key).unwrap_or(0);
+                let entry = promoted.entry(owned_key).or_insert(PromotedEntry {
+                    count: staged.count,
+                    accepted: 0,
+                    rejected: prior_rejects,
+                    last_session: current_session,
+                });
                 dirty.store(true, Ordering::Relaxed);
-                return true;
+                return Some(entry);
             }
         }
 
-        false
+        None
     }
 }
 
@@ -442,7 +625,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.unigrams,
             &mut self.staging.unigrams,
             &mut self.staging.unpromoted_unigram_rejects,
-            (app, norm_word.clone()),
+            UnigramKey((app, norm_word.clone())),
             session,
             &self.dirty,
         );
@@ -459,7 +642,7 @@ impl StyleProfileStore for LocalStyleProfile {
             &mut self.promoted.bigrams,
             &mut self.staging.bigrams,
             &mut self.staging.unpromoted_bigram_rejects,
-            (app, prev1.clone(), norm_word.clone()),
+            BigramKey((app, prev1.clone(), norm_word.clone())),
             session,
             &self.dirty,
         );
@@ -471,7 +654,7 @@ impl StyleProfileStore for LocalStyleProfile {
                     &mut self.promoted.trigrams,
                     &mut self.staging.trigrams,
                     &mut self.staging.unpromoted_trigram_rejects,
-                    (app, prev2, prev1, norm_word),
+                    TrigramKey((app, prev2, prev1, norm_word)),
                     session,
                     &self.dirty,
                 );
@@ -486,21 +669,18 @@ impl StyleProfileStore for LocalStyleProfile {
 
         let session = self.current_session;
 
-        // Unigram: enforce 3-session promotion gate; boost accepted counter if promoted.
-        let uni_key = (app, norm_word.clone());
-        if Self::observe_key(
+        // Unigram: enforce 3-session promotion gate; boost accepted counter directly on hit.
+        if let Some(entry) = Self::observe_key(
             &mut self.promoted.unigrams,
             &mut self.staging.unigrams,
             &mut self.staging.unpromoted_unigram_rejects,
-            uni_key.clone(),
+            UnigramKey((app, norm_word.clone())),
             session,
             &self.dirty,
         ) {
-            if let Some(entry) = self.promoted.unigrams.get_mut(&uni_key) {
-                entry.accepted = entry.accepted.saturating_add(1);
-                entry.last_session = session;
-                self.dirty.store(true, Ordering::Relaxed);
-            }
+            entry.accepted = entry.accepted.saturating_add(1);
+            entry.last_session = session;
+            self.dirty.store(true, Ordering::Relaxed);
         }
 
         // Bigram & Trigram
@@ -511,39 +691,33 @@ impl StyleProfileStore for LocalStyleProfile {
             return;
         };
 
-        let bi_key = (app, prev1.clone(), norm_word.clone());
-        if Self::observe_key(
+        if let Some(entry) = Self::observe_key(
             &mut self.promoted.bigrams,
             &mut self.staging.bigrams,
             &mut self.staging.unpromoted_bigram_rejects,
-            bi_key.clone(),
+            BigramKey((app, prev1.clone(), norm_word.clone())),
             session,
             &self.dirty,
         ) {
-            if let Some(entry) = self.promoted.bigrams.get_mut(&bi_key) {
-                entry.accepted = entry.accepted.saturating_add(1);
-                entry.last_session = session;
-                self.dirty.store(true, Ordering::Relaxed);
-            }
+            entry.accepted = entry.accepted.saturating_add(1);
+            entry.last_session = session;
+            self.dirty.store(true, Ordering::Relaxed);
         }
 
         if prev_words.len() >= 2 {
             let prev2_raw = &prev_words[prev_words.len() - 2];
             if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
-                let tri_key = (app, prev2, prev1, norm_word);
-                if Self::observe_key(
+                if let Some(entry) = Self::observe_key(
                     &mut self.promoted.trigrams,
                     &mut self.staging.trigrams,
                     &mut self.staging.unpromoted_trigram_rejects,
-                    tri_key.clone(),
+                    TrigramKey((app, prev2, prev1, norm_word)),
                     session,
                     &self.dirty,
                 ) {
-                    if let Some(entry) = self.promoted.trigrams.get_mut(&tri_key) {
-                        entry.accepted = entry.accepted.saturating_add(1);
-                        entry.last_session = session;
-                        self.dirty.store(true, Ordering::Relaxed);
-                    }
+                    entry.accepted = entry.accepted.saturating_add(1);
+                    entry.last_session = session;
+                    self.dirty.store(true, Ordering::Relaxed);
                 }
             }
         }
@@ -557,18 +731,17 @@ impl StyleProfileStore for LocalStyleProfile {
         let session = self.current_session;
 
         // Unigram
-        let uni_key = (app, norm_word.clone());
-        if let Some(entry) = self.promoted.unigrams.get_mut(&uni_key) {
+        let uni_ref: &(dyn UniKeyRef + '_) = &(app, norm_word.as_str());
+        if let Some(entry) = self.promoted.unigrams.get_mut(uni_ref) {
             entry.rejected = entry.rejected.saturating_add(1);
             entry.last_session = session;
             self.dirty.store(true, Ordering::Relaxed);
-        } else {
-            let counter = self
-                .staging
-                .unpromoted_unigram_rejects
-                .entry(uni_key)
-                .or_insert(0);
+        } else if let Some(counter) = self.staging.unpromoted_unigram_rejects.get_mut(uni_ref) {
             *counter = counter.saturating_add(1);
+        } else {
+            self.staging
+                .unpromoted_unigram_rejects
+                .insert(UnigramKey((app, norm_word.clone())), 1);
         }
 
         // Bigram & Trigram
@@ -579,79 +752,150 @@ impl StyleProfileStore for LocalStyleProfile {
             return;
         };
 
-        let bi_key = (app, prev1.clone(), norm_word.clone());
-        if let Some(entry) = self.promoted.bigrams.get_mut(&bi_key) {
+        let bi_ref: &(dyn BiKeyRef + '_) = &(app, prev1.as_str(), norm_word.as_str());
+        if let Some(entry) = self.promoted.bigrams.get_mut(bi_ref) {
             entry.rejected = entry.rejected.saturating_add(1);
             entry.last_session = session;
             self.dirty.store(true, Ordering::Relaxed);
-        } else {
-            let counter = self
-                .staging
-                .unpromoted_bigram_rejects
-                .entry(bi_key)
-                .or_insert(0);
+        } else if let Some(counter) = self.staging.unpromoted_bigram_rejects.get_mut(bi_ref) {
             *counter = counter.saturating_add(1);
+        } else {
+            self.staging
+                .unpromoted_bigram_rejects
+                .insert(BigramKey((app, prev1.clone(), norm_word.clone())), 1);
         }
 
         if prev_words.len() >= 2 {
             let prev2_raw = &prev_words[prev_words.len() - 2];
             if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
-                let tri_key = (app, prev2, prev1, norm_word);
-                if let Some(entry) = self.promoted.trigrams.get_mut(&tri_key) {
+                let tri_ref: &(dyn TriKeyRef + '_) =
+                    &(app, prev2.as_str(), prev1.as_str(), norm_word.as_str());
+                if let Some(entry) = self.promoted.trigrams.get_mut(tri_ref) {
                     entry.rejected = entry.rejected.saturating_add(1);
                     entry.last_session = session;
                     self.dirty.store(true, Ordering::Relaxed);
-                } else {
-                    let counter = self
-                        .staging
-                        .unpromoted_trigram_rejects
-                        .entry(tri_key)
-                        .or_insert(0);
+                } else if let Some(counter) =
+                    self.staging.unpromoted_trigram_rejects.get_mut(tri_ref)
+                {
                     *counter = counter.saturating_add(1);
+                } else {
+                    self.staging
+                        .unpromoted_trigram_rejects
+                        .insert(TrigramKey((app, prev2, prev1, norm_word)), 1);
                 }
             }
         }
     }
 
     fn score_boost(&self, app: AppCategory, prev_words: &[String], candidate: &str) -> f32 {
-        let Some(norm_cand) = sanitize_and_normalize(candidate) else {
+        let has_uni =
+            !self.promoted.unigrams.is_empty() || !self.staging.unpromoted_unigram_rejects.is_empty();
+        let has_bi =
+            !self.promoted.bigrams.is_empty() || !self.staging.unpromoted_bigram_rejects.is_empty();
+        let has_tri = !self.promoted.trigrams.is_empty()
+            || !self.staging.unpromoted_trigram_rejects.is_empty();
+
+        // Ultra-fast O(1) short-circuit when profile has no entries yet (0 allocs, 0 PII scans!).
+        if !has_uni && !has_bi && !has_tri {
             return 0.0;
-        };
-
-        let mut total = 0.0f32;
-
-        // 1. Unigram contribution
-        let uni_key = (app, norm_cand.clone());
-        if let Some(entry) = self.promoted.unigrams.get(&uni_key) {
-            total += compute_entry_boost(entry, UNIGRAM_ORDER_WEIGHT);
-        } else if let Some(&rejects) = self.staging.unpromoted_unigram_rejects.get(&uni_key) {
-            total -= unpromoted_reject_penalty(rejects, UNIGRAM_ORDER_WEIGHT);
         }
 
-        // 2. Bigram & Trigram contribution
-        if let Some(prev1_raw) = prev_words.last() {
-            if let Some(prev1) = sanitize_and_normalize(prev1_raw) {
-                let bi_key = (app, prev1.clone(), norm_cand.clone());
-                if let Some(entry) = self.promoted.bigrams.get(&bi_key) {
-                    total += compute_entry_boost(entry, BIGRAM_ORDER_WEIGHT);
-                } else if let Some(&rejects) = self.staging.unpromoted_bigram_rejects.get(&bi_key) {
-                    total -= unpromoted_reject_penalty(rejects, BIGRAM_ORDER_WEIGHT);
-                }
+        let cand_trimmed = candidate.trim();
+        if cand_trimmed.is_empty() {
+            return 0.0;
+        }
+        let norm_cand = normalize_token_cow(cand_trimmed);
+        if norm_cand.is_empty() {
+            return 0.0;
+        }
 
-                if prev_words.len() >= 2 {
-                    let prev2_raw = &prev_words[prev_words.len() - 2];
-                    if let Some(prev2) = sanitize_and_normalize(prev2_raw) {
-                        let tri_key = (app, prev2, prev1, norm_cand);
-                        if let Some(entry) = self.promoted.trigrams.get(&tri_key) {
-                            total += compute_entry_boost(entry, TRIGRAM_ORDER_WEIGHT);
-                        } else if let Some(&rejects) =
-                            self.staging.unpromoted_trigram_rejects.get(&tri_key)
-                        {
-                            total -= unpromoted_reject_penalty(rejects, TRIGRAM_ORDER_WEIGHT);
+        let mut total = 0.0f32;
+        let mut any_hit = false;
+
+        // 1. Unigram contribution (zero-allocation borrowed lookup!)
+        if has_uni {
+            let uni_key: &(dyn UniKeyRef + '_) = &(app, norm_cand.as_ref());
+            if let Some(entry) = self.promoted.unigrams.get(uni_key) {
+                total += compute_entry_boost(entry, UNIGRAM_ORDER_WEIGHT);
+                any_hit = true;
+            } else if let Some(&rejects) = self.staging.unpromoted_unigram_rejects.get(uni_key) {
+                total -= unpromoted_reject_penalty(rejects, UNIGRAM_ORDER_WEIGHT);
+                any_hit = true;
+            }
+        }
+
+        // 2. Bigram & Trigram contribution (only touched when maps are non-empty!)
+        if has_bi || has_tri {
+            if let Some(prev1_raw) = prev_words.last() {
+                let p1_trimmed = prev1_raw.trim();
+                if !p1_trimmed.is_empty() {
+                    let prev1 = normalize_token_cow(p1_trimmed);
+                    if !prev1.is_empty() {
+                        let mut p1_hit = false;
+                        if has_bi {
+                            let bi_key: &(dyn BiKeyRef + '_) =
+                                &(app, prev1.as_ref(), norm_cand.as_ref());
+                            if let Some(entry) = self.promoted.bigrams.get(bi_key) {
+                                if !pii::is_sensitive_or_pii(p1_trimmed) {
+                                    total += compute_entry_boost(entry, BIGRAM_ORDER_WEIGHT);
+                                    any_hit = true;
+                                    p1_hit = true;
+                                }
+                            } else if let Some(&rejects) =
+                                self.staging.unpromoted_bigram_rejects.get(bi_key)
+                            {
+                                if !pii::is_sensitive_or_pii(p1_trimmed) {
+                                    total -= unpromoted_reject_penalty(rejects, BIGRAM_ORDER_WEIGHT);
+                                    any_hit = true;
+                                    p1_hit = true;
+                                }
+                            }
+                        }
+
+                        if has_tri && prev_words.len() >= 2 {
+                            let p2_trimmed = prev_words[prev_words.len() - 2].trim();
+                            if !p2_trimmed.is_empty() {
+                                let prev2 = normalize_token_cow(p2_trimmed);
+                                if !prev2.is_empty() {
+                                    let tri_key: &(dyn TriKeyRef + '_) = &(
+                                        app,
+                                        prev2.as_ref(),
+                                        prev1.as_ref(),
+                                        norm_cand.as_ref(),
+                                    );
+                                    if let Some(entry) = self.promoted.trigrams.get(tri_key) {
+                                        if (p1_hit || !pii::is_sensitive_or_pii(p1_trimmed))
+                                            && !pii::is_sensitive_or_pii(p2_trimmed)
+                                        {
+                                            total +=
+                                                compute_entry_boost(entry, TRIGRAM_ORDER_WEIGHT);
+                                            any_hit = true;
+                                        }
+                                    } else if let Some(&rejects) =
+                                        self.staging.unpromoted_trigram_rejects.get(tri_key)
+                                    {
+                                        if (p1_hit || !pii::is_sensitive_or_pii(p1_trimmed))
+                                            && !pii::is_sensitive_or_pii(p2_trimmed)
+                                        {
+                                            total -= unpromoted_reject_penalty(
+                                                rejects,
+                                                TRIGRAM_ORDER_WEIGHT,
+                                            );
+                                            any_hit = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+
+        // Verify candidate PII only on a map hit (PII never enters maps, so this preserves
+        // exact edge-case behavior for mixed-case secrets whose lowercase form might be in map).
+        if !any_hit || pii::is_sensitive_or_pii(cand_trimmed) {
+            return 0.0;
         }
 
         total.clamp(MIN_SCORE_BOOST, MAX_SCORE_BOOST)
@@ -692,7 +936,7 @@ impl StyleProfileStore for LocalStyleProfile {
             .promoted
             .unigrams
             .iter()
-            .map(|((app, word), e)| ExportedUnigram {
+            .map(|(UnigramKey((app, word)), e)| ExportedUnigram {
                 app: *app,
                 word: word.clone(),
                 count: e.count,
@@ -707,7 +951,7 @@ impl StyleProfileStore for LocalStyleProfile {
             .promoted
             .bigrams
             .iter()
-            .map(|((app, prev, word), e)| ExportedBigram {
+            .map(|(BigramKey((app, prev, word)), e)| ExportedBigram {
                 app: *app,
                 prev: prev.clone(),
                 word: word.clone(),
@@ -725,7 +969,7 @@ impl StyleProfileStore for LocalStyleProfile {
             .promoted
             .trigrams
             .iter()
-            .map(|((app, prev2, prev1, word), e)| ExportedTrigram {
+            .map(|(TrigramKey((app, prev2, prev1, word)), e)| ExportedTrigram {
                 app: *app,
                 prev2: prev2.clone(),
                 prev1: prev1.clone(),
@@ -761,22 +1005,32 @@ impl StyleProfileStore for LocalStyleProfile {
 /// Filters raw token via PII/secret detector BEFORE Turkish normalization.
 #[inline]
 fn sanitize_and_normalize(raw: &str) -> Option<String> {
+    sanitize_and_normalize_cow(raw).map(Cow::into_owned)
+}
+
+#[inline]
+fn sanitize_and_normalize_cow(raw: &str) -> Option<Cow<'_, str>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || pii::is_sensitive_or_pii(trimmed) {
         return None;
     }
-    let normalized = normalize_token(trimmed);
+    let normalized = normalize_token_cow(trimmed);
     if normalized.is_empty() {
         return None;
     }
     Some(normalized)
 }
 
-/// Turkish-safe normalization: apostrophe unification + strict Turkish lowercase (`I -> ı`, `İ -> i`).
+/// Zero-allocation Turkish normalization returning `Cow::Borrowed` for already-normalized tokens.
 #[inline]
-fn normalize_token(token: &str) -> String {
-    let unified = normalize_apostrophes(token);
-    tr_to_lowercase(&unified)
+fn normalize_token_cow(token: &str) -> Cow<'_, str> {
+    match normalize_apostrophes_cow(token) {
+        Cow::Borrowed(s) => tr_to_lowercase_cow(s),
+        Cow::Owned(s) => match tr_to_lowercase_cow(&s) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(low) => Cow::Owned(low),
+        },
+    }
 }
 
 /// Computes smooth, acceptance/rejection-weighted reranking boost for a promoted entry.

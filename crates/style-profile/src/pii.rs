@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use core_types::{is_apostrophe, tr_to_lowercase};
+use core_types::{is_apostrophe, tr_to_lowercase_cow};
 
 /// Known API key, token, and credential prefixes that must always be rejected.
 const SECRET_PREFIXES: &[&str] = &[
@@ -90,10 +90,24 @@ pub fn is_valid_tckn(s: &str) -> bool {
 }
 
 /// Validates a Turkish IBAN (`TR` + 24 digits, ignoring ASCII whitespace) using the
-/// full ISO 7064 Mod-97-10 checksum algorithm.
+/// full ISO 7064 Mod-97-10 checksum algorithm (zero heap allocations).
 pub fn is_valid_tr_iban(s: &str) -> bool {
-    let compact: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if compact.len() != 26 {
+    if s.len() < 26 {
+        return false;
+    }
+    let mut compact = [0u8; 26];
+    let mut len = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if len >= 26 {
+            return false;
+        }
+        compact[len] = b;
+        len += 1;
+    }
+    if len != 26 {
         return false;
     }
     if !compact[0].eq_ignore_ascii_case(&b'T') || !compact[1].eq_ignore_ascii_case(&b'R') {
@@ -125,30 +139,61 @@ fn update_iban_mod97(mut rem: u32, byte: u8) -> u32 {
 }
 
 /// Returns `true` if `s` looks like a Turkish IBAN prefix (`TR` followed by >= 16 digits,
-/// ignoring spaces and hyphens), regardless of checksum validity.
+/// ignoring spaces and hyphens), regardless of checksum validity (zero heap allocations).
+#[inline]
 fn is_tr_iban_like(s: &str) -> bool {
-    let compact: Vec<u8> = s
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace() && *b != b'-')
-        .collect();
-    compact.len() >= 18
-        && compact[0].eq_ignore_ascii_case(&b'T')
-        && compact[1].eq_ignore_ascii_case(&b'R')
-        && compact[2..].iter().all(|b| b.is_ascii_digit())
+    if s.len() < 18 {
+        return false;
+    }
+    let mut seen = 0usize;
+    for b in s.bytes() {
+        if b.is_ascii_whitespace() || b == b'-' {
+            continue;
+        }
+        match seen {
+            0 => {
+                if !b.eq_ignore_ascii_case(&b'T') {
+                    return false;
+                }
+            }
+            1 => {
+                if !b.eq_ignore_ascii_case(&b'R') {
+                    return false;
+                }
+            }
+            _ => {
+                if !b.is_ascii_digit() {
+                    return false;
+                }
+            }
+        }
+        seen += 1;
+    }
+    seen >= 18
 }
 
 /// Validates a payment card number (13–19 ASCII digits, allowing spaces and `-`)
-/// using the Luhn checksum algorithm.
+/// using the Luhn checksum algorithm (zero heap allocations).
 pub fn is_valid_luhn_card(s: &str) -> bool {
     let trimmed = s.trim();
-    if trimmed.is_empty() {
+    if trimmed.len() < 13 || !trimmed.as_bytes()[0].is_ascii_digit() {
         return false;
     }
 
-    let mut digits = Vec::with_capacity(20);
+    let mut digits = [0u8; 19];
+    let mut len = 0usize;
+    let mut all_zero = true;
     for b in trimmed.bytes() {
         if b.is_ascii_digit() {
-            digits.push(b - b'0');
+            if len >= 19 {
+                return false;
+            }
+            let d = b - b'0';
+            if d != 0 {
+                all_zero = false;
+            }
+            digits[len] = d;
+            len += 1;
         } else if b == b' ' || b == b'-' {
             continue;
         } else {
@@ -156,15 +201,12 @@ pub fn is_valid_luhn_card(s: &str) -> bool {
         }
     }
 
-    if !(13..=19).contains(&digits.len()) {
-        return false;
-    }
-    if digits.iter().all(|&d| d == 0) {
+    if len < 13 || all_zero {
         return false;
     }
 
     let mut sum: u32 = 0;
-    for (idx, &d) in digits.iter().rev().enumerate() {
+    for (idx, &d) in digits[..len].iter().rev().enumerate() {
         let mut val = u32::from(d);
         if idx % 2 == 1 {
             val *= 2;
@@ -179,13 +221,37 @@ pub fn is_valid_luhn_card(s: &str) -> bool {
 
 /// Computes the Shannon entropy of `s` in bits per Unicode scalar value (`char`).
 ///
-/// Returns `0.0` for empty strings.
+/// Uses zero-allocation stack histograms for ASCII and typical Turkish strings.
 pub fn shannon_entropy(s: &str) -> f64 {
-    let mut counts: HashMap<char, usize> = HashMap::new();
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut ascii = [0u32; 128];
+    let mut non_ascii = [('\0', 0u32); 32];
+    let mut non_ascii_len = 0usize;
+    let mut overflow: Option<HashMap<char, u32>> = None;
     let mut total: usize = 0;
+
     for ch in s.chars() {
-        *counts.entry(ch).or_insert(0) += 1;
         total += 1;
+        let cp = ch as u32;
+        if cp < 128 {
+            ascii[cp as usize] += 1;
+        } else if let Some(map) = overflow.as_mut() {
+            *map.entry(ch).or_insert(0) += 1;
+        } else if let Some(slot) = non_ascii[..non_ascii_len].iter_mut().find(|(c, _)| *c == ch) {
+            slot.1 += 1;
+        } else if non_ascii_len < non_ascii.len() {
+            non_ascii[non_ascii_len] = (ch, 1);
+            non_ascii_len += 1;
+        } else {
+            let mut map = HashMap::with_capacity(48);
+            for &(c, cnt) in &non_ascii {
+                map.insert(c, cnt);
+            }
+            *map.entry(ch).or_insert(0) += 1;
+            overflow = Some(map);
+        }
     }
 
     if total == 0 {
@@ -193,42 +259,62 @@ pub fn shannon_entropy(s: &str) -> f64 {
     }
 
     let n = total as f64;
-    let entropy: f64 = counts
-        .values()
-        .map(|&count| {
+    let mut entropy = 0.0f64;
+    for &count in &ascii {
+        if count > 0 {
             let p = (count as f64) / n;
-            -p * p.log2()
-        })
-        .sum();
+            entropy -= p * p.log2();
+        }
+    }
+    if let Some(map) = overflow {
+        for &count in map.values() {
+            let p = (count as f64) / n;
+            entropy -= p * p.log2();
+        }
+    } else {
+        for &(_, count) in &non_ascii[..non_ascii_len] {
+            let p = (count as f64) / n;
+            entropy -= p * p.log2();
+        }
+    }
     entropy.max(0.0)
 }
 
 /// Returns `true` if `s` is a pure numeric token (OTP, PIN, 11-digit ID, numeric phone/card-like
 /// digit sequence).
+#[inline]
 fn is_numeric_pii_or_otp(s: &str) -> bool {
-    // Any purely ASCII-digit token (covers 4-digit PINs, 6-digit OTPs, 11-digit TCKNs, etc.)
-    if s.bytes().all(|b| b.is_ascii_digit()) {
-        return true;
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
     }
-
-    // Formatted digit-only sequences (spaces, hyphens, dots) with >= 4 digits (e.g. "482 910",
-    // "0532-123-45-67", "100 000 001 46", "4111-1111-1111-1112").
+    // Fast rejection for normal alphabetic words on byte 0.
+    let b0 = bytes[0];
+    if !(b0.is_ascii_digit() || matches!(b0, b' ' | b'-' | b'.')) {
+        return false;
+    }
+    let mut all_digits = true;
     let mut digit_count = 0usize;
-    for b in s.bytes() {
+    for &b in bytes {
         if b.is_ascii_digit() {
             digit_count += 1;
         } else if matches!(b, b' ' | b'-' | b'.') {
-            continue;
+            all_digits = false;
         } else {
             return false;
         }
     }
-    digit_count >= 4
+    all_digits || digit_count >= 4
 }
 
 /// Returns `true` if `s` looks like a URL or web domain.
+#[inline]
 fn is_url_like(s: &str) -> bool {
-    let lower = tr_to_lowercase(s);
+    // Every URL marker and TLD suffix requires ASCII '.' or ':'.
+    if !s.as_bytes().iter().any(|&b| b == b'.' || b == b':') {
+        return false;
+    }
+    let lower = tr_to_lowercase_cow(s);
     if lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("ftp://")
@@ -306,31 +392,26 @@ pub fn is_sensitive_or_pii(token: &str) -> bool {
     }
 
     // 1. Emails
-    if trimmed.contains('@') {
+    if trimmed.as_bytes().contains(&b'@') {
         return true;
     }
 
-    // 2. Turkish Kimlik Numarası (valid checksum or any 11-digit / pure numeric OTP/PIN)
-    if is_valid_tckn(trimmed) || is_numeric_pii_or_otp(trimmed) {
+    // 2. Numeric PII / OTP / PIN / TCKN / Luhn cards (subsumes `is_valid_tckn` and `is_valid_luhn_card`)
+    if is_numeric_pii_or_otp(trimmed) {
         return true;
     }
 
-    // 3. Turkish IBAN (valid ISO 7064 Mod-97-10 or any TR + >=16 digits)
-    if is_valid_tr_iban(trimmed) || is_tr_iban_like(trimmed) {
+    // 3. Turkish IBAN (subsumes `is_valid_tr_iban`: any `TR` + >=16 digits)
+    if is_tr_iban_like(trimmed) {
         return true;
     }
 
-    // 4. Luhn payment card numbers
-    if is_valid_luhn_card(trimmed) {
-        return true;
-    }
-
-    // 5. URLs & domains
+    // 4. URLs & domains
     if is_url_like(trimmed) {
         return true;
     }
 
-    // 6. High-entropy tokens, API key prefixes, and mixed password-like tokens
+    // 5. High-entropy tokens, API key prefixes, and mixed password-like tokens
     if is_secret_or_password_like(trimmed) {
         return true;
     }

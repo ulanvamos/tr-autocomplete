@@ -1,9 +1,9 @@
 //! Single canonical NFC-normalized, grapheme-safe shadow input buffer.
 
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{is_nfc_quick, IsNormalized, UnicodeNormalization};
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::tr_unicode::{is_apostrophe, tokenize_turkish};
+use crate::tr_unicode::{is_apostrophe, normalize_apostrophes_cow, tr_to_lowercase};
 use crate::types::AcceptedEdit;
 
 /// Maximum number of characters retained in the rolling shadow buffer.
@@ -37,6 +37,18 @@ impl InputState {
         &self.buffer
     }
 
+    /// Returns a zero-allocation slice covering the trailing `count` extended grapheme clusters.
+    #[inline]
+    pub fn trailing_graphemes(&self, count: usize) -> &str {
+        if count == 0 || self.buffer.is_empty() {
+            return "";
+        }
+        match self.buffer.grapheme_indices(true).rev().nth(count - 1) {
+            Some((idx, _)) => &self.buffer[idx..],
+            None => &self.buffer,
+        }
+    }
+
     /// Returns `true` if the buffer is currently desynchronized (e.g. after arrow-key or mouse
     /// cursor movement) and waiting for a word boundary or explicit resync.
     #[inline]
@@ -53,7 +65,12 @@ impl InputState {
     /// Replaces the shadow buffer with verified text (e.g. read from UI Automation) and marks
     /// the state synchronized.
     pub fn set_synced_text(&mut self, text: &str) {
-        self.buffer = text.nfc().collect();
+        if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes {
+            self.buffer.clear();
+            self.buffer.push_str(text);
+        } else {
+            self.buffer = text.nfc().collect();
+        }
         self.trim_to_capacity();
         self.desynced = false;
         self.last_accepted = None;
@@ -70,22 +87,54 @@ impl InputState {
         }
         self.last_accepted = None;
 
-        for ch in text.nfc() {
-            if self.desynced {
-                if !ch.is_alphanumeric() && !is_apostrophe(ch) {
-                    self.desynced = false;
-                    self.buffer.clear();
-                    self.buffer.push(ch);
-                }
-                continue;
-            }
-            self.buffer.push(ch);
+        // Ultra-fast ASCII path (zero NFC pass, zero full-buffer reallocation!)
+        if !self.desynced && text.is_ascii() {
+            self.buffer.push_str(text);
+            self.trim_to_capacity();
+            return;
         }
 
-        // Re-normalize trailing combining marks with the preceding base character into NFC.
-        if !self.buffer.is_empty() {
+        let mut needs_renorm = false;
+        if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes {
+            for ch in text.chars() {
+                if self.desynced {
+                    if !ch.is_alphanumeric() && !is_apostrophe(ch) {
+                        self.desynced = false;
+                        self.buffer.clear();
+                        self.buffer.push(ch);
+                    }
+                    continue;
+                }
+                if !ch.is_ascii() && (ch as u32) >= 0x0300 {
+                    // Only combining marks / non-ASCII can compose with preceding base char
+                    needs_renorm = true;
+                }
+                self.buffer.push(ch);
+            }
+        } else {
+            needs_renorm = true;
+            for ch in text.nfc() {
+                if self.desynced {
+                    if !ch.is_alphanumeric() && !is_apostrophe(ch) {
+                        self.desynced = false;
+                        self.buffer.clear();
+                        self.buffer.push(ch);
+                    }
+                    continue;
+                }
+                self.buffer.push(ch);
+            }
+        }
+
+        // Re-normalize only when non-ASCII/combining characters could compose with preceding char.
+        if needs_renorm
+            && !self.buffer.is_empty()
+            && is_nfc_quick(self.buffer.chars()) != IsNormalized::Yes
+        {
             let nfc: String = self.buffer.nfc().collect();
             self.buffer = nfc;
+        }
+        if !self.buffer.is_empty() {
             self.trim_to_capacity();
         }
     }
@@ -154,19 +203,22 @@ impl InputState {
     /// Preserves word-internal apostrophes between alphanumerics (e.g. `"istanbul'da"`,
     /// `"docker'ı"`, `"2026'da"`) as well as a trailing apostrophe immediately following an
     /// alphanumeric character (e.g. `"istanbul'"`) so Turkish suffix completions trigger.
+    #[inline]
     pub fn current_word(&self) -> &str {
         if self.desynced || self.buffer.is_empty() {
             return "";
         }
 
-        let chars: Vec<(usize, char)> = self.buffer.char_indices().collect();
-        let len = chars.len();
-        let last_ch = chars[len - 1].1;
+        let mut iter = self.buffer.char_indices().rev().peekable();
+        let Some((mut start_byte, last_ch)) = iter.next() else {
+            return "";
+        };
 
-        let valid_end = if last_ch.is_alphanumeric() {
+        let mut cur_alnum = last_ch.is_alphanumeric();
+        let valid_end = if cur_alnum {
             true
         } else if is_apostrophe(last_ch) {
-            len >= 2 && chars[len - 2].1.is_alphanumeric()
+            iter.peek().is_some_and(|&(_, prev)| prev.is_alphanumeric())
         } else {
             false
         };
@@ -175,16 +227,16 @@ impl InputState {
             return "";
         }
 
-        let mut start_idx = len - 1;
-        while start_idx > 0 {
-            let prev_ch = chars[start_idx - 1].1;
+        while let Some((idx, prev_ch)) = iter.next() {
             if prev_ch.is_alphanumeric() {
-                start_idx -= 1;
+                start_byte = idx;
+                cur_alnum = true;
             } else if is_apostrophe(prev_ch) {
-                let before_prev_alnum = start_idx >= 2 && chars[start_idx - 2].1.is_alphanumeric();
-                let cur_alnum = chars[start_idx].1.is_alphanumeric();
+                let before_prev_alnum =
+                    iter.peek().is_some_and(|&(_, bp)| bp.is_alphanumeric());
                 if before_prev_alnum && cur_alnum {
-                    start_idx -= 1;
+                    start_byte = idx;
+                    cur_alnum = false;
                 } else {
                     break;
                 }
@@ -193,7 +245,6 @@ impl InputState {
             }
         }
 
-        let start_byte = chars[start_idx].0;
         &self.buffer[start_byte..]
     }
 
@@ -205,15 +256,23 @@ impl InputState {
         if n == 0 || self.desynced || self.buffer.is_empty() {
             return Vec::new();
         }
-
         let cur = self.current_word();
-        let prefix_len = self.buffer.len() - cur.len();
-        let mut tokens = tokenize_turkish(&self.buffer[..prefix_len]);
-        if tokens.len() > n {
-            let drop_count = tokens.len() - n;
-            tokens.drain(0..drop_count);
+        let prefix = &self.buffer[..self.buffer.len() - cur.len()];
+        extract_last_n_words(prefix, n, false)
+    }
+
+    /// Returns up to the last `n` completed Turkish-lowercased words within the current sentence
+    /// (stopping at `.`, `!`, `?`, `\n`, `\r`) preceding `current_word()`, in chronological order.
+    pub fn previous_words_in_sentence_lower(&self, n: usize) -> Vec<String> {
+        if n == 0 || self.desynced || self.buffer.is_empty() {
+            return Vec::new();
         }
-        tokens
+        let cur = self.current_word();
+        let prefix = &self.buffer[..self.buffer.len() - cur.len()];
+        let seg_start = prefix
+            .rfind(['.', '!', '?', '\n', '\r'])
+            .map_or(0, |idx| idx + 1);
+        extract_last_n_words(&prefix[seg_start..], n, true)
     }
 
     /// Returns `true` when the cursor is not inside a word (empty buffer or preceded by
@@ -234,10 +293,16 @@ impl InputState {
                     break;
                 }
             }
-            let inserted_nfc: String = edit.inserted_text.nfc().collect();
-            self.buffer.push_str(&inserted_nfc);
-            let nfc: String = self.buffer.nfc().collect();
-            self.buffer = nfc;
+            if edit.inserted_text.is_ascii() {
+                self.buffer.push_str(&edit.inserted_text);
+            } else {
+                let inserted_nfc: String = edit.inserted_text.nfc().collect();
+                self.buffer.push_str(&inserted_nfc);
+                if is_nfc_quick(self.buffer.chars()) != IsNormalized::Yes {
+                    let nfc: String = self.buffer.nfc().collect();
+                    self.buffer = nfc;
+                }
+            }
             self.trim_to_capacity();
         }
         self.last_accepted = Some(edit);
@@ -257,10 +322,16 @@ impl InputState {
                 }
             }
             if !edit.previous_text.is_empty() {
-                let prev_nfc: String = edit.previous_text.nfc().collect();
-                self.buffer.push_str(&prev_nfc);
-                let nfc: String = self.buffer.nfc().collect();
-                self.buffer = nfc;
+                if edit.previous_text.is_ascii() {
+                    self.buffer.push_str(&edit.previous_text);
+                } else {
+                    let prev_nfc: String = edit.previous_text.nfc().collect();
+                    self.buffer.push_str(&prev_nfc);
+                    if is_nfc_quick(self.buffer.chars()) != IsNormalized::Yes {
+                        let nfc: String = self.buffer.nfc().collect();
+                        self.buffer = nfc;
+                    }
+                }
             }
         }
         Some(edit)
@@ -281,7 +352,12 @@ impl InputState {
         self.desynced = false;
     }
 
+    #[inline]
     fn trim_to_capacity(&mut self) {
+        // Fast O(1) guard: byte length <= MAX_BUFFER_CHARS guarantees char_count <= MAX_BUFFER_CHARS.
+        if self.buffer.len() <= MAX_BUFFER_CHARS {
+            return;
+        }
         let char_count = self.buffer.chars().count();
         if char_count > MAX_BUFFER_CHARS {
             let skip = char_count - MAX_BUFFER_CHARS;
@@ -290,6 +366,68 @@ impl InputState {
             }
         }
     }
+}
+
+/// Reverse-scans `slice` (assumed already NFC, matching `InputState::buffer()`) and extracts at most
+/// the last `n` Turkish words (preserving word-internal apostrophes between alphanumerics,
+/// normalizing apostrophes to `'`, and optionally Turkish-lowercasing) in chronological order.
+fn extract_last_n_words(slice: &str, n: usize, lowercase: bool) -> Vec<String> {
+    if n == 0 || slice.is_empty() {
+        return Vec::new();
+    }
+    let mut words = Vec::with_capacity(n.min(8));
+    let mut iter = slice.char_indices().rev().peekable();
+
+    while words.len() < n {
+        // Skip non-alphanumeric delimiters backwards to find the end of a word.
+        let mut word_end = 0usize;
+        let mut word_start = 0usize;
+        let mut found = false;
+        for (idx, ch) in iter.by_ref() {
+            if ch.is_alphanumeric() {
+                word_start = idx;
+                word_end = idx + ch.len_utf8();
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            break;
+        }
+        // Walk backwards over the word's characters (alphanumeric + internal apostrophes).
+        let mut cur_alnum = true;
+        while let Some(&(idx, ch)) = iter.peek() {
+            if ch.is_alphanumeric() {
+                word_start = idx;
+                cur_alnum = true;
+                iter.next();
+            } else if is_apostrophe(ch) && cur_alnum {
+                // Consume apostrophe tentatively only if preceded by alphanumeric.
+                let mut lookahead = iter.clone();
+                lookahead.next(); // skip apostrophe
+                if lookahead.peek().is_some_and(|&(_, bp)| bp.is_alphanumeric()) {
+                    word_start = idx;
+                    cur_alnum = false;
+                    iter.next();
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let raw = &slice[word_start..word_end];
+        let norm = normalize_apostrophes_cow(raw);
+        let tok = if lowercase {
+            tr_to_lowercase(&norm)
+        } else {
+            norm.into_owned()
+        };
+        words.push(tok);
+    }
+
+    words.reverse();
+    words
 }
 
 #[cfg(test)]

@@ -114,8 +114,31 @@ impl PowerProbe for SystemPowerProbe {
             2 => return false,
             _ => {}
         }
-        query_os_ac_power()
+        query_os_ac_power_cached()
     }
+}
+
+/// TTL-cached wrapper around `query_os_ac_power()` (1.5 s TTL) so hot-path checks don't call
+/// Win32 `GetSystemPowerStatus` (ACPI/EC firmware query) multiple times per keystroke.
+#[inline]
+fn query_os_ac_power_cached() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    static CACHED_AC: AtomicBool = AtomicBool::new(true);
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let last = LAST_CHECK_MS.load(Ordering::Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < 1_500 {
+        return CACHED_AC.load(Ordering::Relaxed);
+    }
+    let val = query_os_ac_power();
+    CACHED_AC.store(val, Ordering::Relaxed);
+    LAST_CHECK_MS.store(now_ms.max(1), Ordering::Relaxed);
+    val
 }
 
 /// Queries Win32 `GetSystemPowerStatus` directly.

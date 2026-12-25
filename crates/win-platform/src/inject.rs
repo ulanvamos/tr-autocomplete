@@ -114,12 +114,16 @@ fn dispatch_paced(
     mut send: impl FnMut(&[INPUT]) -> Result<(), CoreError>,
 ) -> Result<(), CoreError> {
     let target = front_window();
-    for inputs in keystrokes {
+    let mut iter = keystrokes.peekable();
+    while let Some(inputs) = iter.next() {
         if front_window() != target {
             return Err(CoreError::Platform("another window came to the front while typing".into()));
         }
         send(&inputs)?;
-        thread::sleep(KEY_GAP);
+        // Skip the inter-keystroke sleep after the final character to save ~15 ms tail latency.
+        if iter.peek().is_some() {
+            thread::sleep(KEY_GAP);
+        }
     }
     Ok(())
 }
