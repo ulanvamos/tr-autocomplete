@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked --workspace --no-fail-fast
+      - name: Build seed model
+        run: cargo run --locked --release -p corpus-builder -- --bootstrap-seed --out-dir ./artifacts/model
+      - name: Keystroke replay and latency budget
+        run: cargo run --locked --release -p replay_eval -- --max-p95-ms 10
