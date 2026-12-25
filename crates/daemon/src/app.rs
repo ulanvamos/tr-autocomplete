@@ -38,7 +38,7 @@ use crate::metrics::SessionMetrics;
 use crate::models::ModelManager;
 use crate::notes::PersonalNotesStore;
 use crate::runtime::runtime_uses_gpu;
-use crate::secure_file::{load_gemini_key, save_gemini_key};
+use crate::secure_file::{gemini_key_unreadable, load_gemini_key, save_gemini_key};
 use crate::settings::{
     app_data_dir, clear_active_dashboard_url, friendly_model_label, is_windows_autostart_enabled,
     resolve_app_path, resolve_llm_dir, set_windows_autostart,
@@ -63,7 +63,22 @@ const MODEL_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 struct SnapshotExtras {
     usage: UsageSummary,
     update: UpdateStatus,
-    gemini_key_set: bool,
+    gemini_key: GeminiKeyStatus,
+}
+
+#[derive(Clone, Copy)]
+struct GeminiKeyStatus {
+    set: bool,
+    unreadable: bool,
+}
+
+impl GeminiKeyStatus {
+    fn check(args: &CliArgs) -> Self {
+        Self {
+            set: resolve_gemini_api_key(args).is_some(),
+            unreadable: gemini_key_unreadable(),
+        }
+    }
 }
 
 /// CLI value selector for the suggestion accept shortcut (`--accept-key`).
@@ -655,12 +670,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let mut last_reload_check = Instant::now();
 
     let mut usage = UsageStore::open(UsageStore::default_path());
-    let mut gemini_key_set = resolve_gemini_api_key(&args).is_some();
+    let mut gemini_key = GeminiKeyStatus::check(&args);
     let update_checker = UpdateChecker::start();
-    let snapshot_extras = |usage: &UsageStore, gemini_key_set: bool| SnapshotExtras {
+    let snapshot_extras = |usage: &UsageStore, gemini_key: GeminiKeyStatus| SnapshotExtras {
         usage: usage.summary(local_day()),
         update: update_checker.status(),
-        gemini_key_set,
+        gemini_key,
     };
 
     let format_rag_status = |rag_opt: &Option<Arc<TurkishRagEngine>>| -> String {
@@ -744,7 +759,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             chain_suggestions: ctrl.config().chain_suggestions,
             usage: extras.usage.clone(),
             update: extras.update.clone(),
-            gemini_key_set: extras.gemini_key_set,
+            gemini_key_set: extras.gemini_key.set,
+            gemini_key_unreadable: extras.gemini_key.unreadable,
         }
     };
 
@@ -774,7 +790,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             auto_rag_count_of(&notes_store),
             &user_settings,
             &active_model_display,
-            &snapshot_extras(&usage, gemini_key_set),
+            &snapshot_extras(&usage, gemini_key),
         ),
         Arc::clone(&notes_store),
         Some(Arc::clone(&model_manager)),
@@ -833,7 +849,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             auto_rag_count_of(&notes_store),
                             &user_settings,
                             &active_model_display,
-                            &snapshot_extras(&usage, gemini_key_set),
+                            &snapshot_extras(&usage, gemini_key),
                         ));
                         srv.open_window();
                     }
@@ -1085,7 +1101,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         let saved = save_gemini_key(&key.0);
                         if saved.is_ok() {
                             let resolved = resolve_gemini_api_key(&args);
-                            gemini_key_set = resolved.is_some();
+                            gemini_key = GeminiKeyStatus::check(&args);
                             let wants_gemini = user_settings.semantic_mode == "gemini";
                             match resolved {
                                 Some(api_key) if wants_gemini => {
@@ -1156,8 +1172,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if let Err(e) = save_gemini_key("") {
                             errors.push(e);
                         }
-                        gemini_key_set = resolve_gemini_api_key(&args).is_some();
-                        if !gemini_key_set && controller.gemini_provider().is_some() {
+                        gemini_key = GeminiKeyStatus::check(&args);
+                        if !gemini_key.set && controller.gemini_provider().is_some() {
                             controller.set_semantic_mode(SemanticMode::Off);
                             active_model_display = "Tier-1".to_string();
                             tray.set_semantic_backend_label(&active_model_display);
@@ -1320,7 +1336,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     auto_rag_count_of(&notes_store),
                     &user_settings,
                     &active_model_display,
-                    &snapshot_extras(&usage, gemini_key_set),
+                    &snapshot_extras(&usage, gemini_key),
                 ));
                 last_dashboard_sync = Instant::now();
             }

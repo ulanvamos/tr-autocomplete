@@ -2236,6 +2236,59 @@ mod tests {
         assert!(ctrl.active_suggestion().is_none());
     }
 
+    /// Ticks at `now_ms` long enough for a background provider to deliver its result.
+    fn tick_until_delivered(ctrl: &mut TestController, now_ms: u64) {
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(5));
+            ctrl.tick(now_ms);
+        }
+    }
+
+    #[test]
+    fn llm_result_for_the_chained_word_brings_its_own_space() {
+        let (provider, _) = MockSemanticProvider::new(Duration::ZERO);
+        let mut ctrl = make_controller().with_semantic_provider(provider);
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+            .unwrap();
+        tick_until_delivered(&mut ctrl, 900);
+        assert_eq!(ctrl.active_suggestion().unwrap().display_text(), " ederim");
+        assert_eq!(ctrl.suggestion_shown_at_ms(), Some(900));
+    }
+
+    #[test]
+    fn chained_result_that_cannot_be_shown_keeps_the_settle_timer() {
+        struct ReplaceProvider(AtomicUsize);
+        impl SemanticProvider for ReplaceProvider {
+            fn suggest_async<'a>(
+                &'a self,
+                _state: &'a InputState,
+                _app: AppCategory,
+                _deasciify_enabled: bool,
+            ) -> SemanticFuture<'a> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Box::pin(async {
+                    Some(Suggestion::ReplaceCurrentWord {
+                        backspaces: 1,
+                        replacement: "x".into(),
+                        display: "başka".into(),
+                        confidence: 0.9,
+                        source: SuggestionSource::Semantic,
+                    })
+                })
+            }
+        }
+        let provider = Arc::new(ReplaceProvider(AtomicUsize::new(0)));
+        let mut ctrl = make_controller().with_semantic_provider(Arc::clone(&provider) as _);
+        type_text(&mut ctrl, "teş", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 })
+            .unwrap();
+        tick_until_delivered(&mut ctrl, 900);
+        assert!(provider.0.load(Ordering::Acquire) > 0);
+        assert_eq!(ctrl.active_suggestion().unwrap().display_text(), " ler");
+        assert_eq!(ctrl.suggestion_shown_at_ms(), Some(300));
+    }
+
     #[test]
     fn chaining_is_skipped_mid_line_and_when_disabled() {
         for (end_of_line, enabled) in [(false, true), (true, false)] {

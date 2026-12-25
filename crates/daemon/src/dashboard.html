@@ -3324,7 +3324,9 @@
       setTextIfChanged(document.getElementById("app-version"), upd.current_version ? "TR Flow " + upd.current_version : "");
       setTextIfChanged(document.getElementById("gemini-key-desc"), s.gemini_key_set
         ? "Anahtar kayıtlı. Değiştirmek için yenisini yaz, silmek için boş kaydet."
-        : "Gemini modu için kendi API anahtarın. Bilgisayarında şifreli saklanır.");
+        : s.gemini_key_unreadable
+          ? "Kayıtlı anahtar çözülemedi. Yeniden yaz veya silmek için boş kaydet."
+          : "Gemini modu için kendi API anahtarın. Bilgisayarında şifreli saklanır.");
       document.getElementById("sw-chain").checked = !!s.chain_suggestions;
       document.getElementById("stat-latency").textContent = m.p50_latency_ms.toFixed(1) + " ms";
       document.getElementById("stat-rate").textContent = Math.round(m.acceptance_rate_pct) + "%";
@@ -3506,7 +3508,7 @@
     document.getElementById("btn-gemini-key").addEventListener("click", async () => {
       const input = document.getElementById("gemini-key");
       const key = input.value.trim();
-      if (!key && !(state && state.gemini_key_set)) {
+      if (!key && !(state && (state.gemini_key_set || state.gemini_key_unreadable))) {
         toast("Önce anahtarını yaz");
         return;
       }

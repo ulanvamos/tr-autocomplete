@@ -97,6 +97,8 @@ pub struct DashboardStateSnapshot {
     pub usage: UsageSummary,
     pub update: UpdateStatus,
     pub gemini_key_set: bool,
+    /// A key is saved but cannot be decrypted.
+    pub gemini_key_unreadable: bool,
 }
 
 impl Default for DashboardStateSnapshot {
@@ -136,6 +138,7 @@ impl Default for DashboardStateSnapshot {
             usage: UsageSummary::default(),
             update: UpdateStatus::default(),
             gemini_key_set: false,
+            gemini_key_unreadable: false,
         }
     }
 }

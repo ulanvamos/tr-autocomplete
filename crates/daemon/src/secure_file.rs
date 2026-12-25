@@ -108,9 +108,19 @@ pub fn load_gemini_key() -> Option<String> {
     load_key_from(&gemini_key_path())
 }
 
+/// Returns `true` if a key is saved but cannot be decrypted (e.g. the Windows password was reset).
+#[must_use]
+pub fn gemini_key_unreadable() -> bool {
+    key_unreadable(&gemini_key_path())
+}
+
 /// Saves the Gemini API key encrypted; an empty key deletes the saved one.
 pub fn save_gemini_key(key: &str) -> Result<(), String> {
     save_key_to(&gemini_key_path(), key)
+}
+
+fn key_unreadable(path: &Path) -> bool {
+    read(path).is_err()
 }
 
 fn load_key_from(path: &Path) -> Option<String> {
@@ -177,7 +187,14 @@ mod tests {
         assert!(save_key_to(&p, "bad\r\nHeader: x").is_err());
         save_key_to(&p, " test-key-123 ").unwrap();
         assert_eq!(load_key_from(&p).as_deref(), Some("test-key-123"));
+        assert!(!key_unreadable(&p));
+
+        fs::write(&p, b"TRFLOW-DPAPI-1\nbozuk").unwrap();
+        assert_eq!(load_key_from(&p), None);
+        assert!(key_unreadable(&p));
+
         save_key_to(&p, "").unwrap();
         assert!(!p.exists());
+        assert!(!key_unreadable(&p));
     }
 }
