@@ -14,6 +14,10 @@ TR Flow — Yerel Türkçe AI Otomatik Tamamlama
 3. Kullanım & Gizlilik
    • Öneri kabulü varsayılan olarak Sağ Ok (→), geri alma Backspace (⌫).
      Kabul ettikten sonra sıradaki kelime önerilir; → ile devam edebilirsiniz.
+   • Kabul tuşunu Ayarlar'dan değiştirebilirsiniz; "Başka tuş seç" ile F8 ya
+     da Ctrl + B gibi kendi tuşunuzu da verebilirsiniz.
+   • Durum kapsülünü fareyle istediğiniz yere sürükleyin; çift tıklayınca eski
+     yerine döner.
    • Öneri tutmadıysa Yukarı Ok (↑) diğer önerileri açar: ↑ ve ↓ ile seçip
      kabul tuşuna basın. Ayarlar'dan kapatabilirsiniz.
    • Sağ alttaki sistem tepsisinden duraklatabilir veya ayarları açabilirsiniz.

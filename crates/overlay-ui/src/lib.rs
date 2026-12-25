@@ -9,7 +9,8 @@ pub mod renderer;
 pub mod theme;
 
 pub use dock::{
-    app_category_short_tr, compute_dock_geometry, truncate_dock_preview, DockGeometry, DockState,
+    app_category_short_tr, compute_dock_geometry, truncate_dock_preview, DockEvent, DockGeometry, DockPlace,
+    DockState,
     FloatingDockWindow,
 };
 pub use headless::HeadlessOverlayRenderer;

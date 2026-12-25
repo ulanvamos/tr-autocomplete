@@ -35,7 +35,7 @@ Klavye & Odak (WH_KEYBOARD_LL + UIA Fail-Closed Parola/Uygulama Kapısı)
   ▼
 Direct2D / DirectWrite Arayüzü
   • Satır sonunda InlineGhost · Cümle ortasında / düzeltmede FloatingPill
-  • Alt ortada odak çalmayan Yüzen Kapsül + TRFlow.exe masaüstü yönetim paneli
+  • Odak çalmayan, sürüklenebilen durum kapsülü + TRFlow.exe masaüstü yönetim paneli
   • Zincirleme öneri: kabul edilen kelimenin ardından sıradaki kelime hemen önerilir
   • Windows DPAPI şifreli stil profili, notlar ve vektörler (3-oturum kuralı)
 ```

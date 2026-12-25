@@ -44,7 +44,8 @@ struct TraySharedState {
     accept_key_label: String,
     /// Name of the program used last and whether suggestions are on there.
     last_app: Option<(String, bool)>,
-    pending_balloon: Option<(String, String)>,
+    /// Title, text and whether it is a warning.
+    pending_balloon: Option<(String, String, bool)>,
     pending_status_dialog: Option<String>,
 }
 
@@ -111,7 +112,7 @@ mod win_impl {
         RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
         NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -441,13 +442,13 @@ mod win_impl {
                     .lock()
                     .ok()
                     .and_then(|mut g| g.pending_balloon.take());
-                if let Some((title, body)) = payload {
+                if let Some((title, body, warning)) = payload {
                     let mut nid = NOTIFYICONDATAW {
                         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                         hWnd: hwnd,
                         uID: TRAY_ICON_UID,
                         uFlags: NIF_INFO,
-                        dwInfoFlags: NIIF_WARNING,
+                        dwInfoFlags: if warning { NIIF_WARNING } else { NIIF_INFO },
                         ..Default::default()
                     };
                     write_wide_fixed(&mut nid.szInfoTitle, &title);
@@ -532,9 +533,9 @@ mod win_impl {
             "Duraklat (Ctrl+Alt+P)"
         });
         let dock_label = to_wide_null(if dock_visible {
-            "Yüzen Kapsül: Açık"
+            "Durum Kapsülü: Açık"
         } else {
-            "Yüzen Kapsül: Kapalı"
+            "Durum Kapsülü: Kapalı"
         });
         let deasciify_label = to_wide_null(if deasciify {
             "Deasciifier: Açık"
@@ -716,8 +717,17 @@ impl TrayService {
 
     /// Surfaces a non-blocking Windows tray warning balloon notification.
     pub fn show_warning_balloon(&self, title: &str, body: &str) {
+        self.show_balloon(title, body, true);
+    }
+
+    /// Shows a plain notification next to the tray icon.
+    pub fn show_note(&self, title: &str, body: &str) {
+        self.show_balloon(title, body, false);
+    }
+
+    fn show_balloon(&self, title: &str, body: &str, warning: bool) {
         if let Ok(mut guard) = self.shared.lock() {
-            guard.pending_balloon = Some((title.to_string(), body.to_string()));
+            guard.pending_balloon = Some((title.to_string(), body.to_string(), warning));
         }
         #[cfg(windows)]
         win_impl::post_tray_message(self.hwnd_raw, win_impl::WM_SHOW_BALLOON);

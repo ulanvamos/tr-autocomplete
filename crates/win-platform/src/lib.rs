@@ -10,7 +10,7 @@ pub mod policy;
 pub mod uia;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,7 +43,7 @@ pub struct WinPlatformAdapter {
     hook_thread: HookThread,
     uia_worker: UiaWorker,
     tab_swallow_ready: Arc<AtomicBool>,
-    accept_key_mode: Arc<AtomicU8>,
+    accept_key_mode: Arc<AtomicU32>,
     list_keys: Arc<AtomicU8>,
     is_menu_open: Arc<AtomicBool>,
     caret_location_seq: Arc<AtomicU64>,
@@ -55,7 +55,7 @@ impl WinPlatformAdapter {
     /// Starts the dedicated UIA MTA worker thread and Win32 keyboard/WinEvent hook thread.
     pub fn new() -> Result<Self, CoreError> {
         let tab_swallow_ready = Arc::new(AtomicBool::new(false));
-        let accept_key_mode = Arc::new(AtomicU8::new(AcceptKey::default() as u8));
+        let accept_key_mode = Arc::new(AtomicU32::new(AcceptKey::default().code()));
         let list_keys = Arc::new(AtomicU8::new(core_types::LIST_KEYS_OFF));
         let is_menu_open = Arc::new(AtomicBool::new(false));
         let caret_location_seq = Arc::new(AtomicU64::new(0));
@@ -95,19 +95,19 @@ impl WinPlatformAdapter {
         Arc::clone(&self.list_keys)
     }
 
-    /// Returns the shared atomic mode flag storing the active [`AcceptKey`] (`as u8`).
-    pub fn accept_key_mode_flag(&self) -> Arc<AtomicU8> {
+    /// Returns the shared atomic mode flag storing the active [`AcceptKey`] (see [`AcceptKey::code`]).
+    pub fn accept_key_mode_flag(&self) -> Arc<AtomicU32> {
         Arc::clone(&self.accept_key_mode)
     }
 
     /// Updates the active accept-key shortcut live without restarting the keyboard hook.
     pub fn set_accept_key(&self, key: AcceptKey) {
-        self.accept_key_mode.store(key as u8, Ordering::Release);
+        self.accept_key_mode.store(key.code(), Ordering::Release);
     }
 
     /// Returns the currently configured accept-key shortcut.
     pub fn accept_key(&self) -> AcceptKey {
-        AcceptKey::from_u8(self.accept_key_mode.load(Ordering::Acquire))
+        AcceptKey::from_code(self.accept_key_mode.load(Ordering::Acquire))
     }
 
     /// Returns `true` if a popup/context menu is currently open (`EVENT_SYSTEM_MENUPOPUPSTART`).
@@ -362,7 +362,7 @@ impl PlatformAdapter for WinPlatformAdapter {
     }
 
     fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
-        inject::inject_append(text)
+        inject::inject_append(text, || self.hook_thread.modifiers())
     }
 
     fn inject_replace(
@@ -371,7 +371,7 @@ impl PlatformAdapter for WinPlatformAdapter {
         replacement: &str,
         _is_electron: bool,
     ) -> Result<(), CoreError> {
-        inject::inject_replace(backspaces, replacement)
+        inject::inject_replace(backspaces, replacement, || self.hook_thread.modifiers())
     }
 
     fn is_hwkb_text_prediction_enabled(&self) -> bool {

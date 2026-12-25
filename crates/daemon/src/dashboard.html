@@ -215,6 +215,11 @@
     .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .models-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
     .models-top h1 { font-size: 50px; letter-spacing: -1.8px; }
+    .what { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 36px; padding: 6px 0 14px; border-bottom: 1.5px solid var(--line); }
+    .what p { color: var(--soft); }
+    #own-key-note:empty { display: none; }
+    .what b { display: block; margin-bottom: 2px; color: var(--ink); font: 600 19px/1.35 var(--display); }
+    .quant-code { margin-left: 8px; color: var(--soft); font-size: 13px; }
     .family { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 4px 48px; padding: 18px 0; border-bottom: 1.5px solid var(--line); }
     .family h2 { font-size: 27px; }
     .family p { color: var(--soft); max-width: 46ch; }
@@ -243,6 +248,7 @@
     #cloud { display: grid; gap: 10px; margin-top: 14px; }
     #cloud .line { display: grid; grid-template-columns: 82px minmax(0, 1fr) auto; align-items: center; gap: 10px; }
     #cloud label { font-weight: 600; }
+    .set .t small { display: block; margin-top: 3px; color: var(--soft); font: 400 15px/1.4 var(--text); letter-spacing: 0; }
     .set { position: relative; display: flex; align-items: center; gap: 20px; padding: 14px 0; border-bottom: 1.5px solid var(--line); cursor: pointer; }
     .set:last-child { border-bottom: 0; }
     .set .t { flex: 1; }
@@ -332,7 +338,7 @@
       header { flex-wrap: wrap; }
       .nav { order: 3; width: 100%; overflow-x: auto; scrollbar-width: none; }
       .view { overflow-y: auto; }
-      #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .family, .foot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
+      #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .what, .family, .foot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
       #tab-notes > .col { min-height: 420px; }
       .see { display: none; }
       .models-top { flex-direction: column; align-items: flex-start; }
@@ -463,6 +469,11 @@
         <h1 id="models-title">Modeller</h1>
         <button id="btn-models-scan" class="btn-primary">Bana uygununu bul</button>
       </div>
+      <div class="what">
+        <p><b>Model ne işe yarar?</b> Yazdığın cümleyi okuyup sıradaki kelimeyi tahmin eden parçadır.</p>
+        <p><b>Kurmam gerekir mi?</b> Hayır. TR Flow’un içindeki hafif motor zaten çalışıyor ve çoğu kişiye yeter. Aşağıdakiler isteğe bağlı: biraz daha iyi tahmin eder, karşılığında yer kaplar ve bilgisayarı daha çok yorar.</p>
+        <p><b>Hangisini seçeyim?</b> “Bana uygununu bul” düğmesine bas, bilgisayarına bakıp söylesin. Hepsi bu bilgisayarda çalışır, yazdıkların dışarı gönderilmez.</p>
+      </div>
       <div class="tools">
         <span id="models-runtime-badge" class="soft">Motor kontrol ediliyor…</span>
         <button id="btn-install-runtime" class="btn-primary sm" style="display:none;">Motoru kur</button>
@@ -490,7 +501,7 @@
       <div class="models-top">
         <div>
           <h2>Hafıza modeli</h2>
-          <p class="soft">Yazdığınla ilgili notları bulur. <span id="rag-status"></span></p>
+          <p class="soft">İsteğe bağlı. Hafıza bölümündeki notların ve cümlelerin arasından yazdığınla ilgili olanı bulur, öneriler ona göre gelir. <span id="rag-status"></span></p>
           <p id="custom-rag-bar" style="display:none;">Kendi dosyan: <strong id="custom-rag-name"></strong> <span class="custom-rag-badge tag">Çalışıyor</span></p>
         </div>
         <button id="btn-browse-rag" class="btn-secondary sm" title="Bilgisayarından bir embedding .gguf dosyası seç">Dosyadan seç</button>
@@ -539,13 +550,15 @@
             <button class="seg-btn" data-key="ctrl-space">Ctrl + Boşluk</button>
             <button class="seg-btn" data-key="tab">Tab</button>
             <button class="seg-btn" data-key="tab-or-right">Tab ve →</button>
+            <button id="btn-own-key" aria-live="polite">Başka tuş seç</button>
           </div>
+          <p id="own-key-note"></p>
         </div>
         <label class="set"><span class="t">Kabul edince sıradaki kelimeyi <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-chain" type="checkbox" checked aria-label="Kabul edince sıradaki kelimeyi göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">↑ tuşuna basınca diğer önerileri <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-alternatives" type="checkbox" checked aria-label="↑ tuşuna basınca diğer önerileri göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Türkçe harf unutursam <span class="verb">düzelt<span class="neg"><span>me</span></span></span></span><input id="sw-deasciify" type="checkbox" checked aria-label="Türkçe harf unutursam düzelt" /><span class="sw"></span></label>
         <label class="set"><span class="t">Öneriyi satırın içinde <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-ghost" type="checkbox" checked aria-label="Öneriyi satırın içinde göster" /><span class="sw"></span></label>
-        <label class="set"><span class="t">Ekranın altında durum kapsülünü <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-dock" type="checkbox" checked aria-label="Ekranın altında durum kapsülünü göster" /><span class="sw"></span></label>
+        <label class="set"><span class="t">Durum kapsülünü <span class="verb">göster<span class="neg"><span>me</span></span></span><small>Fareyle sürükleyip istediğin yere koy. Çift tıklarsan eski yerine döner, üstündeki × gizler.</small></span><input id="sw-dock" type="checkbox" checked aria-label="Durum kapsülünü göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Windows açılınca kendiliğinden <span class="verb">başla<span class="neg"><span>ma</span></span></span></span><input id="sw-startup" type="checkbox" aria-label="Windows açılınca kendiliğinden başla" /><span class="sw"></span></label>
         <div class="ask" style="padding-top:16px;">
           <b>Hangi uygulamalarda çalışayım?</b>
@@ -960,6 +973,13 @@
     document.getElementById("paper").addEventListener("click", (e) => {
       if (e.target !== sandbox) sandbox.focus();
     });
+    /** Whether this is the key chosen in the settings, the one shown under the text. */
+    function isAcceptKey(e) {
+      const id = (state && state.accept_key_id) || "right";
+      const pressed = ownKey(e);
+      return !!pressed && (pressed === id || (id === "tab-or-right" && (pressed === "tab" || pressed === "right")));
+    }
+
     sandbox.addEventListener("keydown", (e) => {
       const val = sandbox.value;
       const atEnd = sandbox.selectionStart === val.length && sandbox.selectionEnd === val.length;
@@ -973,7 +993,7 @@
         toast("Geri alındı");
         return;
       }
-      const wantAccept = (e.key === "Tab" || (e.key === "ArrowRight" && atEnd));
+      const wantAccept = isAcceptKey(e);
       if (wantAccept && activePreview && activePreview.suggestion && atEnd) {
         e.preventDefault();
         lastAcceptedUndo = val;
@@ -1363,9 +1383,9 @@
     // ==================== RENDER LLM MODELS (3 FAMILIES, ALL QUANTIZATIONS) ====================
     // What each family is good for, in one sentence; new families fall back to the catalog text.
     const FAMILY_NOTES = {
-      "bilge-5b": "En yüksek kalite. İyi bir ekran kartı ister.",
-      "kumru-2b": "Hız ve kalite dengesi en iyi olan.",
-      "kumru-mini-15l": "Ekran kartı zayıf bilgisayarlar için.",
+      "bilge-5b": "Büyük boy. En yüksek kalite. İyi bir ekran kartı ister.",
+      "kumru-2b": "Orta boy. Hız ve kalite dengesi en iyi olan.",
+      "kumru-mini-15l": "Küçük boy. Ekran kartı zayıf bilgisayarlar için.",
       "bilge-13l-rag": "Küçük olan. Çoğu bilgisayar için önerilir.",
       "bilge-1b-rag": "Biraz daha büyük olan."
     };
@@ -1376,6 +1396,18 @@
         escapeHtml(FAMILY_NOTES[fam.id] || plain(fam.subtitle)) + '</p><p class="license">' +
         escapeHtml(fam.license) + "</p>";
       return head;
+    }
+
+    /** Says what a size means instead of its code: the same model, packed more or less tightly. */
+    function sizeName(model, family) {
+      const same = family.filter((m) => m.family_id === model.family_id);
+      const usual = same.find((m) => m.recommended);
+      if (!usual || model === usual) return "Dengeli boyut";
+      const bigger = model.expected_mb > usual.expected_mb;
+      const side = same.filter((m) => m !== usual && (m.expected_mb > usual.expected_mb) === bigger);
+      const isLast = side.every((m) => bigger ? m.expected_mb <= model.expected_mb : m.expected_mb >= model.expected_mb);
+      const most = side.length > 1 && isLast;
+      return bigger ? (most ? "En kaliteli, en büyük" : "Daha kaliteli, daha büyük") : (most ? "En küçük" : "Daha küçük");
     }
 
     /** Only the sizes that matter are listed; the rest open on request. */
@@ -1432,7 +1464,7 @@
                 ? "Yerel AI motoru eski, Bilge modelleri için güncellenmeli"
                 : hasModel
                   ? "Yerel AI motoru kurulu değil"
-                  : "Yerel AI motoru ilk modelle birlikte iner (" + fmtSize(rt.package_mb) + ")";
+                  : "İlk modelle birlikte onu çalıştıran motor da iner (" + fmtSize(rt.package_mb) + ")";
         setTextIfChanged(rtBadge, rtText);
         rtBadge.title = rtText;
         const rtBtn = document.getElementById("btn-install-runtime");
@@ -1493,7 +1525,10 @@
             statusBadge.style.display = "none";
             const sizeEl = document.createElement("span");
             sizeEl.className = "size";
-            left.appendChild(codeEl);
+            const quantEl = document.createElement("small");
+            quantEl.className = "quant-code";
+            quantEl.textContent = m.quant;
+            left.append(codeEl, quantEl);
 
             const actions = document.createElement("div");
             actions.className = "quant-actions";
@@ -1632,7 +1667,7 @@
         const ref = llmRowRefs.get(m.id);
         if (!ref) continue;
 
-        setTextIfChanged(ref.codeEl, m.quant);
+        setTextIfChanged(ref.codeEl, sizeName(m, llms));
         ref.codeEl.title = plain(m.quant_note);
         ref.row.classList.toggle("extra", !matters(m));
 
@@ -1648,10 +1683,6 @@
           setClassIfChanged(ref.statusBadge, "tag soft");
           setTextIfChanged(ref.statusBadge, "İndirildi");
           setDisplayIfChanged(ref.statusBadge, "inline-flex");
-        } else if (m.recommended) {
-          setClassIfChanged(ref.statusBadge, "tag soft");
-          setTextIfChanged(ref.statusBadge, "Önerilen");
-          setDisplayIfChanged(ref.statusBadge, "inline-flex");
         } else {
           setDisplayIfChanged(ref.statusBadge, "none");
         }
@@ -1665,9 +1696,6 @@
         setDisplayIfChanged(ref.selectBtn, showSelect ? "inline-flex" : "none");
         setDisplayIfChanged(ref.deleteBtn, showDelete ? "inline-flex" : "none");
         setDisplayIfChanged(ref.dlBtn, showDownload ? "inline-flex" : "none");
-        if (showDownload) {
-          setClassIfChanged(ref.dlBtn, m.recommended ? "btn-primary sm" : "btn-secondary sm");
-        }
 
         setTextIfChanged(ref.sizeEl, fmtSize(m.expected_mb));
 
@@ -1927,7 +1955,8 @@
           const pRef = ref.pillRefs.get(item.id);
           if (!pRef) continue;
           pRef.pill.classList.toggle("active", !!(chosen && item.id === chosen.id));
-          setTextIfChanged(pRef.quantSpan, item.quant);
+          setTextIfChanged(pRef.quantSpan, sizeName(item, rags));
+          pRef.pill.title = item.quant;
         }
 
         if (chosen) {
@@ -2333,6 +2362,7 @@
       document.querySelectorAll("#seg-key .seg-btn").forEach((b) => {
         setPressed(b, b.dataset.key === s.accept_key_id);
       });
+      renderOwnKey();
 
       const slider = document.getElementById("settle-slider");
       if (document.activeElement !== slider) {
@@ -2625,6 +2655,61 @@
     document.querySelectorAll("#seg-key .seg-btn").forEach((b) => {
       b.addEventListener("click", () => patchSettings({ accept_key: b.dataset.key }, "Kabul tuşu değişti"));
     });
+
+    // The next key pressed becomes the accept key. The program knows which keys it can take; ownKey()
+    // has the same rules so that the answer is there at once.
+    let listening = false;
+    let ownKeyProblem = "";
+    const PRESET_KEYS = { "39": "right", "9": "tab", "ctrl+32": "ctrl-space" };
+
+    function ownKey(e) {
+      const vk = e.keyCode;
+      if (e.altKey || e.metaKey || (e.ctrlKey && e.shiftKey)) return null;
+      const id = (e.ctrlKey ? "ctrl+" : e.shiftKey ? "shift+" : "") + vk;
+      if (PRESET_KEYS[id]) return PRESET_KEYS[id];
+      const ok = (vk >= 112 && vk <= 135) || [33, 34, 35, 39, 45].includes(vk) ||
+        (vk === 9 && !e.ctrlKey) || ([13, 32].includes(vk) && (e.ctrlKey || e.shiftKey)) ||
+        (e.ctrlKey && ((vk >= 48 && vk <= 57) || (vk >= 65 && vk <= 90 && !"ACVXYZ".includes(String.fromCharCode(vk)))));
+      return ok ? id : null;
+    }
+
+    function renderOwnKey() {
+      const btn = document.getElementById("btn-own-key");
+      const own = !!state && !document.querySelector('#seg-key [data-key="' + state.accept_key_id + '"]');
+      setTextIfChanged(btn, listening ? "Tuşa bas…" : own ? state.accept_badge : "Başka tuş seç");
+      setPressed(btn, listening || own);
+      const hint = "F1-F24, End, Insert, Page Up ve Page Down tek başına olur. Harf ve rakamlar Ctrl ile. Vazgeçmek için Esc.";
+      setTextIfChanged(document.getElementById("own-key-note"), listening ? ownKeyProblem || hint : "");
+    }
+
+    document.getElementById("btn-own-key").addEventListener("click", () => {
+      listening = !listening;
+      ownKeyProblem = "";
+      renderOwnKey();
+    });
+    document.getElementById("btn-own-key").addEventListener("blur", () => {
+      listening = false;
+      renderOwnKey();
+    });
+    window.addEventListener("keydown", (e) => {
+      if (!listening) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (["Control", "Shift", "Alt", "AltGraph", "Meta"].includes(e.key)) return;
+      if (e.key === "Escape") {
+        listening = false;
+        renderOwnKey();
+        return;
+      }
+      const id = ownKey(e);
+      if (!id) {
+        ownKeyProblem = "Bu tuş yazarken ya da düzenlerken gerekiyor. Başka bir tuş dene, örneğin F8 ya da Ctrl + B.";
+        renderOwnKey();
+        return;
+      }
+      listening = false;
+      patchSettings({ accept_key: id }, "Kabul tuşu değişti");
+    }, true);
 
     document.getElementById("settle-slider").addEventListener("input", (e) => {
       document.getElementById("settle-val").textContent = e.target.value;

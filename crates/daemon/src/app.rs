@@ -14,7 +14,7 @@ use core_types::{
 };
 use nlp_engine::TurkishNlpEngine;
 use overlay_ui::{
-    app_category_short_tr, Direct2DOverlayRenderer, DockState, FloatingDockWindow,
+    app_category_short_tr, Direct2DOverlayRenderer, DockEvent, DockState, FloatingDockWindow,
 };
 use semantic_llm::{
     BuiltinProvider, BUILTIN_RULES,
@@ -234,25 +234,6 @@ pub struct CliArgs {
     /// Delete the user's data too, with `--finish-uninstall`.
     #[arg(long, hide = true)]
     pub with_data: bool,
-}
-
-fn accept_key_id(key: AcceptKey) -> &'static str {
-    match key {
-        AcceptKey::Right => "right",
-        AcceptKey::CtrlSpace => "ctrl-space",
-        AcceptKey::Tab => "tab",
-        AcceptKey::TabOrRight => "tab-or-right",
-    }
-}
-
-fn parse_accept_key_id(id: &str) -> Option<AcceptKey> {
-    match id {
-        "right" => Some(AcceptKey::Right),
-        "ctrl-space" => Some(AcceptKey::CtrlSpace),
-        "tab" => Some(AcceptKey::Tab),
-        "tab-or-right" => Some(AcceptKey::TabOrRight),
-        _ => None,
-    }
 }
 
 fn semantic_mode_key(mode: SemanticMode) -> &'static str {
@@ -667,7 +648,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let mut active_accept_key: AcceptKey = args
         .accept_key
         .map(AcceptKey::from)
-        .or_else(|| parse_accept_key_id(&user_settings.accept_key))
+        .or_else(|| AcceptKey::from_id(&user_settings.accept_key))
         .unwrap_or(AcceptKey::Right);
     let semantic_mode: SemanticMode = args
         .semantic
@@ -702,7 +683,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
 
     let mut renderer = Direct2DOverlayRenderer::new()
         .map_err(|e| format!("Direct2D overlay başlatılamadı: {e}"))?;
-    renderer.set_badge_label(active_accept_key.badge_label());
+    renderer.set_badge_label(&active_accept_key.badge_label());
 
     let semantic_pause_delay_ms = if semantic_mode == SemanticMode::Gemini {
         DEFAULT_GEMINI_PAUSE_DELAY_MS
@@ -790,7 +771,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let (mut tray, tray_rx) = TrayService::spawn(
         controller.is_paused(),
         controller.is_deasciify_enabled(),
-        active_accept_key.display_name_tr(),
+        &active_accept_key.display_name_tr(),
     )
     .map_err(|e| format!("Sistem tepsisi başlatılamadı: {e}"))?;
     tray.set_semantic_backend_label(&active_model_display);
@@ -906,7 +887,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             ai_backend_label: model_lbl.to_string(),
             ai_active: ctrl.is_semantic_enabled(),
             app_category: ctrl.focus_state().app_category,
-            accept_badge: key.badge_label().to_string(),
+            accept_badge: key.badge_label(),
             active_suggestion_text: active_sugg.map(|s| s.display_text().to_string()),
             suggestion_source_label: active_sugg
                 .map(|s| suggestion_source_label(s.source(), model_lbl)),
@@ -931,9 +912,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             dock_visible: visible,
             inline_ghost_enabled: ctrl.config().inline_ghost_enabled,
             settle_delay_ms: ctrl.config().settle_delay_ms,
-            accept_key_id: accept_key_id(key).to_string(),
-            accept_key_label: key.display_name_tr().to_string(),
-            accept_badge: key.badge_label().to_string(),
+            accept_key_id: key.id(),
+            accept_key_label: key.display_name_tr(),
+            accept_badge: key.badge_label(),
             // While a key or model is missing the light engine runs, but the choice stays visible.
             semantic_mode_key: if settings.semantic_mode == "gemini" && !extras.cloud.ready {
                 "gemini"
@@ -967,7 +948,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         dock_visible,
         active_accept_key,
         &active_model_display,
-    )) {
+    ), user_settings.dock_place) {
         Ok(dock) => Some(dock),
         Err(err) => {
             warn!(error = %err, "Floating dock capsule failed to initialize; continuing without dock");
@@ -1096,13 +1077,13 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                 }
                 TrayCommand::CycleAcceptKey => {
                     active_accept_key = active_accept_key.next();
-                    user_settings.accept_key = accept_key_id(active_accept_key).to_string();
+                    user_settings.accept_key = active_accept_key.id();
                     persist_settings(&user_settings);
                     controller.platform().set_accept_key(active_accept_key);
                     controller
                         .renderer_mut()
-                        .set_badge_label(active_accept_key.badge_label());
-                    tray.set_accept_key_label(active_accept_key.display_name_tr());
+                        .set_badge_label(&active_accept_key.badge_label());
+                    tray.set_accept_key_label(&active_accept_key.display_name_tr());
                 }
                 TrayCommand::ToggleLastApp => {
                     if let Some(app) = recent_apps.latest().map(ToOwned::to_owned) {
@@ -1176,15 +1157,15 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         persist_settings(&user_settings);
                     }
                     DashboardCommand::SetAcceptKey(id) => {
-                        if let Some(key) = parse_accept_key_id(&id) {
+                        if let Some(key) = AcceptKey::from_id(&id) {
                             active_accept_key = key;
-                            user_settings.accept_key = id;
+                            user_settings.accept_key = key.id();
                             persist_settings(&user_settings);
                             controller.platform().set_accept_key(active_accept_key);
                             controller
                                 .renderer_mut()
-                                .set_badge_label(active_accept_key.badge_label());
-                            tray.set_accept_key_label(active_accept_key.display_name_tr());
+                                .set_badge_label(&active_accept_key.badge_label());
+                            tray.set_accept_key_label(&active_accept_key.display_name_tr());
                         }
                     }
                     DashboardCommand::SetSemanticMode(mode_key) => {
@@ -1611,6 +1592,22 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
 
         if let Some(ref mut dock) = dock_window {
+            for event in dock.events() {
+                match event {
+                    DockEvent::Moved(place) => user_settings.dock_place = place,
+                    DockEvent::Closed => {
+                        dock_visible = false;
+                        user_settings.dock_visible = false;
+                        tray.set_dock_visible(false);
+                        tray.show_note(
+                            "Durum kapsülü gizlendi",
+                            "Geri getirmek için bu simgeye sağ tıklayıp Durum Kapsülü'nü seç ya da Ayarlar'dan aç.",
+                        );
+                        ui_dirty = true;
+                    }
+                }
+                persist_settings(&user_settings);
+            }
             dock.update(build_dock_state(
                 &controller,
                 dock_visible,

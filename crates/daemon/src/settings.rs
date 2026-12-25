@@ -34,6 +34,8 @@ pub struct UserSettings {
     pub settle_delay_ms: u64,
     /// Whether the Wispr Flow bottom-center floating capsule is visible.
     pub dock_visible: bool,
+    /// Where the user has dragged the middle of the capsule, in screen pixels.
+    pub dock_place: Option<(i32, i32)>,
     /// Whether Turkish ASCII -> diacritic deasciification is enabled.
     pub deasciify_enabled: bool,
     /// Whether inline ghost text rendering at line end is enabled.
@@ -66,6 +68,7 @@ impl Default for UserSettings {
             selected_rag_file: String::new(),
             settle_delay_ms: crate::config::DEFAULT_SETTLE_DELAY_MS,
             dock_visible: true,
+            dock_place: None,
             deasciify_enabled: true,
             inline_ghost_enabled: true,
             auto_rag_enabled: true,
@@ -485,6 +488,7 @@ mod tests {
             show_alternatives: false,
             disabled_apps: BTreeSet::from(["chrome.exe".to_string()]),
             dock_visible: false,
+            dock_place: Some((-300, 40)),
             deasciify_enabled: true,
             inline_ghost_enabled: false,
             auto_rag_enabled: true,
