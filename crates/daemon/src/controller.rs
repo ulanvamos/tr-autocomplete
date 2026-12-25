@@ -26,6 +26,7 @@ use semantic_llm::{
     SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
+use style_profile::{context_of_chunk, learnable_words, LearnableWord};
 use tracing::{debug, info, warn};
 
 use crate::config::DaemonConfig;
@@ -1183,18 +1184,17 @@ where
         ch: char,
         timestamp_ms: u64,
     ) -> Result<ActionOutcome, CoreError> {
-        let completed_word = self.input_state.current_word().to_string();
-        let prev_words = self.input_state.previous_words(3);
+        // Nothing is learned before a space: only then is it known what the letters belong to.
+        if ch.is_whitespace() && self.focus.can_suggest() {
+            for LearnableWord { prev, word } in learnable_words(self.input_state.buffer()) {
+                self.style.record_word(self.focus.app_category, &prev, &word);
+            }
+        }
 
         self.last_accepted_meta = None;
         self.input_state.push_char(ch);
         self.last_typing_ms = Some(timestamp_ms);
         self.pending_semantic_pause = false;
-
-        if !completed_word.is_empty() && self.focus.can_suggest() {
-            self.style
-                .record_word(self.focus.app_category, &prev_words, &completed_word);
-        }
 
         if ch == ' ' {
             // Instant Tier-1 path first (<3 ms).
@@ -1956,8 +1956,8 @@ where
 
         // Read back from the buffer so phrases and chained words get the right context.
         let accepted_word = self.input_state.current_word().trim().to_string();
-        let prev_words = self.input_state.previous_words(3);
-        if !accepted_word.is_empty() {
+        let context = context_of_chunk(self.input_state.buffer());
+        if let Some(prev_words) = context.filter(|_| !accepted_word.is_empty()) {
             self.style
                 .record_accepted(self.focus.app_category, &prev_words, &accepted_word);
             self.last_accepted_meta = Some(AcceptedMeta {
@@ -3480,5 +3480,29 @@ mod tests {
                 source: SuggestionSource::Semantic,
             })
         );
+    }
+
+    #[test]
+    fn no_part_of_a_password_or_an_address_reaches_the_style_profile() {
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "Zumrut2026! ayse.yilmaz@ornek.com zumrut#2026\n");
+        finished_while_typing(&mut ctrl, "şifrem:ZumrutKale ");
+        assert_eq!(ctrl.style().recorded_words, []);
+
+        // Nor as the word before another one, typed or accepted.
+        finished_while_typing(&mut ctrl, "bana ayse@ornek.com yaz merh");
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
+        let words = |list: &[(AppCategory, Vec<String>, String)]| -> Vec<(String, String)> {
+            list.iter().map(|(_, prev, word)| (prev.join(" "), word.clone())).collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(words(&ctrl.style().recorded_words), [pair("", "bana"), pair("", "yaz")]);
+        assert_eq!(words(&ctrl.style().accepted), [pair("yaz", "merhaba")]);
+
+        // Everyday marks do not stop learning.
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "dün geldim, (yarın) evet/hayır ");
+        let learned: Vec<_> = ctrl.style().recorded_words.iter().map(|w| w.2.as_str()).collect();
+        assert_eq!(learned, ["dün", "geldim", "yarın", "evet", "hayır"]);
     }
 }

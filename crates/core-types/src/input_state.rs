@@ -368,6 +368,12 @@ impl InputState {
     }
 }
 
+/// All words of `text` in order, split like [`InputState::previous_words`] does.
+#[must_use]
+pub fn words_of(text: &str) -> Vec<String> {
+    extract_last_n_words(text, usize::MAX, false)
+}
+
 /// Reverse-scans `slice` (assumed already NFC, matching `InputState::buffer()`) and extracts at most
 /// the last `n` Turkish words (preserving word-internal apostrophes between alphanumerics,
 /// normalizing apostrophes to `'`, and optionally Turkish-lowercasing) in chronological order.
