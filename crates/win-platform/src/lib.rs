@@ -190,7 +190,7 @@ impl WinPlatformAdapter {
             }
             let read = |chars| self.uia_worker.read_around_caret(chars);
             place_of(typed, read, || std::thread::sleep(ASK_PAUSE))
-        });
+        }, monotonic_now_ms);
         self.after_click = after_click;
         self.pending_actions = actions;
     }

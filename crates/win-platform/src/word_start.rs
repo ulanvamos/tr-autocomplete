@@ -71,6 +71,8 @@ pub(crate) fn place_of(
 pub(crate) struct AfterClick {
     typed: Option<String>,
     asked: usize,
+    /// The word was taken for one of its own, to be confirmed at the next letter.
+    resumed: bool,
     forbidden: bool,
 }
 
@@ -78,6 +80,7 @@ impl AfterClick {
     pub(crate) fn clicked(&mut self) {
         self.typed = (!self.forbidden).then(String::new);
         self.asked = 0;
+        self.resumed = false;
     }
 
     /// While reading is not allowed no click is followed, so that nothing is asked.
@@ -93,16 +96,17 @@ impl AfterClick {
     }
 
     /// Follows the actions of one key, which start at `from`. If the letters since the click turn
-    /// out to be a word of their own, the daemon gets them all at once in place of the last one.
+    /// out to be a word of their own, the daemon gets them all at once in place of the last one, as
+    /// if typed when the answer came.
     pub(crate) fn resume(
         &mut self,
         actions: &mut VecDeque<EditAction>,
         from: usize,
         more_keys: bool,
         place_of: impl Fn(&str) -> Option<Place>,
+        now: impl Fn() -> u64,
     ) {
         for at in from..actions.len() {
-            let timestamp_ms = actions[at].timestamp_ms();
             let Some(text) = self.follow(&actions[at]).map(str::to_owned) else {
                 continue;
             };
@@ -113,9 +117,21 @@ impl AfterClick {
             match place_of(&text) {
                 // A browser may take long for its first answer only.
                 Some(Place::NotYetTyped) | None => self.not_yet(),
-                Some(Place::InsideWord) => self.forget(),
-                Some(place @ (Place::TextStart | Place::WordStart)) => {
+                Some(Place::InsideWord) => {
                     self.forget();
+                    if self.resumed {
+                        let timestamp_ms = actions[at].timestamp_ms();
+                        actions.insert(at + 1, EditAction::NavigationOrMouseDesync { timestamp_ms });
+                        return;
+                    }
+                }
+                Some(_) if self.resumed => self.forget(),
+                Some(place @ (Place::TextStart | Place::WordStart)) => {
+                    // An application that is behind may still show the same letters from before the
+                    // click. The next letter tells.
+                    self.resumed = true;
+                    self.asked = 0;
+                    let timestamp_ms = now();
                     let behind_text = place == Place::WordStart;
                     actions[at] = EditAction::InsertText { text, timestamp_ms };
                     actions.insert(at, EditAction::CaretAtWordStart { behind_text, timestamp_ms });
@@ -138,7 +154,9 @@ impl AfterClick {
         let typed = self.typed.as_mut()?;
         match action {
             EditAction::InsertText { text, .. } => typed.push_str(text),
-            EditAction::Backspace { .. } | EditAction::CtrlBackspace { .. } => typed.clear(),
+            EditAction::Backspace { .. } | EditAction::CtrlBackspace { .. } if !self.resumed => {
+                typed.clear();
+            }
             _ => self.forget(),
         }
         self.typed.as_deref().filter(|typed| typed.chars().count() >= ASK_FROM)
@@ -216,7 +234,8 @@ mod tests {
         for (i, key) in keys.chars().enumerate() {
             // Something older that is still waiting must stay as it is.
             let mut actions = VecDeque::from([letter("eski"), letter(&key.to_string())]);
-            word.resume(&mut actions, 1, false, |_| *answers.borrow_mut().next().expect("asked too often"));
+            let place_of = |_: &str| *answers.borrow_mut().next().expect("asked too often");
+            word.resume(&mut actions, 1, false, place_of, || 9);
             assert_eq!(actions.pop_front(), Some(letter("eski")));
             got.extend(actions.into_iter().map(|action| match action {
                 EditAction::InsertText { text, .. } => text,
@@ -244,6 +263,38 @@ mod tests {
     }
 
     #[test]
+    fn a_word_that_only_seemed_to_start_is_given_up_at_the_next_letter() {
+        let mut word = AfterClick::default();
+        // Behind "ne" the letters "ne" look as if they had arrived already.
+        word.clicked();
+        let answers = [Some(Place::WordStart), Some(Place::InsideWord)];
+        assert_eq!(typed(&mut word, "nen", &answers), ["n", "start(true)", "ne", "n", "lost at 2"]);
+        assert_eq!(typed(&mut word, "e", &[]), ["e"]);
+        // Confirmed, or never answered: it stays, and nothing more is asked.
+        word.clicked();
+        let answers = [Some(Place::WordStart), Some(Place::WordStart)];
+        assert_eq!(typed(&mut word, "merha", &answers), ["m", "start(true)", "me", "r", "h", "a"]);
+        word.clicked();
+        let answers = [Some(Place::WordStart), None, None, None];
+        assert_eq!(typed(&mut word, "merhab", &answers).len(), 7);
+        // After Backspace the letters no longer tell where the word began.
+        word.clicked();
+        typed(&mut word, "me", &[Some(Place::WordStart)]);
+        assert_eq!(word.follow(&EditAction::Backspace { timestamp_ms: 1 }), None);
+        assert_eq!(typed(&mut word, "ev", &[]), ["e", "v"]);
+    }
+
+    #[test]
+    fn a_late_answer_does_not_shorten_the_protection_against_an_accidental_accept() {
+        let mut word = AfterClick::default();
+        word.clicked();
+        word.follow(&letter("m"));
+        let mut actions = VecDeque::from([letter("e")]);
+        word.resume(&mut actions, 0, false, |_| Some(Place::WordStart), || 250);
+        assert_eq!(actions.iter().map(EditAction::timestamp_ms).collect::<Vec<_>>(), [250, 250]);
+    }
+
+    #[test]
     fn inside_a_word_or_without_an_answer_the_daemon_gets_what_was_typed() {
         let mut word = AfterClick::default();
         word.clicked();
@@ -257,7 +308,7 @@ mod tests {
         let mut word = AfterClick::default();
         word.clicked();
         for key in ["m", "e", "r"] {
-            word.resume(&mut VecDeque::from([letter(key)]), 0, true, |_| panic!("more keys are waiting"));
+            word.resume(&mut VecDeque::from([letter(key)]), 0, true, |_| panic!("more keys are waiting"), || 9);
         }
         assert_eq!(typed(&mut word, "h", &[Some(Place::WordStart)]), ["start(true)", "merh"]);
     }
