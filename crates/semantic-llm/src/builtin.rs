@@ -258,13 +258,15 @@ impl BuiltinProvider {
         let mut ctx_vec = Vec::new();
         let mut prev_word: Option<String> = None;
         if let Some(example) = example_context.map(str::trim).filter(|s| !s.is_empty()) {
-            // Check PII on every whitespace token of the example before embedding.
+            // Check PII on every whitespace token of the example before recording.
             let clean_example = !example.split_whitespace().any(is_sensitive_or_pii);
             if clean_example {
                 let prompt = extract_prefix_before_word(example, trimmed);
                 if !prompt.is_empty() {
                     prev_word = prompt.split_whitespace().last().map(str::to_string);
-                    ctx_vec = self.shared.model.context_vector_isolated(&prompt);
+                    if self.shared.memory.config().mode != tier15_lm::MemoryMode::LexicalOnly {
+                        ctx_vec = self.shared.model.context_vector_isolated(&prompt);
+                    }
                 }
             }
         }
@@ -294,7 +296,11 @@ impl BuiltinProvider {
             return;
         }
         let clean_prev = prev_word.filter(|p| !p.trim().is_empty() && !is_sensitive_or_pii(p));
-        let ctx_vec = self.shared.lookup_recent_context(context_key);
+        let ctx_vec = if self.shared.memory.config().mode != tier15_lm::MemoryMode::LexicalOnly {
+            self.shared.lookup_recent_context(context_key)
+        } else {
+            None
+        };
         let _ = self.shared.memory.observe_word(
             trimmed,
             ctx_vec.as_deref().unwrap_or(&[]),
@@ -637,14 +643,16 @@ mod tests {
         let _ = p.predict_sync_for_app(&InputState::from_text("Sabah ekipten "), AppCategory::Tech);
         // 1st occurrence blocked by typo guard
         p.record_word("Sabah ekipten", Some("ekipten"), "PoyrazAPI", AppCategory::Tech);
-        let typed = InputState::from_text("Sabah ekipten Poyr");
+        let typed = InputState::from_text("Sabah ekipten Poyra");
         let after_one = p.answer_for_app(&typed, AppCategory::Tech);
         assert!(
             after_one.as_ref().is_none_or(|(a, _)| !a.guesses.iter().any(|g| g.word == "PoyrazAPI")),
             "single occurrence must not be suggested (typo guard)"
         );
 
-        // 2nd occurrence activates session-instant memory
+        // Repeated occurrences in-session activate session-instant OOV memory
+        p.record_word("Sabah ekipten", Some("ekipten"), "PoyrazAPI", AppCategory::Tech);
+        p.record_word("Sabah ekipten", Some("ekipten"), "PoyrazAPI", AppCategory::Tech);
         p.record_word("Sabah ekipten", Some("ekipten"), "PoyrazAPI", AppCategory::Tech);
         let (ans, _) = p.answer_for_app(&typed, AppCategory::Tech).expect("OOV prefix hit");
         assert_eq!(ans.guesses[0].word, "PoyrazAPI");

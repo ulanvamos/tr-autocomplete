@@ -107,8 +107,8 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     no_chain: bool,
 
-    /// Tier-1.5 word memory mode: `off`, `lexical`, `knn`, or `hybrid` (default `hybrid`).
-    #[arg(long, default_value = "hybrid")]
+    /// Tier-1.5 word memory mode: `off`, `lexical`, `knn`, or `hybrid` (default `lexical`).
+    #[arg(long, default_value = "lexical")]
     memory_mode: String,
 
     /// Max context prototypes per word in Tier-1.5 word memory.
@@ -433,13 +433,23 @@ fn run_personal_eval(
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read personal eval file '{}': {e}", path.display()))?;
 
-    let mut rows: Vec<(String, u64, AppCategory, &'static str, String)> = Vec::new();
+    type PersonaRow = (String, u64, AppCategory, &'static str, String);
+    let mut personas: Vec<(String, Vec<PersonaRow>)> = Vec::new();
+    let mut cur_name = "default".to_string();
+    let mut cur_rows: Vec<PersonaRow> = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let parts: Vec<&str> = trimmed.split('\t').collect();
+        if parts[0] == "persona" && parts.len() >= 2 {
+            if !cur_rows.is_empty() {
+                personas.push((cur_name, std::mem::take(&mut cur_rows)));
+            }
+            cur_name = parts[1].trim().to_string();
+            continue;
+        }
         if parts.len() < 4 {
             return Err(format!("Malformed personal eval row: {trimmed}"));
         }
@@ -452,19 +462,16 @@ fn run_personal_eval(
             "tech" => (AppCategory::Tech, "code.exe"),
             _ => (AppCategory::General, "notepad.exe"),
         };
-        rows.push((phase, sess, app, proc_name, parts[3].to_string()));
+        cur_rows.push((phase, sess, app, proc_name, parts[3].to_string()));
+    }
+    if !cur_rows.is_empty() {
+        personas.push((cur_name, cur_rows));
     }
 
     let builtin = match options.llm.as_deref() {
         Some(SemanticBackend::Builtin(b)) => Some(Arc::clone(b)),
         _ => None,
     };
-    if let Some(b) = &builtin {
-        b.reset_memory();
-    }
-    let mut style = LocalStyleProfile::in_memory()
-        .map_err(|e| format!("Failed to init personal LocalStyleProfile: {e}"))?;
-    let mut cur_session = 1u64;
 
     let learn_sentence = |style: &mut LocalStyleProfile,
                           builtin: &Option<Arc<BuiltinProvider>>,
@@ -494,64 +501,95 @@ fn run_personal_eval(
         }
     };
 
-    // Phase 1: warmup learning sentences (strictly unmeasured)
-    for (phase, sess, app, _, sentence) in rows.iter().filter(|r| r.0 == "learn") {
-        let _ = phase;
-        while cur_session < *sess {
-            style.start_new_session();
-            if let Some(b) = &builtin {
-                b.start_new_memory_session();
-            }
-            cur_session += 1;
-        }
-        learn_sentence(&mut style, &builtin, *app, sentence);
-    }
+    let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { (n as f64 / d as f64) * 100.0 };
+    let multi_persona = personas.len() > 1;
+    let mut all_eval_results = Vec::new();
 
-    // Phase 2: evaluate each eval sentence with learning paused, then learn strictly AFTER!
-    let mut eval_results = Vec::new();
-    for (_, sess, app, proc_name, sentence) in rows.iter().filter(|r| r.0 == "eval") {
-        while cur_session < *sess {
-            style.start_new_session();
-            if let Some(b) = &builtin {
-                b.start_new_memory_session();
-            }
-            cur_session += 1;
-        }
+    for (persona_name, rows) in &personas {
         if let Some(b) = &builtin {
-            b.set_learning_enabled(false);
+            b.reset_memory();
         }
-        let sc = ReplayScenario {
-            id: "personal_eval",
-            name: "Personal Eval",
-            app_category: *app,
-            process_name: proc_name,
-            deasciify_enabled: false,
-            cases: vec![ReplayCase {
-                typed_input: sentence.clone().into(),
-                expected_target: sentence.clone().into(),
-            }],
-        };
-        let res = run_scenario_with_hooks(
-            &sc,
-            engine,
-            &mut style,
-            args.max_p95_ms,
-            engine_hooks(args.blend_mid),
-            options,
-        )
-        .map_err(|e| format!("Personal eval sentence failed: {e}"))?;
-        eval_results.push(res);
+        let mut style = LocalStyleProfile::in_memory()
+            .map_err(|e| format!("Failed to init personal LocalStyleProfile: {e}"))?;
+        let mut cur_session = 1u64;
 
-        if let Some(b) = &builtin {
-            b.set_learning_enabled(true);
+        // Phase 1: warmup learning sentences (strictly unmeasured)
+        for (_, sess, app, _, sentence) in rows.iter().filter(|r| r.0 == "learn") {
+            while cur_session < *sess {
+                style.start_new_session();
+                if let Some(b) = &builtin {
+                    b.start_new_memory_session();
+                }
+                cur_session += 1;
+            }
+            learn_sentence(&mut style, &builtin, *app, sentence);
         }
-        learn_sentence(&mut style, &builtin, *app, sentence);
+
+        // Phase 2: evaluate each eval sentence with learning paused, then learn strictly AFTER!
+        let mut persona_results = Vec::new();
+        for (_, sess, app, proc_name, sentence) in rows.iter().filter(|r| r.0 == "eval") {
+            while cur_session < *sess {
+                style.start_new_session();
+                if let Some(b) = &builtin {
+                    b.start_new_memory_session();
+                }
+                cur_session += 1;
+            }
+            if let Some(b) = &builtin {
+                b.set_learning_enabled(false);
+            }
+            let sc = ReplayScenario {
+                id: "personal_eval",
+                name: "Personal Eval",
+                app_category: *app,
+                process_name: proc_name,
+                deasciify_enabled: false,
+                cases: vec![ReplayCase {
+                    typed_input: sentence.clone().into(),
+                    expected_target: sentence.clone().into(),
+                }],
+            };
+            let res = run_scenario_with_hooks(
+                &sc,
+                engine,
+                &mut style,
+                args.max_p95_ms,
+                engine_hooks(args.blend_mid),
+                options,
+            )
+            .map_err(|e| format!("Personal eval sentence failed: {e}"))?;
+            persona_results.push(res);
+
+            if let Some(b) = &builtin {
+                b.set_learning_enabled(true);
+            }
+            learn_sentence(&mut style, &builtin, *app, sentence);
+        }
+
+        if multi_persona {
+            let sub = build_report(args.max_p95_ms, persona_results.clone());
+            let o = &sub.overall;
+            println!(
+                "  [{persona_name}] Sents={} | KSR={:.1}% | MidW={:.1}% | Acc={:.1}% | LLM Top1={:.1}% ({}/{}) Top3={:.1}% | Blend Top1={:.1}% ({}/{})",
+                o.sentences_evaluated,
+                o.ksr_percent,
+                o.mid_word_acc_percent,
+                o.acceptance_rate_percent,
+                pct(o.llm_next_word.top1, o.llm_next_word.answers),
+                o.llm_next_word.top1,
+                o.llm_next_word.answers,
+                pct(o.llm_next_word.top3, o.llm_next_word.answers),
+                pct(o.blended_next_word.top1, o.blended_next_word.answers),
+                o.blended_next_word.top1,
+                o.blended_next_word.answers,
+            );
+        }
+        all_eval_results.extend(persona_results);
     }
 
     // Aggregate all eval sentences into a single clean summary row.
-    let report = build_report(args.max_p95_ms, eval_results);
+    let report = build_report(args.max_p95_ms, all_eval_results);
     let o = &report.overall;
-    let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { (n as f64 / d as f64) * 100.0 };
     println!();
     println!(
         "=== Personal Eval ({} | mode={}) ===",
@@ -559,7 +597,7 @@ fn run_personal_eval(
         args.memory_mode
     );
     println!(
-        "Sents={} | P50={:.3}ms P95={:.3}ms P99={:.3}ms | KSR={:.1}% | Top1NW={:.1}% Top3NW={:.1}% | MidW={:.1}% | Acc={:.1}% FAR={:.1}% | LLM Top1={:.1}% Top3={:.1}% | Blend Top1={:.1}% Top3={:.1}%",
+        "Sents={} | P50={:.3}ms P95={:.3}ms P99={:.3}ms | KSR={:.1}% | Top1NW={:.1}% Top3NW={:.1}% | MidW={:.1}% | Acc={:.1}% FAR={:.1}% | LLM Top1={:.1}% ({}/{}) Top3={:.1}% ({}/{}) | Blend Top1={:.1}% ({}/{}) Top3={:.1}% ({}/{})",
         o.sentences_evaluated,
         o.p50_ms,
         o.p95_ms,
@@ -571,9 +609,17 @@ fn run_personal_eval(
         o.acceptance_rate_percent,
         o.false_accept_risk_percent,
         pct(o.llm_next_word.top1, o.llm_next_word.answers),
+        o.llm_next_word.top1,
+        o.llm_next_word.answers,
         pct(o.llm_next_word.top3, o.llm_next_word.answers),
+        o.llm_next_word.top3,
+        o.llm_next_word.answers,
         pct(o.blended_next_word.top1, o.blended_next_word.answers),
+        o.blended_next_word.top1,
+        o.blended_next_word.answers,
         pct(o.blended_next_word.top3, o.blended_next_word.answers),
+        o.blended_next_word.top3,
+        o.blended_next_word.answers,
     );
     Ok(report.all_scenarios_passed)
 }
