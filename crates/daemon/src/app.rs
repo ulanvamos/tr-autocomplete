@@ -698,6 +698,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         .map_err(|e| format!("Win32 platform adaptörü başlatılamadı: {e}"))?;
     platform.set_accept_key(active_accept_key);
     let tab_swallow_flag = platform.tab_swallow_flag();
+    let list_keys_flag = platform.list_keys_flag();
 
     let mut renderer = Direct2DOverlayRenderer::new()
         .map_err(|e| format!("Direct2D overlay başlatılamadı: {e}"))?;
@@ -714,6 +715,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         deasciify_enabled,
         inline_ghost_enabled: user_settings.inline_ghost_enabled,
         chain_suggestions: user_settings.chain_suggestions,
+        show_alternatives: user_settings.show_alternatives,
         semantic_mode,
         semantic_pause_delay_ms,
         ..DaemonConfig::default()
@@ -725,6 +727,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let snippet_store = SnippetStore::open(SnippetStore::default_path());
     let mut controller = DaemonController::new(platform, engine, style, renderer, config.clone())
         .with_tab_swallow_flag(tab_swallow_flag)
+        .with_list_keys_flag(list_keys_flag)
         .with_style_aware_suggester(|eng, state, app, deasciify, style, limit| {
             eng.suggest_candidates_with_style(state, app, deasciify, Some(style), limit)
         })
@@ -950,6 +953,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             active_model_name: model_lbl.to_string(),
             metrics: m.snapshot(),
             chain_suggestions: ctrl.config().chain_suggestions,
+            show_alternatives: ctrl.config().show_alternatives,
             usage: extras.usage.clone(),
             update: extras.update.clone(),
             cloud: extras.cloud.clone(),
@@ -1159,6 +1163,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     DashboardCommand::SetChainSuggestions(enabled) => {
                         controller.set_chain_suggestions(enabled);
                         user_settings.chain_suggestions = enabled;
+                        persist_settings(&user_settings);
+                    }
+                    DashboardCommand::SetShowAlternatives(enabled) => {
+                        controller.set_show_alternatives(enabled);
+                        user_settings.show_alternatives = enabled;
                         persist_settings(&user_settings);
                     }
                     DashboardCommand::SetSettleDelayMs(ms) => {
@@ -1526,6 +1535,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             ui_dirty = true;
                         }
                         ActionOutcome::PrefixConsumed(_)
+                        | ActionOutcome::SelectionMoved
                         | ActionOutcome::Suppressed
                         | ActionOutcome::TabDeferredBeforeSettle => {
                             ui_dirty = true;

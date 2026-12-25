@@ -117,6 +117,13 @@ pub struct KeyEvent {
     pub timestamp_ms: u64,
 }
 
+/// `↑`, `↓` and `Esc` all belong to the application.
+pub const LIST_KEYS_OFF: u8 = 0;
+/// There are alternatives to the suggestion shown: `↑` opens the list.
+pub const LIST_KEYS_READY: u8 = 1;
+/// The list is open: `↑` and `↓` move in it, `Esc` closes it.
+pub const LIST_KEYS_OPEN: u8 = 2;
+
 /// Normalized editing action consumed by the daemon state machine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EditAction {
@@ -125,6 +132,8 @@ pub enum EditAction {
     CtrlBackspace { timestamp_ms: u64 },
     AcceptTab { timestamp_ms: u64 },
     DismissEscape { timestamp_ms: u64 },
+    /// Opens the list of alternatives or moves the selection in it.
+    MoveSelection { up: bool, timestamp_ms: u64 },
     WordBoundary { ch: char, timestamp_ms: u64 },
     NavigationOrMouseDesync { timestamp_ms: u64 },
     FocusChanged { hwnd: isize, timestamp_ms: u64 },
@@ -140,6 +149,7 @@ impl EditAction {
             | Self::CtrlBackspace { timestamp_ms }
             | Self::AcceptTab { timestamp_ms }
             | Self::DismissEscape { timestamp_ms }
+            | Self::MoveSelection { timestamp_ms, .. }
             | Self::WordBoundary { timestamp_ms, .. }
             | Self::NavigationOrMouseDesync { timestamp_ms }
             | Self::FocusChanged { timestamp_ms, .. } => *timestamp_ms,
@@ -247,6 +257,10 @@ pub struct RenderCommand {
     pub mode: RenderMode,
     pub suggestion: Option<Suggestion>,
     pub caret: CaretContext,
+    /// Rows of the open list of alternatives, best first; empty while it is closed.
+    pub list: Vec<String>,
+    /// Index in `list` of the row the accept key inserts.
+    pub selected: usize,
 }
 
 #[cfg(test)]

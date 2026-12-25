@@ -42,6 +42,9 @@ pub struct DaemonConfig {
     /// Whether the next word is suggested right after accepting one.
     #[serde(default = "default_true")]
     pub chain_suggestions: bool,
+    /// Whether `↑` opens a list of alternatives to the suggestion shown.
+    #[serde(default = "default_true")]
+    pub show_alternatives: bool,
     /// Weight for personal style profile reranking boosts.
     pub style_boost_weight: f32,
     /// Maximum number of candidates queried from the engine for style reranking.
@@ -68,6 +71,7 @@ impl Default for DaemonConfig {
             min_confidence: 0.0,
             inline_ghost_enabled: true,
             chain_suggestions: true,
+            show_alternatives: true,
             style_boost_weight: DEFAULT_STYLE_BOOST_WEIGHT,
             max_candidates: 5,
             disabled_processes: HashSet::new(),

@@ -97,6 +97,7 @@ pub struct DashboardStateSnapshot {
     pub active_model_name: String,
     pub metrics: MetricsSnapshot,
     pub chain_suggestions: bool,
+    pub show_alternatives: bool,
     pub usage: UsageSummary,
     pub update: UpdateStatus,
     pub cloud: CloudStatus,
@@ -153,6 +154,7 @@ impl Default for DashboardStateSnapshot {
                 recent_completions: Vec::new(),
             },
             chain_suggestions: true,
+            show_alternatives: true,
             usage: UsageSummary::default(),
             update: UpdateStatus::default(),
             cloud: CloudStatus::default(),
@@ -191,6 +193,7 @@ pub enum DashboardCommand {
     SetDockVisible(bool),
     SetInlineGhost(bool),
     SetChainSuggestions(bool),
+    SetShowAlternatives(bool),
     SetSettleDelayMs(u64),
     SetAcceptKey(String),
     SetSemanticMode(String),
@@ -244,6 +247,7 @@ struct SettingsPatch {
     dock_visible: Option<bool>,
     inline_ghost_enabled: Option<bool>,
     chain_suggestions: Option<bool>,
+    show_alternatives: Option<bool>,
     settle_delay_ms: Option<u64>,
     accept_key: Option<String>,
     semantic_mode: Option<String>,
@@ -856,6 +860,9 @@ fn handle_connection(
             }
             if let Some(v) = patch.chain_suggestions {
                 let _ = cmd_tx.send(DashboardCommand::SetChainSuggestions(v));
+            }
+            if let Some(v) = patch.show_alternatives {
+                let _ = cmd_tx.send(DashboardCommand::SetShowAlternatives(v));
             }
             if let Some(v) = patch.settle_delay_ms {
                 let _ = cmd_tx.send(DashboardCommand::SetSettleDelayMs(v.clamp(50, 500)));

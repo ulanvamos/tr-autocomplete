@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use core_types::{CoreError, OverlayRenderer, Rect, RenderCommand, RenderMode};
 
 use crate::layout::{
-    compute_overlay_geometry_with_badge, refine_geometry_with_measured_size,
+    compute_overlay_geometry_with_badge, list_rows, refine_geometry_with_measured_size,
     DEFAULT_ACCEPT_BADGE_LABEL, MAX_INLINE_FONT_HEIGHT_PX, MIN_INLINE_FONT_HEIGHT_PX,
 };
 use crate::theme::{ColorRgba, ThemeColors, ThemeResolver};
@@ -549,6 +549,9 @@ impl UiThreadState {
                 self.draw_inline_ghost(&geom, &layout, &metrics, &theme)?;
                 self.present_layered(geom.x, geom.y, geom.width, geom.height)
             }
+            RenderMode::FloatingPill if !cmd.list.is_empty() => {
+                self.render_list(cmd, geom, caret_rect, monitor_bounds, &theme)
+            }
             RenderMode::FloatingPill => {
                 let scale = geom.dpi as f32 / 96.0;
                 let pill_font_px = 13.5 * scale;
@@ -611,6 +614,92 @@ impl UiThreadState {
                 self.present_layered(geom.x, geom.y, geom.width, geom.height)
             }
         }
+    }
+
+    /// Draws the open list of alternatives: one row each, the selected one marked and with the key
+    /// that accepts it.
+    fn render_list(
+        &mut self,
+        cmd: &RenderCommand,
+        mut geom: crate::layout::OverlayGeometry,
+        caret_rect: Rect,
+        monitor_bounds: Option<Rect>,
+        theme: &ThemeColors,
+    ) -> Result<(), RendererError> {
+        let scale = geom.dpi as f32 / 96.0;
+        let font_px = 13.5 * scale;
+        let format = self.create_text_format(None, font_px, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let badge_format =
+            self.create_text_format(None, 11.5 * scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        let badge = self.create_text_layout(&self.badge_label, &badge_format, 512.0, 64.0)?;
+        let badge_size = measure_layout(&badge)?;
+
+        let mut rows = Vec::with_capacity(cmd.list.len());
+        let (mut text_w, mut text_h) = (0.0_f32, badge_size.height);
+        for (index, word) in list_rows(cmd) {
+            let layout = self.create_text_layout(word, &format, 2048.0, 128.0)?;
+            let size = measure_layout(&layout)?;
+            text_w = text_w.max(size.widthIncludingTrailingWhitespace);
+            text_h = text_h.max(size.height);
+            rows.push((index == cmd.selected, layout, size.height));
+        }
+
+        // Around the rows, inside a row at its sides and above and below its text.
+        let (edge, pad_x, pad_y) = (4.0 * scale, 8.0 * scale, 4.0 * scale);
+        let badge_w = badge_size.widthIncludingTrailingWhitespace;
+        let row_h = (text_h + pad_y * 2.0).ceil();
+        let width = (edge * 2.0 + pad_x * 2.0 + text_w + 14.0 * scale + badge_w).ceil();
+        let height = (edge * 2.0 + row_h * rows.len() as f32).ceil();
+        refine_geometry_with_measured_size(
+            &mut geom,
+            caret_rect,
+            font_px,
+            width as i32,
+            height as i32,
+            monitor_bounds,
+        );
+
+        let rounded = |left: f32, top: f32, right: f32, bottom: f32, radius: f32| D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F { left, top, right, bottom },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        self.execute_d2d_frame(geom.width, geom.height, |rt| {
+            let background = create_solid_brush(rt, theme.pill_background)?;
+            let border = create_solid_brush(rt, theme.pill_border)?;
+            let text = create_solid_brush(rt, theme.pill_text)?;
+            let marker = create_solid_brush(rt, theme.tab_badge_background)?;
+            let marked_text = create_solid_brush(rt, theme.tab_badge_text)?;
+            let frame = rounded(0.5, 0.5, width - 0.5, height - 0.5, 7.0 * scale);
+            // SAFETY: `rt` is between `BeginDraw` and `EndDraw`, and all brushes and layouts were
+            // created from compatible factories.
+            unsafe {
+                rt.FillRoundedRectangle(&frame, &background);
+                rt.DrawRoundedRectangle(&frame, &border, 1.0, None);
+                for (i, (selected, layout, text_height)) in rows.iter().enumerate() {
+                    let top = edge + row_h * i as f32;
+                    let at = |x: f32, h: f32| D2D_POINT_2F { x, y: top + (row_h - h) * 0.5 };
+                    if *selected {
+                        let row = rounded(edge, top, width - edge, top + row_h, 4.0 * scale);
+                        rt.FillRoundedRectangle(&row, &marker);
+                        rt.DrawTextLayout(
+                            at(width - edge - pad_x - badge_w, badge_size.height),
+                            &badge,
+                            &marked_text,
+                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        );
+                    }
+                    rt.DrawTextLayout(
+                        at(edge + pad_x, *text_height),
+                        layout,
+                        if *selected { &marked_text } else { &text },
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+            }
+            Ok(())
+        })?;
+        self.present_layered(geom.x, geom.y, geom.width, geom.height)
     }
 
     fn create_text_format(
@@ -1211,6 +1300,7 @@ mod tests {
             mode: RenderMode::Suppressed,
             suggestion: None,
             caret: CaretContext::default(),
+            ..RenderCommand::default()
         };
         renderer.render(&suppressed).expect("render suppressed");
 
@@ -1230,6 +1320,7 @@ mod tests {
                 is_dark_theme: Some(false),
                 ..CaretContext::default()
             },
+            ..RenderCommand::default()
         };
         renderer.render(&inline_cmd).expect("render inline ghost");
         let fg_after_inline = unsafe { GetForegroundWindow() };
@@ -1261,6 +1352,7 @@ mod tests {
                 is_dark_theme: Some(true),
                 ..CaretContext::default()
             },
+            ..RenderCommand::default()
         };
         renderer.render(&pill_cmd).expect("render floating pill");
         let fg_after_pill = unsafe { GetForegroundWindow() };
@@ -1269,6 +1361,15 @@ mod tests {
             "overlay must never steal focus on floating pill render"
         );
         assert_eq!(fg_after_pill, fg_before);
+
+        // Render the open list of alternatives.
+        let list_cmd = RenderCommand {
+            list: ["gidiyorum", "gidelim", "gideceğim"].map(String::from).to_vec(),
+            selected: 1,
+            ..pill_cmd
+        };
+        renderer.render(&list_cmd).expect("render list");
+        assert_eq!(unsafe { GetForegroundWindow() }, fg_before);
 
         // Hide immediately and drop cleanly.
         renderer.hide().expect("hide overlay");

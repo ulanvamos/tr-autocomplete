@@ -149,6 +149,7 @@ mod tests {
                 is_end_of_line: true,
                 ..CaretContext::default()
             },
+            ..RenderCommand::default()
         }
     }
 

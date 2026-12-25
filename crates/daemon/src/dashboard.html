@@ -523,6 +523,7 @@
           </div>
         </div>
         <label class="set"><span class="t">Kabul edince sıradaki kelimeyi <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-chain" type="checkbox" checked aria-label="Kabul edince sıradaki kelimeyi göster" /><span class="sw"></span></label>
+        <label class="set"><span class="t">↑ tuşuna basınca diğer önerileri <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-alternatives" type="checkbox" checked aria-label="↑ tuşuna basınca diğer önerileri göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Türkçe harf unutursam <span class="verb">düzelt<span class="neg"><span>me</span></span></span></span><input id="sw-deasciify" type="checkbox" checked aria-label="Türkçe harf unutursam düzelt" /><span class="sw"></span></label>
         <label class="set"><span class="t">Öneriyi satırın içinde <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-ghost" type="checkbox" checked aria-label="Öneriyi satırın içinde göster" /><span class="sw"></span></label>
         <label class="set"><span class="t">Ekranın altında durum kapsülünü <span class="verb">göster<span class="neg"><span>me</span></span></span></span><input id="sw-dock" type="checkbox" checked aria-label="Ekranın altında durum kapsülünü göster" /><span class="sw"></span></label>
@@ -2279,6 +2280,7 @@
       renderCloud(s);
       renderApps(s);
       document.getElementById("sw-chain").checked = !!s.chain_suggestions;
+      document.getElementById("sw-alternatives").checked = !!s.show_alternatives;
       const engine = s.active_model_name || "Tier-1";
       const light = engine === "Tier-1";
       const engineLabel = light ? "Hafif motor" : engine;
@@ -2568,6 +2570,7 @@
     document.getElementById("sw-deasciify").addEventListener("change", (e) => patchSettings({ deasciify_enabled: e.target.checked }));
     document.getElementById("sw-ghost").addEventListener("change", (e) => patchSettings({ inline_ghost_enabled: e.target.checked }));
     document.getElementById("sw-chain").addEventListener("change", (e) => patchSettings({ chain_suggestions: e.target.checked }));
+    document.getElementById("sw-alternatives").addEventListener("change", (e) => patchSettings({ show_alternatives: e.target.checked }));
     document.getElementById("sw-auto-rag").addEventListener("change", (e) => {
       patchSettings({ auto_rag_enabled: e.target.checked }, e.target.checked ? "Cümlelerin hatırlanacak" : "Yeni cümleler hatırlanmayacak");
     });
