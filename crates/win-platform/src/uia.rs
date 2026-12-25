@@ -195,6 +195,10 @@ enum UiaRequest {
         dark_theme: Option<bool>,
         reply: Sender<CaretContext>,
     },
+    ReadAroundCaret {
+        chars: usize,
+        reply: Sender<Option<(String, String)>>,
+    },
     Shutdown,
 }
 
@@ -392,6 +396,14 @@ impl UiaWorker {
         // Bounded fallback to pure Win32 Tier-2 caret query if UIA MTA worker timed out.
         Ok(query_caret_win32_fallback(&stage1))
     }
+
+    /// Up to `chars` characters in front of the caret and the one behind it. `None` if the
+    /// application does not tell, or not in time. Only for a field that passed the focus gate.
+    pub fn read_around_caret(&self, chars: usize) -> Option<(String, String)> {
+        let (reply, answer) = bounded(1);
+        self.tx.try_send(UiaRequest::ReadAroundCaret { chars, reply }).ok()?;
+        answer.recv_timeout(CARET_QUERY_TIMEOUT).ok()?
+    }
 }
 
 impl Drop for UiaWorker {
@@ -498,6 +510,11 @@ fn uia_worker_loop(
                             );
                             let _ = reply.send(ctx);
                         }
+                        UiaRequest::ReadAroundCaret { chars, reply } => {
+                            let _ = reply.send(
+                                automation.as_ref().and_then(|uia| read_around_caret(uia, chars)),
+                            );
+                        }
                         UiaRequest::Shutdown => return,
                     }
                 }
@@ -552,6 +569,10 @@ fn uia_worker_loop(
             } => {
                 let ctx = query_caret_on_worker(automation.as_ref(), hwnd, &stage1, dark_theme);
                 let _ = reply.send(ctx);
+            }
+            UiaRequest::ReadAroundCaret { chars, reply } => {
+                let _ = reply
+                    .send(automation.as_ref().and_then(|uia| read_around_caret(uia, chars)));
             }
         }
     }
@@ -746,6 +767,21 @@ fn query_caret_tier1_uia(uia: &IUIAutomation, fg_hwnd: HWND) -> Option<Tier1Care
         font_family,
         is_end_of_line,
     })
+}
+
+fn read_around_caret(uia: &IUIAutomation, chars: usize) -> Option<(String, String)> {
+    // SAFETY: Called exclusively on the MTA COM UIA worker thread.
+    unsafe {
+        let caret = get_caret_text_range(&uia.GetFocusedElement().ok()?)?;
+        let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+        let before = caret.Clone().ok()?;
+        before.MoveEndpointByRange(end, &caret, start).ok()?;
+        before.MoveEndpointByUnit(start, TextUnit_Character, -(chars as i32)).ok()?;
+        let after = caret.Clone().ok()?;
+        after.MoveEndpointByRange(start, &caret, end).ok()?;
+        after.MoveEndpointByUnit(end, TextUnit_Character, 1).ok()?;
+        Some((before.GetText(-1).ok()?.to_string(), after.GetText(-1).ok()?.to_string()))
+    }
 }
 
 fn get_caret_text_range(element: &IUIAutomationElement) -> Option<IUIAutomationTextRange> {

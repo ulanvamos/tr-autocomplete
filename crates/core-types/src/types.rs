@@ -137,6 +137,8 @@ pub enum EditAction {
     WordBoundary { ch: char, timestamp_ms: u64 },
     NavigationOrMouseDesync { timestamp_ms: u64 },
     FocusChanged { hwnd: isize, timestamp_ms: u64 },
+    /// The caret turned out to be where a word can start; what is typed next is that word.
+    CaretAtWordStart { timestamp_ms: u64 },
 }
 
 impl EditAction {
@@ -152,6 +154,7 @@ impl EditAction {
             | Self::MoveSelection { timestamp_ms, .. }
             | Self::WordBoundary { timestamp_ms, .. }
             | Self::NavigationOrMouseDesync { timestamp_ms }
+            | Self::CaretAtWordStart { timestamp_ms }
             | Self::FocusChanged { timestamp_ms, .. } => *timestamp_ms,
         }
     }

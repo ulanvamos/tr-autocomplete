@@ -10,6 +10,7 @@ pub mod policy;
 pub mod uia;
 
 mod clicks;
+mod word_start;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -38,6 +39,11 @@ pub use uia::{evaluate_focus_gate, UiaElementInfo, UiaFocusProbe};
 
 use hook::{HookThread, RawHookEvent};
 use uia::{foreground_thread_id, UiaWorker};
+use word_start::{judge, AfterClick, Place};
+
+/// How often an application is asked for letters it does not show yet, and the pause in between.
+const ASK_TIMES: usize = 4;
+const ASK_PAUSE: Duration = Duration::from_millis(10);
 
 /// Live Windows [`PlatformAdapter`] backed by a dedicated lock-free hook thread and an
 /// asynchronous MTA COM UIA worker thread.
@@ -52,6 +58,7 @@ pub struct WinPlatformAdapter {
     caret_location_seq: Arc<AtomicU64>,
     decoder: DeadKeyDecoder,
     pending_actions: VecDeque<EditAction>,
+    after_click: AfterClick,
 }
 
 impl WinPlatformAdapter {
@@ -87,6 +94,7 @@ impl WinPlatformAdapter {
             caret_location_seq,
             decoder: DeadKeyDecoder::new(),
             pending_actions: VecDeque::new(),
+            after_click: AfterClick::default(),
         })
     }
 
@@ -135,6 +143,7 @@ impl WinPlatformAdapter {
         match raw {
             RawHookEvent::AcceptTab { timestamp_ms } => {
                 self.decoder.reset();
+                self.after_click.forget();
                 self.pending_actions
                     .push_back(EditAction::AcceptTab { timestamp_ms });
             }
@@ -147,9 +156,11 @@ impl WinPlatformAdapter {
                 self.decoder.reset();
                 self.pending_actions
                     .push_back(EditAction::NavigationOrMouseDesync { timestamp_ms });
+                self.after_click.clicked();
             }
             RawHookEvent::FocusChanged { hwnd, timestamp_ms } => {
                 self.decoder.reset();
+                self.after_click.forget();
                 self.pending_actions
                     .push_back(EditAction::FocusChanged { hwnd, timestamp_ms });
             }
@@ -161,9 +172,57 @@ impl WinPlatformAdapter {
                 presses_seen,
                 timestamp_ms,
             } => {
+                let before = self.pending_actions.len();
                 self.translate_key_down(vk_code, scan_code, &modifiers, presses_seen, timestamp_ms);
+                self.resume_after_click(before);
             }
         }
+    }
+
+    /// If the letters since a click turn out to be a word of their own, the daemon gets them all at
+    /// once in place of the last one. `from` is the first action of this key.
+    fn resume_after_click(&mut self, from: usize) {
+        for at in from..self.pending_actions.len() {
+            let action = &self.pending_actions[at];
+            let timestamp_ms = action.timestamp_ms();
+            let Some(text) = self.after_click.follow(action).map(str::to_owned) else {
+                continue;
+            };
+            // More keys are waiting, and the application may already show them.
+            if !self.hook_thread.receiver().is_empty() {
+                continue;
+            }
+            match self.place_of(&text) {
+                // A browser may take long for its first answer only.
+                Some(Place::NotYetTyped) | None => self.after_click.not_yet(),
+                Some(Place::WordStart) => {
+                    self.after_click.forget();
+                    self.pending_actions[at] = EditAction::InsertText { text, timestamp_ms };
+                    self.pending_actions.insert(at, EditAction::CaretAtWordStart { timestamp_ms });
+                    return;
+                }
+                Some(Place::InsideWord) => self.after_click.forget(),
+            }
+        }
+    }
+
+    /// Where `typed` stands. `None` if the application does not tell, or not in time.
+    fn place_of(&self, typed: &str) -> Option<Place> {
+        if !self.query_focus().is_ok_and(|focus| is_remembered(&focus)) {
+            return None;
+        }
+        let chars = typed.chars().count() + 1;
+        for ask in 0..ASK_TIMES {
+            if ask > 0 {
+                std::thread::sleep(ASK_PAUSE);
+            }
+            let (before, after) = self.uia_worker.read_around_caret(chars)?;
+            let place = judge(&before, &after, typed);
+            if place != Place::NotYetTyped {
+                return Some(place);
+            }
+        }
+        Some(Place::NotYetTyped)
     }
 
     fn translate_key_down(
@@ -314,6 +373,15 @@ pub(crate) fn is_modifier_vk(vk: u16) -> bool {
     )
 }
 
+/// Whether TR Flow keeps in mind what is typed there.
+fn is_remembered(focus: &FocusState) -> bool {
+    focus.focus_verified
+        && focus.is_editable
+        && !focus.is_password
+        && !focus.is_denylisted
+        && !focus.is_fullscreen_game
+}
+
 /// What `⌫` means. If a press may have been missed, the caret may be elsewhere and nothing is undone.
 fn backspace_action(ctrl: bool, presses_seen: bool, timestamp_ms: u64) -> EditAction {
     if !presses_seen {
@@ -379,13 +447,7 @@ impl PlatformAdapter for WinPlatformAdapter {
 
     fn query_focus(&self) -> Result<FocusState, CoreError> {
         let focus = self.uia_worker.query_focus()?;
-        self.hook_thread.set_clicks_needed(
-            focus.focus_verified
-                && focus.is_editable
-                && !focus.is_password
-                && !focus.is_denylisted
-                && !focus.is_fullscreen_game,
-        );
+        self.hook_thread.set_clicks_needed(is_remembered(&focus));
         Ok(focus)
     }
 

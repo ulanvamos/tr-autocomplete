@@ -990,6 +990,14 @@ where
                 Ok(ActionOutcome::Suppressed)
             }
 
+            EditAction::CaretAtWordStart { .. } => {
+                self.last_accepted_meta = None;
+                self.input_state.clear();
+                self.cancel_and_clear_semantic();
+                self.clear_and_hide()?;
+                Ok(ActionOutcome::Dismissed)
+            }
+
             EditAction::NavigationOrMouseDesync { .. } => {
                 self.last_accepted_meta = None;
                 self.input_state.mark_desync();
@@ -2716,6 +2724,24 @@ mod tests {
         assert!(!matches!(outcome, ActionOutcome::Undone(_)));
         assert_eq!(ctrl.platform().injections, [InjectionCall::Append("aba".into())]);
         assert!(ctrl.style().rejected.is_empty());
+    }
+
+    #[test]
+    fn after_a_click_a_word_is_only_offered_where_one_can_start() {
+        let click = EditAction::NavigationOrMouseDesync { timestamp_ms: 200 };
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "nas", 100);
+        ctrl.handle_action(click.clone()).unwrap();
+        type_text(&mut ctrl, "merh", 300);
+        assert!(ctrl.active_suggestion().is_none());
+
+        ctrl.handle_action(click).unwrap();
+        ctrl.handle_action(EditAction::CaretAtWordStart { timestamp_ms: 400 }).unwrap();
+        type_text(&mut ctrl, "merh", 400);
+        assert_eq!(ctrl.input_state().buffer(), "merh");
+        assert!(ctrl.active_suggestion().is_some());
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 700 }).unwrap();
+        assert_eq!(ctrl.platform().injections, [InjectionCall::Append("aba".into())]);
     }
 
     #[test]
