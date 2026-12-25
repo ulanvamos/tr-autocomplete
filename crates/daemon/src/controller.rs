@@ -990,9 +990,14 @@ where
                 Ok(ActionOutcome::Suppressed)
             }
 
-            EditAction::CaretAtWordStart { .. } => {
+            EditAction::CaretAtWordStart { behind_text, .. } => {
                 self.last_accepted_meta = None;
                 self.input_state.clear();
+                // As after any space that follows unread text: the sentence is known to lack its
+                // beginning and is not remembered.
+                if behind_text {
+                    self.input_state.push_char(' ');
+                }
                 self.cancel_and_clear_semantic();
                 self.clear_and_hide()?;
                 Ok(ActionOutcome::Dismissed)
@@ -2748,12 +2753,27 @@ mod tests {
         assert!(ctrl.active_suggestion().is_none());
 
         ctrl.handle_action(click).unwrap();
-        ctrl.handle_action(EditAction::CaretAtWordStart { timestamp_ms: 400 }).unwrap();
+        ctrl.handle_action(EditAction::CaretAtWordStart { behind_text: false, timestamp_ms: 400 }).unwrap();
         type_text(&mut ctrl, "merh", 400);
         assert_eq!(ctrl.input_state().buffer(), "merh");
         assert!(ctrl.active_suggestion().is_some());
         ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 700 }).unwrap();
         assert_eq!(ctrl.platform().injections, [InjectionCall::Append("aba".into())]);
+    }
+
+    #[test]
+    fn a_sentence_joined_in_the_middle_is_marked_as_one_without_its_beginning() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "nas", 100);
+        for (behind_text, buffer) in [(true, " gitmedim çünkü"), (false, "gitmedim çünkü")] {
+            ctrl.handle_action(EditAction::NavigationOrMouseDesync { timestamp_ms: 200 }).unwrap();
+            ctrl.handle_action(EditAction::CaretAtWordStart { behind_text, timestamp_ms: 300 }).unwrap();
+            type_text(&mut ctrl, "gitmedim", 300);
+            ctrl.handle_action(EditAction::WordBoundary { ch: ' ', timestamp_ms: 400 }).unwrap();
+            type_text(&mut ctrl, "çünkü", 500);
+            // Sentences are only remembered whole, and a space at the front says that this one is not.
+            assert_eq!(ctrl.input_state().buffer(), buffer);
+        }
     }
 
     #[test]

@@ -12,6 +12,9 @@ const ASK_LETTERS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
+    /// An empty box or a new line.
+    TextStart,
+    /// Behind a space or a mark, with text in front of it.
     WordStart,
     /// The word began before the click, or goes on behind the caret.
     InsideWord,
@@ -28,10 +31,13 @@ pub(crate) fn judge(before: &str, after: &str, typed: &str) -> Place {
     let Some(in_front) = before.strip_suffix(typed) else {
         return Place::NotYetTyped;
     };
-    if in_front.chars().next_back().is_some_and(in_word) || after.chars().next().is_some_and(in_word) {
-        Place::InsideWord
-    } else {
-        Place::WordStart
+    if after.chars().next().is_some_and(in_word) {
+        return Place::InsideWord;
+    }
+    match in_front.chars().next_back() {
+        None | Some('\n' | '\r') => Place::TextStart,
+        Some(ch) if in_word(ch) => Place::InsideWord,
+        Some(_) => Place::WordStart,
     }
 }
 
@@ -77,7 +83,10 @@ mod tests {
 
     #[test]
     fn a_word_starts_in_an_empty_box_after_a_space_or_on_a_new_line() {
-        for before in ["me", " me", "\nme", "\rme", "(me", "\u{fffc}me"] {
+        for before in ["me", "\nme", "\rme"] {
+            assert_eq!(judge(before, "", "me"), Place::TextStart, "{before:?}");
+        }
+        for before in [" me", "(me", "\u{fffc}me"] {
             assert_eq!(judge(before, "", "me"), Place::WordStart, "{before:?}");
         }
         for after in [" ", "\r", "\n", ".", "\u{fffc}"] {

@@ -196,10 +196,11 @@ impl WinPlatformAdapter {
             match self.place_of(&text) {
                 // A browser may take long for its first answer only.
                 Some(Place::NotYetTyped) | None => self.after_click.not_yet(),
-                Some(Place::WordStart) => {
+                Some(place @ (Place::TextStart | Place::WordStart)) => {
                     self.after_click.forget();
+                    let behind_text = place == Place::WordStart;
                     self.pending_actions[at] = EditAction::InsertText { text, timestamp_ms };
-                    self.pending_actions.insert(at, EditAction::CaretAtWordStart { timestamp_ms });
+                    self.pending_actions.insert(at, EditAction::CaretAtWordStart { behind_text, timestamp_ms });
                     return;
                 }
                 Some(Place::InsideWord) => self.after_click.forget(),
