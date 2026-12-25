@@ -996,13 +996,14 @@ where
         if !matches!(action, EditAction::AcceptTab { .. }) {
             self.close_list();
         }
-        // Only an immediate Backspace right after a word boundary may retract that word.
-        let prev_boundary_word = if matches!(action, EditAction::Backspace { .. }) {
-            self.last_boundary_word.take()
-        } else {
-            self.last_boundary_word = None;
-            None
-        };
+        // Only an immediate Backspace or Ctrl+Backspace right after a word boundary may retract that word.
+        let prev_boundary_word =
+            if matches!(action, EditAction::Backspace { .. } | EditAction::CtrlBackspace { .. }) {
+                self.last_boundary_word.take()
+            } else {
+                self.last_boundary_word = None;
+                None
+            };
         match action {
             EditAction::MoveSelection { .. } => unreachable!("handled above"),
 
@@ -1199,6 +1200,11 @@ where
                     return Ok(blocked);
                 }
 
+                if let Some((app, word)) = prev_boundary_word {
+                    if let Some(b) = self.builtin_provider() {
+                        b.retract_recent_word(&word, app);
+                    }
+                }
                 self.last_accepted_meta = None;
                 self.input_state.ctrl_backspace();
                 self.cancel_and_clear_semantic();
@@ -3572,6 +3578,16 @@ mod tests {
         );
         // Clear the retracted word before typing the next word.
         ctrl.handle_action(EditAction::CtrlBackspace { timestamp_ms: 550 }).unwrap();
+
+        // 5b. Immediate Ctrl+Backspace across space also retracts typo from Tier-1.5 memory
+        type_word(&mut ctrl, "BaskaHata", 560);
+        assert_eq!(builtin.memory_snapshot().session_count, 1);
+        ctrl.handle_action(EditAction::CtrlBackspace { timestamp_ms: 585 }).unwrap();
+        assert_eq!(
+            builtin.memory_snapshot().session_count,
+            0,
+            "immediately Ctrl+Backspaced word must be retracted"
+        );
 
         // 6. Normal word enters memory; forget_word clears it
         type_word(&mut ctrl, "PoyrazAPI", 600);

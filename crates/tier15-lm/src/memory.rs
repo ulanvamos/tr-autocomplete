@@ -416,14 +416,28 @@ impl ContextualWordMemory {
     }
 
     /// Serializes promoted entries + salted staging hashes to binary bytes (DPAPI-encrypted by caller).
-    /// Unpromoted word text and context vectors in `staging` are NEVER serialized.
+    /// Unpromoted word text and context vectors in `staging` are NEVER serialized, and `prev_words`
+    /// inside promoted entries are filtered to promoted-only words so once-seen words never leak.
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
         let guard = self.state.read().map_err(|_| "Kelime hafızası okunamadı".to_string())?;
+        let promoted_lowers: HashSet<&str> =
+            guard.promoted.values().map(|e| e.lower.as_str()).collect();
+        let promoted: Vec<WordEntry> = guard
+            .promoted
+            .values()
+            .map(|e| {
+                let mut cloned = e.clone();
+                cloned
+                    .prev_words
+                    .retain(|(w, _)| promoted_lowers.contains(w.as_str()));
+                cloned
+            })
+            .collect();
         let payload = PersistedWordMemory {
             schema_version: MEMORY_SCHEMA_VERSION,
             salt: guard.salt,
             current_session: guard.current_session,
-            promoted: guard.promoted.values().cloned().collect(),
+            promoted,
             staging_hashes: guard.staging_hashes.iter().map(|(&k, &v)| (k, v)).collect(),
             rejections: guard.persisted_rejects.iter().map(|(&k, &(c, s))| (k, c, s)).collect(),
         };
@@ -697,6 +711,16 @@ impl ContextualWordMemory {
         let before = guard.session_rejects.len();
         guard.session_rejects.retain(|(_, w), _| w != &lower);
         removed |= guard.session_rejects.len() < before;
+        for entry in guard.promoted.values_mut() {
+            let before_prev = entry.prev_words.len();
+            entry.prev_words.retain(|(w, _)| w != &lower);
+            removed |= entry.prev_words.len() < before_prev;
+        }
+        for entry in guard.staging.values_mut() {
+            let before_prev = entry.prev_words.len();
+            entry.prev_words.retain(|(w, _)| w != &lower);
+            removed |= entry.prev_words.len() < before_prev;
+        }
         let salt = guard.salt;
         for app_tag in 0u8..=4u8 {
             let h = keyed_hash(&salt, app_tag, &lower);
@@ -1227,5 +1251,39 @@ mod tests {
         assert!(mem.rejection_factor_for("selamlar", 1) < 0.5);
         assert!(mem.forget_word("selamlar"));
         assert_eq!(mem.rejection_factor_for("selamlar", 1), 1.0);
+    }
+
+    #[test]
+    fn prev_words_never_leak_unpromoted_word_and_forget_cleans_all_references() {
+        let mem = ContextualWordMemory::new();
+        let ctx = unit_vec(384, 3);
+        // Promote "ilettim" and "eskiproje" across 3 sessions
+        for _ in 0..3 {
+            mem.observe_word("ilettim", &ctx, None, 1, false);
+            mem.observe_word("EskiProje", &ctx, None, 1, false);
+            mem.start_new_session();
+        }
+        // Observe an unpromoted once-seen word right before promoted "ilettim"
+        mem.observe_word("GizliProjeAdi", &unit_vec(384, 4), None, 1, false);
+        mem.observe_word("ilettim", &ctx, Some("GizliProjeAdi"), 1, false);
+        // Also observe promoted "EskiProje" right before "ilettim"
+        mem.observe_word("ilettim", &ctx, Some("EskiProje"), 1, false);
+
+        let bytes = mem.to_bytes().expect("serialize");
+        assert!(
+            !bytes.windows(b"gizliprojeadi".len()).any(|w| w == b"gizliprojeadi"),
+            "once-seen unpromoted word leaked into serialized prev_words!"
+        );
+        assert!(
+            bytes.windows(b"eskiproje".len()).any(|w| w == b"eskiproje"),
+            "promoted word should be present before forget"
+        );
+
+        // Forget both words: neither may remain in any prev_words or serialized blob
+        assert!(mem.forget_word("GizliProjeAdi"));
+        assert!(mem.forget_word("EskiProje"));
+        let bytes_after = mem.to_bytes().expect("serialize after forget");
+        assert!(!bytes_after.windows(b"gizliprojeadi".len()).any(|w| w == b"gizliprojeadi"));
+        assert!(!bytes_after.windows(b"eskiproje".len()).any(|w| w == b"eskiproje"));
     }
 }
