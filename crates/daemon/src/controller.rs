@@ -644,6 +644,7 @@ where
     /// Sets global pause state. Pausing immediately hides the overlay and disarms Tab swallow.
     pub fn set_paused(&mut self, paused: bool) -> Result<(), CoreError> {
         self.config.paused = paused;
+        self.share_reading_allowed();
         if paused {
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -777,6 +778,7 @@ where
     /// Sets per-application override enablement (`false` disables autocomplete for that process).
     pub fn set_app_enabled(&mut self, process_name: &str, enabled: bool) -> Result<(), CoreError> {
         self.config.set_process_enabled(process_name, enabled);
+        self.share_reading_allowed();
         if !enabled && self.config.is_process_disabled(&self.focus.process_name) {
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -787,6 +789,7 @@ where
     /// Toggles per-application enablement for `process_name` and returns the new enabled state.
     pub fn toggle_app_enabled(&mut self, process_name: &str) -> Result<bool, CoreError> {
         let now_enabled = self.config.toggle_process_enabled(process_name);
+        self.share_reading_allowed();
         if !now_enabled && self.config.is_process_disabled(&self.focus.process_name) {
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -1008,6 +1011,19 @@ where
                 Ok(ActionOutcome::Suppressed)
             }
 
+            EditAction::CaretAtWordStart { behind_text, .. } => {
+                self.last_accepted_meta = None;
+                self.input_state.clear();
+                // As after any space that follows unread text: the sentence is known to lack its
+                // beginning and is not remembered.
+                if behind_text {
+                    self.input_state.push_char(' ');
+                }
+                self.cancel_and_clear_semantic();
+                self.clear_and_hide()?;
+                Ok(ActionOutcome::Dismissed)
+            }
+
             EditAction::NavigationOrMouseDesync { .. } => {
                 self.last_accepted_meta = None;
                 self.input_state.mark_desync();
@@ -1141,8 +1157,9 @@ where
                         .map(|m| m.is_chromium_or_electron)
                         .unwrap_or(self.last_caret.is_chromium_or_electron);
 
+                    let done = usize::from(self.platform.undo_key_deletes());
                     let typed = self.platform.inject_replace(
-                        edit.undo_backspaces(),
+                        edit.undo_backspaces().saturating_sub(done),
                         edit.restore_text(),
                         is_electron,
                     );
@@ -1464,6 +1481,18 @@ where
         Ok(None)
     }
 
+    /// Tells the platform whether it may read in the window in front. What happens there while it may
+    /// not goes unseen, so what is remembered of the text no longer counts.
+    fn share_reading_allowed(&mut self) {
+        let allowed =
+            !self.config.paused && !self.config.is_process_disabled(&self.focus.process_name);
+        if !allowed {
+            self.input_state.mark_desync();
+            self.last_accepted_meta = None;
+        }
+        self.platform.set_reading_allowed(allowed);
+    }
+
     /// Queries `platform.query_focus()` and enforces hard fail-closed security gates
     /// (`hwnd != 0`, `focus_verified`, `is_editable`, `!is_password`, `!is_denylisted`,
     /// `!is_fullscreen_game`). If any hard gate fails, wipes `InputState` immediately so
@@ -1491,6 +1520,7 @@ where
         }
 
         self.focus = queried;
+        self.share_reading_allowed();
 
         let hard_safe = self.focus.hwnd != 0
             && self.focus.focus_verified
@@ -1913,6 +1943,9 @@ where
             c
         };
 
+        // Typing takes a moment, and the word would appear on top of its own suggestion.
+        let _ = self.clear_and_hide();
+
         match &suggestion {
             Suggestion::AppendSuffix { suffix, .. } => {
                 let typed = self.platform.inject_append(suffix);
@@ -2166,6 +2199,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
 
+    thread_local! {
+        /// What happened on the screen, in order.
+        static EVENTS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum InjectionCall {
         Append(String),
@@ -2180,8 +2218,10 @@ mod tests {
         events: VecDeque<EditAction>,
         focus: FocusState,
         caret: CaretContext,
+        reading_allowed: Option<bool>,
         injections: Vec<InjectionCall>,
         cut_short: bool,
+        undo_key_deletes: bool,
         hwkb_enabled: bool,
     }
 
@@ -2213,8 +2253,10 @@ mod tests {
                     window_title: "Notlar - Notepad".into(),
                     is_chromium_or_electron: false,
                 },
+                reading_allowed: None,
                 injections: Vec::new(),
                 cut_short: false,
+                undo_key_deletes: false,
                 hwkb_enabled: false,
             }
         }
@@ -2233,10 +2275,15 @@ mod tests {
             Ok(self.caret.clone())
         }
 
+        fn set_reading_allowed(&mut self, allowed: bool) {
+            self.reading_allowed = Some(allowed);
+        }
+
         fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
             if self.cut_short {
                 return Err(CoreError::Platform("cut short".into()));
             }
+            EVENTS.with_borrow_mut(|e| e.push("typed"));
             self.injections.push(InjectionCall::Append(text.to_string()));
             Ok(())
         }
@@ -2253,6 +2300,10 @@ mod tests {
                 is_electron,
             });
             Ok(())
+        }
+
+        fn undo_key_deletes(&self) -> bool {
+            self.undo_key_deletes
         }
 
         fn is_hwkb_text_prediction_enabled(&self) -> bool {
@@ -2403,6 +2454,9 @@ mod tests {
         }
 
         fn hide(&mut self) -> Result<(), CoreError> {
+            if self.visible {
+                EVENTS.with_borrow_mut(|e| e.push("hidden"));
+            }
             self.hide_count += 1;
             self.visible = false;
             Ok(())
@@ -2753,6 +2807,87 @@ mod tests {
     }
 
     #[test]
+    fn after_a_click_backspace_neither_undoes_nor_counts_against_the_word() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "merh", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        ctrl.handle_action(EditAction::NavigationOrMouseDesync { timestamp_ms: 340 }).unwrap();
+        let outcome = ctrl.handle_action(EditAction::Backspace { timestamp_ms: 350 }).unwrap();
+        assert!(!matches!(outcome, ActionOutcome::Undone(_)));
+        assert_eq!(ctrl.platform().injections, [InjectionCall::Append("aba".into())]);
+        assert!(ctrl.style().rejected.is_empty());
+    }
+
+    #[test]
+    fn after_a_click_a_word_is_only_offered_where_one_can_start() {
+        let click = EditAction::NavigationOrMouseDesync { timestamp_ms: 200 };
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "nas", 100);
+        ctrl.handle_action(click.clone()).unwrap();
+        type_text(&mut ctrl, "merh", 300);
+        assert!(ctrl.active_suggestion().is_none());
+
+        ctrl.handle_action(click).unwrap();
+        ctrl.handle_action(EditAction::CaretAtWordStart { behind_text: false, timestamp_ms: 400 }).unwrap();
+        type_text(&mut ctrl, "merh", 400);
+        assert_eq!(ctrl.input_state().buffer(), "merh");
+        assert!(ctrl.active_suggestion().is_some());
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 700 }).unwrap();
+        assert_eq!(ctrl.platform().injections, [InjectionCall::Append("aba".into())]);
+    }
+
+    #[test]
+    fn a_sentence_joined_in_the_middle_is_marked_as_one_without_its_beginning() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "nas", 100);
+        for (behind_text, buffer) in [(true, " gitmedim çünkü"), (false, "gitmedim çünkü")] {
+            ctrl.handle_action(EditAction::NavigationOrMouseDesync { timestamp_ms: 200 }).unwrap();
+            ctrl.handle_action(EditAction::CaretAtWordStart { behind_text, timestamp_ms: 300 }).unwrap();
+            type_text(&mut ctrl, "gitmedim", 300);
+            ctrl.handle_action(EditAction::WordBoundary { ch: ' ', timestamp_ms: 400 }).unwrap();
+            type_text(&mut ctrl, "çünkü", 500);
+            // Sentences are only remembered whole, and a space at the front says that this one is not.
+            assert_eq!(ctrl.input_state().buffer(), buffer);
+        }
+    }
+
+    #[test]
+    fn the_platform_knows_when_it_may_not_read() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "m", 100);
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+        ctrl.set_paused(true).unwrap();
+        assert_eq!(ctrl.platform().reading_allowed, Some(false), "at once, not with the next key");
+        type_text(&mut ctrl, "e", 200);
+        assert_eq!(ctrl.platform().reading_allowed, Some(false));
+        ctrl.set_paused(false).unwrap();
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+        assert!(ctrl.input_state().is_desynced(), "nobody saw what happened meanwhile");
+
+        let program = ctrl.focus_state().process_name.clone();
+        ctrl.set_app_enabled(&program, false).unwrap();
+        assert_eq!(ctrl.platform().reading_allowed, Some(false));
+        // Another program comes to the front, and later the first one again.
+        ctrl.platform_mut().focus.process_name = "baska.exe".into();
+        type_text(&mut ctrl, "m", 300);
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+        ctrl.platform_mut().focus.process_name = program.clone();
+        type_text(&mut ctrl, "m", 400);
+        assert_eq!(ctrl.platform().reading_allowed, Some(false));
+        assert!(ctrl.toggle_app_enabled(&program).unwrap());
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+    }
+
+    #[test]
+    fn the_suggestion_is_gone_before_the_accepted_word_is_typed_over_it() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "merh", 100);
+        EVENTS.take();
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        assert_eq!(EVENTS.take()[..2], ["hidden", "typed"]);
+    }
+
+    #[test]
     fn the_selected_row_is_inserted_learned_and_undone() {
         let mut ctrl = make_controller();
         type_text(&mut ctrl, "gid", 100);
@@ -2955,6 +3090,18 @@ mod tests {
             assert_eq!(ctrl.input_state().buffer(), "teşekkür");
             assert!(ctrl.active_suggestion().is_none());
         }
+    }
+
+    #[test]
+    fn undo_leaves_out_what_the_key_itself_has_deleted() {
+        let mut ctrl = make_controller();
+        ctrl.platform_mut().undo_key_deletes = true;
+        type_text(&mut ctrl, "merh", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 350 }).unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "merh");
+        let last = ctrl.platform().injections.last();
+        assert!(matches!(last, Some(InjectionCall::Replace { backspaces: 2, .. })), "{last:?}");
     }
 
     #[test]

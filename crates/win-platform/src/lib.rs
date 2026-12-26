@@ -9,6 +9,11 @@ pub mod mock;
 pub mod policy;
 pub mod uia;
 
+mod asking;
+mod classic_edit;
+mod clicks;
+mod word_start;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -36,6 +41,10 @@ pub use uia::{evaluate_focus_gate, UiaElementInfo, UiaFocusProbe};
 
 use hook::{HookThread, RawHookEvent};
 use uia::{foreground_thread_id, UiaWorker};
+use word_start::{place_of, AfterClick};
+
+/// Pause before an application is asked again for letters it does not show yet.
+const ASK_PAUSE: Duration = Duration::from_millis(10);
 
 /// Live Windows [`PlatformAdapter`] backed by a dedicated lock-free hook thread and an
 /// asynchronous MTA COM UIA worker thread.
@@ -50,6 +59,7 @@ pub struct WinPlatformAdapter {
     caret_location_seq: Arc<AtomicU64>,
     decoder: DeadKeyDecoder,
     pending_actions: VecDeque<EditAction>,
+    after_click: AfterClick,
 }
 
 impl WinPlatformAdapter {
@@ -85,6 +95,7 @@ impl WinPlatformAdapter {
             caret_location_seq,
             decoder: DeadKeyDecoder::new(),
             pending_actions: VecDeque::new(),
+            after_click: AfterClick::default(),
         })
     }
 
@@ -133,6 +144,7 @@ impl WinPlatformAdapter {
         match raw {
             RawHookEvent::AcceptTab { timestamp_ms } => {
                 self.decoder.reset();
+                self.after_click.forget();
                 self.pending_actions
                     .push_back(EditAction::AcceptTab { timestamp_ms });
             }
@@ -141,8 +153,15 @@ impl WinPlatformAdapter {
                 self.pending_actions
                     .push_back(EditAction::MoveSelection { up, timestamp_ms });
             }
+            RawHookEvent::MousePressed { timestamp_ms } => {
+                self.decoder.reset();
+                self.pending_actions
+                    .push_back(EditAction::NavigationOrMouseDesync { timestamp_ms });
+                self.after_click.clicked();
+            }
             RawHookEvent::FocusChanged { hwnd, timestamp_ms } => {
                 self.decoder.reset();
+                self.after_click.forget();
                 self.pending_actions
                     .push_back(EditAction::FocusChanged { hwnd, timestamp_ms });
             }
@@ -151,11 +170,30 @@ impl WinPlatformAdapter {
                 scan_code,
                 modifiers,
                 is_injected: _,
+                presses_seen,
                 timestamp_ms,
             } => {
-                self.translate_key_down(vk_code, scan_code, &modifiers, timestamp_ms);
+                let before = self.pending_actions.len();
+                self.translate_key_down(vk_code, scan_code, &modifiers, presses_seen, timestamp_ms);
+                self.resume_after_click(before);
             }
         }
+    }
+
+    /// Asks the application about the letters since a click, if there was one.
+    fn resume_after_click(&mut self, from: usize) {
+        let more_keys = !self.hook_thread.receiver().is_empty();
+        let mut after_click = std::mem::take(&mut self.after_click);
+        let mut actions = std::mem::take(&mut self.pending_actions);
+        after_click.resume(&mut actions, from, more_keys, |typed| {
+            if !self.query_focus().is_ok_and(|focus| is_remembered(&focus)) {
+                return None;
+            }
+            let read = |chars| self.uia_worker.read_around_caret(chars);
+            place_of(typed, read, || std::thread::sleep(ASK_PAUSE))
+        }, monotonic_now_ms);
+        self.after_click = after_click;
+        self.pending_actions = actions;
     }
 
     fn translate_key_down(
@@ -163,6 +201,7 @@ impl WinPlatformAdapter {
         vk_code: u32,
         scan_code: u32,
         mod_state: &ModifierState,
+        presses_seen: bool,
         timestamp_ms: u64,
     ) {
         let vk = vk_code as u16;
@@ -184,13 +223,8 @@ impl WinPlatformAdapter {
         // Backspace / Ctrl+Backspace.
         if vk == VK_BACK.0 && !mods.alt && !mods.win {
             self.decoder.reset();
-            if mods.ctrl {
-                self.pending_actions
-                    .push_back(EditAction::CtrlBackspace { timestamp_ms });
-            } else {
-                self.pending_actions
-                    .push_back(EditAction::Backspace { timestamp_ms });
-            }
+            self.pending_actions
+                .push_back(backspace_action(mods.ctrl, presses_seen, timestamp_ms));
             return;
         }
 
@@ -310,6 +344,26 @@ pub(crate) fn is_modifier_vk(vk: u16) -> bool {
     )
 }
 
+/// Whether TR Flow keeps in mind what is typed there.
+fn is_remembered(focus: &FocusState) -> bool {
+    focus.focus_verified
+        && focus.is_editable
+        && !focus.is_password
+        && !focus.is_denylisted
+        && !focus.is_fullscreen_game
+}
+
+/// What `⌫` means. If a press may have been missed, the caret may be elsewhere and nothing is undone.
+fn backspace_action(ctrl: bool, presses_seen: bool, timestamp_ms: u64) -> EditAction {
+    if !presses_seen {
+        EditAction::NavigationOrMouseDesync { timestamp_ms }
+    } else if ctrl {
+        EditAction::CtrlBackspace { timestamp_ms }
+    } else {
+        EditAction::Backspace { timestamp_ms }
+    }
+}
+
 #[inline]
 fn is_navigation_vk(vk: u16) -> bool {
     matches!(
@@ -363,7 +417,9 @@ impl PlatformAdapter for WinPlatformAdapter {
     }
 
     fn query_focus(&self) -> Result<FocusState, CoreError> {
-        self.uia_worker.query_focus()
+        let focus = self.uia_worker.query_focus()?;
+        self.hook_thread.set_clicks_needed(is_remembered(&focus));
+        Ok(focus)
     }
 
     fn query_caret(&self) -> Result<CaretContext, CoreError> {
@@ -381,6 +437,16 @@ impl PlatformAdapter for WinPlatformAdapter {
         _is_electron: bool,
     ) -> Result<(), CoreError> {
         inject::inject_replace(backspaces, replacement, || self.hook_thread.modifiers())
+    }
+
+    fn set_reading_allowed(&mut self, allowed: bool) {
+        self.after_click.set_allowed(allowed);
+        self.hook_thread.set_reading_allowed(allowed);
+    }
+
+    /// The keyboard hook lets Backspace pass to the application.
+    fn undo_key_deletes(&self) -> bool {
+        true
     }
 
     fn is_hwkb_text_prediction_enabled(&self) -> bool {
@@ -428,6 +494,16 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn backspace_undoes_nothing_after_a_press_may_have_been_missed() {
+        let t = 5;
+        assert_eq!(backspace_action(false, true, t), EditAction::Backspace { timestamp_ms: t });
+        assert_eq!(backspace_action(true, true, t), EditAction::CtrlBackspace { timestamp_ms: t });
+        let unknown = EditAction::NavigationOrMouseDesync { timestamp_ms: t };
+        assert_eq!(backspace_action(false, false, t), unknown);
+        assert_eq!(backspace_action(true, false, t), unknown);
     }
 
     #[test]

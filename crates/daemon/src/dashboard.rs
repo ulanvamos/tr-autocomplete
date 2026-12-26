@@ -1828,7 +1828,7 @@ mod tests {
         let notes = Arc::new(Mutex::new(PersonalNotesStore::open(
             dir.path().join("notes.json"),
         )));
-        let mgr = Arc::new(ModelManager::new(
+        let mgr = Arc::new(ModelManager::new_offline_for_test(
             dir.path().to_path_buf(),
             dir.path().join("llama-server.exe"),
             std::path::Path::new(""),

@@ -47,6 +47,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GUITHREADINFO, GWL_STYLE,
 };
 
+use crate::hook::monotonic_now_ms;
+use crate::asking::{end_worker, is_settled, AskAgain};
+use crate::classic_edit;
 use crate::policy::{
     classify_app_category, is_chromium_or_electron, is_fullscreen_game, is_process_denylisted,
     is_sensitive_window_title, normalize_process_basename,
@@ -159,6 +162,15 @@ struct CachedFocus {
     state: FocusState,
     stage1: Option<Arc<Stage1Info>>,
     dark_theme: Option<bool>,
+    again: AskAgain,
+}
+
+impl CachedFocus {
+    fn store(&mut self, answer: CachedFocus) {
+        let same_focus = (self.hwnd, self.generation) == (answer.hwnd, answer.generation);
+        let again = if same_focus { self.again.answered(answer.again) } else { answer.again };
+        *self = CachedFocus { again, ..answer };
+    }
 }
 
 /// TTL-cached wrapper around `SHQueryUserNotificationState()` (500 ms TTL, invalidated on focus change)
@@ -195,6 +207,10 @@ enum UiaRequest {
         dark_theme: Option<bool>,
         reply: Sender<CaretContext>,
     },
+    ReadAroundCaret {
+        chars: usize,
+        reply: Sender<Option<(String, String)>>,
+    },
     Shutdown,
 }
 
@@ -206,6 +222,7 @@ pub struct UiaWorker {
     cache: Arc<(Mutex<CachedFocus>, Condvar)>,
     /// Generation already waited for, so that a slow window costs the wait only once.
     waited_for: AtomicU64,
+    stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -216,6 +233,8 @@ impl UiaWorker {
         let generation = Arc::new(AtomicU64::new(1));
         let cache = Arc::new((Mutex::new(CachedFocus::default()), Condvar::new()));
 
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
         let worker_gen = Arc::clone(&generation);
         let worker_menu = Arc::clone(&is_menu_open);
         let worker_cache = Arc::clone(&cache);
@@ -223,7 +242,7 @@ impl UiaWorker {
         let handle = thread::Builder::new()
             .name("win-platform-uia".into())
             .spawn(move || {
-                uia_worker_loop(rx, worker_gen, worker_menu, worker_cache);
+                uia_worker_loop(rx, worker_stop, worker_gen, worker_menu, worker_cache);
             })
             .map_err(|e| CoreError::Platform(format!("failed to spawn UIA MTA worker: {e}")))?;
 
@@ -233,6 +252,7 @@ impl UiaWorker {
             is_menu_open,
             cache,
             waited_for: AtomicU64::new(0),
+            stop,
             handle: Some(handle),
         })
     }
@@ -264,6 +284,16 @@ impl UiaWorker {
         }
 
         if let Some(state) = self.cached_focus(fg_hwnd, cur_gen, menu_open) {
+            let again = |mut cache: std::sync::MutexGuard<'_, CachedFocus>| {
+                !is_settled(&cache.state) && cache.again.is_due(monotonic_now_ms())
+            };
+            if self.cache.0.lock().is_ok_and(again) {
+                // Nobody waits for it: this key stays unread, a later one finds the new answer.
+                let _ = self.tx.try_send(UiaRequest::VerifyFocus {
+                    hwnd: fg_hwnd,
+                    generation: cur_gen,
+                });
+            }
             return Ok(state);
         }
 
@@ -392,13 +422,21 @@ impl UiaWorker {
         // Bounded fallback to pure Win32 Tier-2 caret query if UIA MTA worker timed out.
         Ok(query_caret_win32_fallback(&stage1))
     }
+
+    /// Up to `chars` characters in front of the caret and the one behind it, from UI Automation or
+    /// else from the window itself. `None` if the
+    /// application does not tell, or not in time. Only for a field that passed the focus gate.
+    pub fn read_around_caret(&self, chars: usize) -> Option<(String, String)> {
+        let (reply, answer) = bounded(1);
+        self.tx.try_send(UiaRequest::ReadAroundCaret { chars, reply }).ok()?;
+        answer.recv_timeout(CARET_QUERY_TIMEOUT).ok()?
+    }
 }
 
 impl Drop for UiaWorker {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(UiaRequest::Shutdown);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            end_worker(&self.stop, &self.tx, UiaRequest::Shutdown, handle);
         }
     }
 }
@@ -454,6 +492,7 @@ impl Drop for ComMtaGuard {
 
 fn uia_worker_loop(
     rx: crossbeam_channel::Receiver<UiaRequest>,
+    stop: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     is_menu_open: Arc<AtomicBool>,
     cache: Arc<(Mutex<CachedFocus>, Condvar)>,
@@ -468,6 +507,10 @@ fn uia_worker_loop(
     }
 
     while let Ok(req) = rx.recv() {
+        // What still waits no longer matters, and the request to end may not have found room.
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         match req {
             UiaRequest::Shutdown => break,
             UiaRequest::VerifyFocus {
@@ -497,6 +540,9 @@ fn uia_worker_loop(
                                 dark_theme,
                             );
                             let _ = reply.send(ctx);
+                        }
+                        UiaRequest::ReadAroundCaret { chars, reply } => {
+                            let _ = reply.send(read_around_caret(automation.as_ref(), chars));
                         }
                         UiaRequest::Shutdown => return,
                     }
@@ -533,13 +579,14 @@ fn uia_worker_loop(
                 if generation.load(Ordering::Acquire) == generation_id {
                     let (lock, cv) = &*cache;
                     if let Ok(mut guard) = lock.lock() {
-                        *guard = CachedFocus {
+                        guard.store(CachedFocus {
                             hwnd,
                             generation: generation_id,
                             state,
                             stage1: Some(stage1),
                             dark_theme,
-                        };
+                            again: AskAgain::since(monotonic_now_ms()),
+                        });
                         cv.notify_all();
                     }
                 }
@@ -553,6 +600,9 @@ fn uia_worker_loop(
                 let ctx = query_caret_on_worker(automation.as_ref(), hwnd, &stage1, dark_theme);
                 let _ = reply.send(ctx);
             }
+            UiaRequest::ReadAroundCaret { chars, reply } => {
+                let _ = reply.send(read_around_caret(automation.as_ref(), chars));
+            }
         }
     }
 }
@@ -561,8 +611,8 @@ fn inspect_focused_element_uia(uia: &IUIAutomation) -> Option<UiaElementInfo> {
     // SAFETY: Called exclusively on the MTA COM UIA worker thread.
     let element: IUIAutomationElement = unsafe { uia.GetFocusedElement().ok()? };
 
-    let is_password_prop = unsafe { element.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) };
-    if is_password_prop {
+    // Without an answer nothing is verified, and it is asked again later.
+    if unsafe { element.CurrentIsPassword() }.ok()?.as_bool() {
         return Some(UiaElementInfo {
             is_password_property: true,
             is_enabled: false,
@@ -746,6 +796,30 @@ fn query_caret_tier1_uia(uia: &IUIAutomation, fg_hwnd: HWND) -> Option<Tier1Care
         font_family,
         is_end_of_line,
     })
+}
+
+fn read_around_caret(automation: Option<&IUIAutomation>, chars: usize) -> Option<(String, String)> {
+    automation.and_then(|uia| read_around_caret_uia(uia, chars)).or_else(|| {
+        let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        // SAFETY: Fills a local value for the thread in front.
+        unsafe { GetGUIThreadInfo(0, &mut gui) }.ok()?;
+        classic_edit::read_around_caret(gui.hwndFocus, chars)
+    })
+}
+
+fn read_around_caret_uia(uia: &IUIAutomation, chars: usize) -> Option<(String, String)> {
+    // SAFETY: Called exclusively on the MTA COM UIA worker thread.
+    unsafe {
+        let caret = get_caret_text_range(&uia.GetFocusedElement().ok()?)?;
+        let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+        let before = caret.Clone().ok()?;
+        before.MoveEndpointByRange(end, &caret, start).ok()?;
+        before.MoveEndpointByUnit(start, TextUnit_Character, -(chars as i32)).ok()?;
+        let after = caret.Clone().ok()?;
+        after.MoveEndpointByRange(start, &caret, end).ok()?;
+        after.MoveEndpointByUnit(end, TextUnit_Character, 1).ok()?;
+        Some((before.GetText(-1).ok()?.to_string(), after.GetText(-1).ok()?.to_string()))
+    }
 }
 
 fn get_caret_text_range(element: &IUIAutomationElement) -> Option<IUIAutomationTextRange> {
