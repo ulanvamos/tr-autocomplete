@@ -1984,7 +1984,7 @@ where
             return Ok(());
         }
         let mut spaced = self.input_state.clone();
-        spaced.push_char(' ');
+        spaced.push_assumed_space();
 
         let real = std::mem::replace(&mut self.input_state, spaced);
         let best = self.select_best_suggestion();
@@ -3527,5 +3527,15 @@ mod tests {
         ctrl.handle_action(EditAction::FocusChanged { hwnd: 1001, timestamp_ms: 20 }).unwrap();
         finished_while_typing(&mut ctrl, "win32 ");
         assert_eq!(learned(&ctrl).len(), 241);
+    }
+
+    #[test]
+    fn a_part_with_a_mark_is_not_finished_by_accepting_a_word_in_it() {
+        for (typed, finished) in [("dün teş", "dün teşekkür "), ("dün kiraz.teş", "dün ")] {
+            let mut ctrl = make_controller();
+            finished_while_typing(&mut ctrl, typed);
+            ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
+            assert_eq!(ctrl.chain_state.as_ref().unwrap().finished_text(), finished);
+        }
     }
 }
