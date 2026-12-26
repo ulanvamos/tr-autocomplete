@@ -3676,6 +3676,66 @@ mod tests {
         assert_eq!(learned(&ctrl).len(), 241);
     }
 
+    /// A click behind "şifrem: " and a word the application says starts there, as the platform hands
+    /// it over, with the real engine and the real style profile.
+    #[test]
+    fn a_password_typed_after_a_click_behind_its_name_is_kept_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        model_format::ModelBundleWriter::new().write_to_dir(dir.path()).unwrap();
+        // Returns the sentences the main loop would remember, whether the style profile holds the
+        // first word, and what is offered for its first letters later in the session.
+        let write = |behind_text: bool, word: &str, rest: &str| {
+            let mut ctrl = DaemonController::new(
+                MockPlatform::new_verified(),
+                nlp_engine::TurkishNlpEngine::open(dir.path()).unwrap(),
+                style_profile::LocalStyleProfile::in_memory().unwrap(),
+                MockRenderer::default(),
+                DaemonConfig::default(),
+            );
+            let mut sentences = Vec::new();
+            for _ in 0..3 {
+                let (first, others) = word.split_at(1);
+                let (second, others) = others.split_at(1);
+                let start = [
+                    EditAction::NavigationOrMouseDesync { timestamp_ms: 10 },
+                    EditAction::InsertText { text: first.into(), timestamp_ms: 10 },
+                    EditAction::CaretAtWordStart { behind_text, timestamp_ms: 10 },
+                    EditAction::InsertText { text: format!("{first}{second}"), timestamp_ms: 10 },
+                ];
+                // The session counts a word again only after others.
+                let keys = others.chars().chain(rest.chars()).chain("bugün geldim ".chars()).map(|ch| match ch {
+                    ch if ch.is_alphanumeric() => {
+                        EditAction::InsertText { text: ch.into(), timestamp_ms: 10 }
+                    }
+                    ch => EditAction::WordBoundary { ch, timestamp_ms: 10 },
+                });
+                for action in start.into_iter().chain(keys) {
+                    sentences.extend(ctrl.finished_sentence(&action).map(|(_, s)| s));
+                    ctrl.handle_action(action).unwrap();
+                }
+            }
+            let app = ctrl.focus_state().app_category;
+            let learned = ctrl.style().is_staged_word(app, word);
+            let asked = InputState::from_text(&format!("sonra {}", &word[..4]));
+            let offered = ctrl.engine.word_ends_top_k(&asked, app, true, None, 5);
+            (sentences, learned, !offered.is_empty())
+        };
+
+        for word in ["zumrut2026", "zumrutkale"] {
+            for rest in [" ", "\n", " oldu bunu kimseye söyleme lütfen. ", " oldu bunu kimseye söyleme\n"] {
+                let (sentences, learned, offered) = write(true, word, rest);
+                assert_eq!(sentences, [""; 0], "{word}{rest:?}");
+                assert!(!learned, "style profile: {word}{rest:?}");
+                assert!(!offered, "session: {word}{rest:?}");
+            }
+        }
+
+        // In an empty box nothing stands in front, and the same way of asking finds the word.
+        let (sentences, learned, offered) = write(false, "zumrutkale", " oldu.\n");
+        assert_eq!(sentences[0], "zumrutkale oldu.");
+        assert_eq!((learned, offered), (true, true));
+    }
+
     #[test]
     fn a_part_with_a_mark_is_not_finished_by_accepting_a_word_in_it() {
         for (typed, finished) in [("dün teş", "dün teşekkür "), ("dün kiraz.teş", "dün ")] {
