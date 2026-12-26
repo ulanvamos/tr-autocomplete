@@ -216,7 +216,10 @@ pub enum DashboardCommand {
     },
     SelectLlmModel(String),
     SelectRagModel(String),
-    ResetProfile,
+    /// Forgets everything learned from typing.
+    ResetProfile {
+        reply: Sender<Result<(), String>>,
+    },
     NotesUpdated,
     PreviewSuggestion {
         text: String,
@@ -225,6 +228,20 @@ pub enum DashboardCommand {
     /// Exports the style profile, notes, statistics and settings as JSON.
     ExportAllData {
         reply: Sender<Result<String, String>>,
+    },
+    /// Returns the combined learned word memory (Tier-1.5 contextual memory + style profile).
+    GetWordMemory {
+        reply: Sender<Result<String, String>>,
+    },
+    /// Explicitly adds and pins a user word into Tier-1.5 word memory.
+    PinWord {
+        word: String,
+        reply: Sender<Result<String, String>>,
+    },
+    /// Forgets a single word from both style profile (including n-grams & hashes) and Tier-1.5 memory.
+    ForgetWord {
+        word: String,
+        reply: Sender<Result<bool, String>>,
     },
     /// Deletes everything learned or saved about the user.
     ResetAllData {
@@ -311,6 +328,16 @@ struct SnippetBody {
     key: String,
     #[serde(default)]
     text: String,
+}
+
+#[derive(Deserialize)]
+struct PinWordBody {
+    word: String,
+}
+
+#[derive(Deserialize)]
+struct ForgetWordBody {
+    word: String,
 }
 
 /// Everything a request may read or change directly.
@@ -829,7 +856,10 @@ fn handle_connection(
     }
     let body_str = String::from_utf8_lossy(&body_bytes);
 
-    if matches!(method, "POST" | "DELETE") || target.starts_with("/api/data/") {
+    if matches!(method, "POST" | "DELETE")
+        || target.starts_with("/api/data/")
+        || target.starts_with("/api/memory/")
+    {
         let token_ok = provided_token
             .as_deref()
             .is_some_and(|tok| constant_time_eq(tok.as_bytes(), session_token.as_bytes()));
@@ -1510,13 +1540,87 @@ fn handle_connection(
             }
         }
         ("POST", "/api/profile/reset") => {
-            let _ = cmd_tx.send(DashboardCommand::ResetProfile);
-            write_response(
-                &mut stream,
-                "200 OK",
-                "application/json; charset=utf-8",
-                r#"{"ok":true}"#,
-            )
+            let (tx, rx) = bounded(1);
+            let _ = cmd_tx.send(DashboardCommand::ResetProfile { reply: tx });
+            write_result(&mut stream, wait_reply(&rx))
+        }
+        ("GET", "/api/memory/words") => {
+            let (tx, rx) = bounded(1);
+            let _ = cmd_tx.send(DashboardCommand::GetWordMemory { reply: tx });
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(json)) => write_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    &json,
+                ),
+                Ok(Err(err)) => write_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "application/json; charset=utf-8",
+                    &serde_json::json!({ "error": err }).to_string(),
+                ),
+                Err(_) => write_response(
+                    &mut stream,
+                    "504 Gateway Timeout",
+                    "application/json; charset=utf-8",
+                    r#"{"error":"Kelime hafızası zamanında yanıt vermedi"}"#,
+                ),
+            }
+        }
+        ("POST", "/api/memory/words") => match serde_json::from_str::<PinWordBody>(&body_str) {
+            Ok(body) => {
+                let (tx, rx) = bounded(1);
+                let _ = cmd_tx.send(DashboardCommand::PinWord {
+                    word: body.word,
+                    reply: tx,
+                });
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(Ok(word)) => write_response(
+                        &mut stream,
+                        "201 Created",
+                        "application/json; charset=utf-8",
+                        &serde_json::json!({ "ok": true, "word": word }).to_string(),
+                    ),
+                    Ok(Err(err)) => write_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json; charset=utf-8",
+                        &serde_json::json!({ "error": err }).to_string(),
+                    ),
+                    Err(_) => write_response(
+                        &mut stream,
+                        "504 Gateway Timeout",
+                        "application/json; charset=utf-8",
+                        r#"{"error":"Uygulama zamanında yanıt vermedi"}"#,
+                    ),
+                }
+            }
+            Err(_) => write_result(&mut stream, Err("Geçersiz istek".to_string())),
+        },
+        ("POST", "/api/memory/words/forget") => {
+            match serde_json::from_str::<ForgetWordBody>(&body_str) {
+                Ok(body) => {
+                    let (tx, rx) = bounded(1);
+                    let _ = cmd_tx.send(DashboardCommand::ForgetWord {
+                        word: body.word,
+                        reply: tx,
+                    });
+                    match rx.recv_timeout(Duration::from_secs(3)) {
+                        Ok(Ok(removed)) => write_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json; charset=utf-8",
+                            &serde_json::json!({ "ok": true, "removed": removed }).to_string(),
+                        ),
+                        Ok(Err(err)) => write_result(&mut stream, Err(err)),
+                        Err(_) => {
+                            write_result(&mut stream, Err("Uygulama zamanında yanıt vermedi".into()))
+                        }
+                    }
+                }
+                Err(_) => write_result(&mut stream, Err("Geçersiz istek".to_string())),
+            }
         }
         _ => write_response(
             &mut stream,
@@ -1874,5 +1978,92 @@ mod tests {
         assert!(cmds.iter().any(|c| c.contains("SetSemanticMode(\"off\")")));
         assert!(cmds.iter().any(|c| c.contains("SetAutoRag(false)")));
         assert!(cmds.iter().any(|c| c.contains("DismissOnboarding")));
+    }
+
+    #[test]
+    fn memory_words_endpoints_require_token_and_route_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = Arc::new(Mutex::new(PersonalNotesStore::open(
+            dir.path().join("notes.json"),
+        )));
+        let (server, cmd_rx) = DashboardServer::start(
+            DashboardStateSnapshot::default(),
+            Arc::clone(&notes),
+            test_snippets(&dir),
+        )
+        .unwrap();
+        let port = server.port();
+        let token = server.session_token().to_string();
+
+        // Missing token on GET /api/memory/words must be rejected (403)
+        let unauth = http_request(
+            port,
+            "GET /api/memory/words HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert!(unauth.starts_with("HTTP/1.1 403"));
+
+        let worker = std::thread::spawn(move || {
+            for _ in 0..3 {
+                match cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                    DashboardCommand::GetWordMemory { reply } => {
+                        reply
+                            .send(Ok(r#"{"tier15_active":true,"tier15":{},"style":{}}"#.into()))
+                            .unwrap();
+                    }
+                    DashboardCommand::PinWord { word, reply } => {
+                        assert_eq!(word, "PoyrazAPI");
+                        reply.send(Ok("PoyrazAPI".into())).unwrap();
+                    }
+                    DashboardCommand::ForgetWord { word, reply } => {
+                        assert_eq!(word, "PoyrazAPI");
+                        reply.send(Ok(true)).unwrap();
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+        });
+
+        let get_resp = http_request(
+            port,
+            &format!("GET /api/memory/words HTTP/1.1\r\nHost: localhost\r\nX-TRFlow-Token: {token}\r\n\r\n"),
+        );
+        assert!(get_resp.starts_with("HTTP/1.1 200"));
+        assert!(get_resp.contains("\"tier15_active\":true"));
+
+        let pin_body = r#"{"word":"PoyrazAPI"}"#;
+        let pin_resp = http_request(
+            port,
+            &format!(
+                "POST /api/memory/words HTTP/1.1\r\nHost: localhost\r\nX-TRFlow-Token: {token}\r\nContent-Length: {}\r\n\r\n{pin_body}",
+                pin_body.len()
+            ),
+        );
+        assert!(pin_resp.starts_with("HTTP/1.1 201"));
+        assert!(pin_resp.contains("\"word\":\"PoyrazAPI\""));
+
+        let forget_body = r#"{"word":"PoyrazAPI"}"#;
+        let forget_resp = http_request(
+            port,
+            &format!(
+                "POST /api/memory/words/forget HTTP/1.1\r\nHost: localhost\r\nX-TRFlow-Token: {token}\r\nContent-Length: {}\r\n\r\n{forget_body}",
+                forget_body.len()
+            ),
+        );
+        assert!(forget_resp.starts_with("HTTP/1.1 200"));
+        assert!(forget_resp.contains("\"removed\":true"));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn the_privacy_text_names_shortcuts_and_updates() {
+        let page = include_str!("dashboard.html");
+        for part in [
+            "metin kısayollarınız, otomatik yakalanan cümleleriniz",
+            "güncellemeyi başlattığınızda yeni sürümü indirmek için GitHub'a",
+            "SHA-256 ile doğrulanır",
+            "Bu oturumda yazdıkların",
+        ] {
+            assert!(page.contains(part), "{part}");
+        }
     }
 }

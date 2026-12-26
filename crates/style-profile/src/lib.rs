@@ -6,11 +6,13 @@
 //! - [`store`]: 3-session promotion gate and adaptive per-app n-gram weighting backed by
 //!   encrypted `redb` persistence.
 
+pub mod background;
 pub mod dpapi;
 pub mod learnable;
 pub mod pii;
 pub mod store;
 
+pub use background::BackgroundWrite;
 pub use dpapi::{protect, unprotect};
 pub use learnable::{context_of_chunk, learnable_words, password_may_follow, LearnableWord};
 pub use pii::{

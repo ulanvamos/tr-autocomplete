@@ -29,14 +29,14 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use semantic_llm::{
-    space_style, BuiltinProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig, SemanticBackend,
-    SemanticMode, SemanticRules, BUILTIN_RULES,
+    space_style, BuiltinProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
+    MemoryConfig, SemanticBackend, SemanticMode, SemanticRules, BUILTIN_RULES,
     DEFAULT_LLAMA_SERVER_PATH, GPU_N_PREDICT,
 };
 
 use crate::harness::{run_scenario_with_hooks, EngineHooks, EngineRef, ReplayOptions};
 use crate::metrics::{build_report, format_report_table};
-use crate::scenarios::{build_scenarios, load_heldout_scenarios};
+use crate::scenarios::{build_scenarios, load_heldout_scenarios, ReplayCase, ReplayScenario};
 
 /// Offline Turkish autocomplete keystroke replay benchmark & accuracy evaluator.
 #[derive(Debug, Parser)]
@@ -106,6 +106,38 @@ struct CliArgs {
     /// Do not suggest the next word right after accepting one.
     #[arg(long, default_value_t = false)]
     no_chain: bool,
+
+    /// Tier-1.5 word memory mode: `off` or `lexical` (default `lexical`).
+    #[arg(long, default_value = "lexical")]
+    memory_mode: String,
+
+    /// Optional TSV personal evaluation file (`<learn|eval>\t<session>\t<domain>\t<sentence>`).
+    #[arg(long)]
+    personal: Option<PathBuf>,
+
+    /// Optional TSV file (`<domain>\t<sentence>`) used to prefill Tier-1.5 word memory before `--heldout`.
+    #[arg(long)]
+    prefill_memory: Option<PathBuf>,
+
+    /// Number of full passes over `--prefill-memory` (each pass advances the session counter; default 3).
+    #[arg(long, default_value_t = 3)]
+    prefill_rounds: usize,
+
+    /// Split `--prefill-memory` chronologically into this many distinct sessions per pass (default 1).
+    #[arg(long, default_value_t = 1)]
+    prefill_sessions: usize,
+
+    /// Optional path to save the prefilled Tier-1.5 word memory binary (for reuse via `--load-memory`).
+    #[arg(long)]
+    save_memory: Option<PathBuf>,
+
+    /// Optional path to load a prefilled Tier-1.5 word memory binary and freeze learning during `--heldout`.
+    #[arg(long)]
+    load_memory: Option<PathBuf>,
+
+    /// Skip the default 4 built-in scenarios (useful when running only `--personal` or `--heldout`).
+    #[arg(long, default_value_t = false)]
+    skip_default_scenarios: bool,
 }
 
 /// Reads `name=value` pairs into [`SemanticRules`], for trying out other limits.
@@ -162,10 +194,25 @@ fn parse_nlp(pairs: &[String]) -> Result<NlpConfig, String> {
     Ok(c)
 }
 
+fn build_memory_config(args: &CliArgs) -> Result<(MemoryConfig, bool), String> {
+    let enabled = match args.memory_mode.as_str() {
+        "off" => false,
+        "lexical" => true,
+        other => return Err(format!("Unknown --memory-mode '{other}' (expected off|lexical)")),
+    };
+    Ok((MemoryConfig::default(), enabled))
+}
+
 fn start_llm(args: &CliArgs) -> Result<Option<Arc<SemanticBackend>>, String> {
     if let Some(path) = &args.builtin_model {
-        let provider = BuiltinProvider::open(path, parse_rules(&args.rules, BUILTIN_RULES)?)
-            .map_err(|e| e.to_string())?;
+        let (mem_cfg, mem_enabled) = build_memory_config(args)?;
+        let provider = BuiltinProvider::open_with_memory(
+            path,
+            parse_rules(&args.rules, BUILTIN_RULES)?,
+            mem_cfg,
+            mem_enabled,
+        )
+        .map_err(|e| e.to_string())?;
         return Ok(Some(Arc::new(SemanticBackend::Builtin(Arc::new(provider)))));
     }
     let timeout = Duration::from_millis(args.llm_timeout_ms);
@@ -225,28 +272,74 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
         chain: !args.no_chain,
     };
 
-    let scenario_list = build_scenarios();
-    let mut results = Vec::with_capacity(scenario_list.len());
+    let mut all_passed = true;
+    let mut report_opt = None;
 
-    for scenario in &scenario_list {
-        let result = run_scenario_with_hooks(
-            scenario,
-            &engine,
-            &mut style,
-            args.max_p95_ms,
-            engine_hooks(args.blend_mid),
-            &options,
-        )
-        .map_err(|e| format!("Scenario '{}' failed: {e}", scenario.id))?;
-        results.push(result);
+    if !args.skip_default_scenarios {
+        let scenario_list = build_scenarios();
+        let mut results = Vec::with_capacity(scenario_list.len());
+
+        for scenario in &scenario_list {
+            let result = run_scenario_with_hooks(
+                scenario,
+                &engine,
+                &mut style,
+                args.max_p95_ms,
+                engine_hooks(args.blend_mid),
+                &options,
+            )
+            .map_err(|e| format!("Scenario '{}' failed: {e}", scenario.id))?;
+            results.push(result);
+        }
+
+        let report = build_report(args.max_p95_ms, results);
+        print!("{}", format_report_table(&report));
+        all_passed = report.all_scenarios_passed;
+        report_opt = Some(report);
     }
 
-    let report = build_report(args.max_p95_ms, results);
-    print!("{}", format_report_table(&report));
+    if let Some(personal_path) = &args.personal {
+        let personal_passed = run_personal_eval(personal_path, &engine, args, &options)?;
+        all_passed = all_passed && personal_passed;
+    }
 
-    let mut all_passed = report.all_scenarios_passed;
+    if let Some(prefill_path) = &args.prefill_memory {
+        if let Some(SemanticBackend::Builtin(b)) = options.llm.as_deref() {
+            prefill_builtin_memory(
+                b,
+                prefill_path,
+                args.prefill_rounds.max(1),
+                args.prefill_sessions.max(1),
+                args.save_memory.as_deref(),
+            )?;
+            if args.heldout.is_none() && args.personal.is_none() {
+                return Ok(all_passed);
+            }
+        }
+    }
 
     if let Some(heldout_dir) = &args.heldout {
+        // Reset memory unless a prefilled memory was explicitly loaded or just built.
+        if let Some(SemanticBackend::Builtin(b)) = options.llm.as_deref() {
+            if let Some(load_path) = &args.load_memory {
+                let bytes = std::fs::read(load_path).map_err(|e| {
+                    format!("Failed to read memory file '{}': {e}", load_path.display())
+                })?;
+                b.load_memory_bytes(&bytes)?;
+                b.set_learning_enabled(false);
+                let snap = b.memory_snapshot();
+                println!(
+                    "Loaded Tier-1.5 memory ({}): promoted={} oov={} (learning frozen)",
+                    load_path.display(),
+                    snap.promoted_count,
+                    snap.oov_count
+                );
+            } else if args.prefill_memory.is_some() {
+                b.set_learning_enabled(false);
+            } else {
+                b.reset_memory();
+            }
+        }
         let heldout_scenarios = load_heldout_scenarios(heldout_dir, args.heldout_limit)?;
         let mut heldout_results = Vec::with_capacity(heldout_scenarios.len());
         let mut heldout_style = LocalStyleProfile::in_memory()
@@ -272,7 +365,7 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
 
         if args.json {
             let json = serde_json::to_string_pretty(&serde_json::json!({
-                "scenarios_report": report,
+                "scenarios_report": report_opt,
                 "heldout_report": heldout_report,
             }))
             .map_err(|e| format!("Failed to serialize JSON report: {e}"))?;
@@ -282,12 +375,275 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
     }
 
     if args.json {
-        let json = serde_json::to_string_pretty(&report)
-            .map_err(|e| format!("Failed to serialize JSON report: {e}"))?;
-        println!("\n{json}");
+        if let Some(report) = &report_opt {
+            let json = serde_json::to_string_pretty(report)
+                .map_err(|e| format!("Failed to serialize JSON report: {e}"))?;
+            println!("\n{json}");
+        }
     }
 
     Ok(all_passed)
+}
+
+/// Runs a fixed personal benchmark TSV (`<learn|eval>\t<session>\t<domain>\t<sentence>`).
+/// Learning happens strictly AFTER evaluating each sentence (zero leakage).
+fn run_personal_eval(
+    path: &std::path::Path,
+    engine: &TurkishNlpEngine,
+    args: &CliArgs,
+    options: &ReplayOptions,
+) -> Result<bool, String> {
+    use core_types::{AppCategory, StyleProfileStore};
+
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read personal eval file '{}': {e}", path.display()))?;
+
+    type PersonaRow = (String, u64, AppCategory, &'static str, String);
+    let mut personas: Vec<(String, Vec<PersonaRow>)> = Vec::new();
+    let mut cur_name = "default".to_string();
+    let mut cur_rows: Vec<PersonaRow> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('\t').collect();
+        if parts[0] == "persona" && parts.len() >= 2 {
+            if !cur_rows.is_empty() {
+                personas.push((cur_name, std::mem::take(&mut cur_rows)));
+            }
+            cur_name = parts[1].trim().to_string();
+            continue;
+        }
+        if parts.len() < 4 {
+            return Err(format!("Malformed personal eval row: {trimmed}"));
+        }
+        let phase = parts[0].to_string();
+        let sess: u64 = parts[1].parse().map_err(|e| format!("Invalid session: {e}"))?;
+        let (app, proc_name) = match parts[2] {
+            "chat" => (AppCategory::Chat, "whatsapp.exe"),
+            "email" => (AppCategory::Email, "outlook.exe"),
+            "docs" => (AppCategory::Docs, "winword.exe"),
+            "tech" => (AppCategory::Tech, "code.exe"),
+            _ => (AppCategory::General, "notepad.exe"),
+        };
+        cur_rows.push((phase, sess, app, proc_name, parts[3].to_string()));
+    }
+    if !cur_rows.is_empty() {
+        personas.push((cur_name, cur_rows));
+    }
+
+    let builtin = match options.llm.as_deref() {
+        Some(SemanticBackend::Builtin(b)) => Some(Arc::clone(b)),
+        _ => None,
+    };
+
+    let learn_sentence = |style: &mut LocalStyleProfile,
+                          builtin: &Option<Arc<BuiltinProvider>>,
+                          app: AppCategory,
+                          sentence: &str| {
+        let words: Vec<&str> = sentence.split_whitespace().collect();
+        for (i, w) in words.iter().enumerate() {
+            let prev: Vec<String> = words[i.saturating_sub(3)..i]
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            style.record_word(app, &prev, w);
+            if let Some(b) = builtin {
+                b.record_word("", prev.last().map(String::as_str), w, app);
+            }
+        }
+    };
+
+    let pct = |n: usize, d: usize| if d == 0 { 0.0 } else { (n as f64 / d as f64) * 100.0 };
+    let multi_persona = personas.len() > 1;
+    let mut all_eval_results = Vec::new();
+
+    for (persona_name, rows) in &personas {
+        if let Some(b) = &builtin {
+            b.reset_memory();
+        }
+        let mut style = LocalStyleProfile::in_memory()
+            .map_err(|e| format!("Failed to init personal LocalStyleProfile: {e}"))?;
+        let mut cur_session = 1u64;
+
+        // Phase 1: warmup learning sentences (strictly unmeasured)
+        for (_, sess, app, _, sentence) in rows.iter().filter(|r| r.0 == "learn") {
+            while cur_session < *sess {
+                style.start_new_session();
+                if let Some(b) = &builtin {
+                    b.start_new_memory_session();
+                }
+                cur_session += 1;
+            }
+            learn_sentence(&mut style, &builtin, *app, sentence);
+        }
+
+        // Phase 2: evaluate each eval sentence with learning paused, then learn strictly AFTER!
+        let mut persona_results = Vec::new();
+        for (_, sess, app, proc_name, sentence) in rows.iter().filter(|r| r.0 == "eval") {
+            while cur_session < *sess {
+                style.start_new_session();
+                if let Some(b) = &builtin {
+                    b.start_new_memory_session();
+                }
+                cur_session += 1;
+            }
+            if let Some(b) = &builtin {
+                b.set_learning_enabled(false);
+            }
+            let sc = ReplayScenario {
+                id: "personal_eval",
+                name: "Personal Eval",
+                app_category: *app,
+                process_name: proc_name,
+                deasciify_enabled: false,
+                cases: vec![ReplayCase {
+                    typed_input: sentence.clone().into(),
+                    expected_target: sentence.clone().into(),
+                }],
+            };
+            let res = run_scenario_with_hooks(
+                &sc,
+                engine,
+                &mut style,
+                args.max_p95_ms,
+                engine_hooks(args.blend_mid),
+                options,
+            )
+            .map_err(|e| format!("Personal eval sentence failed: {e}"))?;
+            persona_results.push(res);
+
+            if let Some(b) = &builtin {
+                b.set_learning_enabled(true);
+            }
+            learn_sentence(&mut style, &builtin, *app, sentence);
+        }
+
+        if multi_persona {
+            let sub = build_report(args.max_p95_ms, persona_results.clone());
+            let o = &sub.overall;
+            println!(
+                "  [{persona_name}] Sents={} | KSR={:.1}% | MidW={:.1}% | Acc={:.1}% | LLM Top1={:.1}% ({}/{}) Top3={:.1}% | Blend Top1={:.1}% ({}/{})",
+                o.sentences_evaluated,
+                o.ksr_percent,
+                o.mid_word_acc_percent,
+                o.acceptance_rate_percent,
+                pct(o.llm_next_word.top1, o.llm_next_word.answers),
+                o.llm_next_word.top1,
+                o.llm_next_word.answers,
+                pct(o.llm_next_word.top3, o.llm_next_word.answers),
+                pct(o.blended_next_word.top1, o.blended_next_word.answers),
+                o.blended_next_word.top1,
+                o.blended_next_word.answers,
+            );
+        }
+        all_eval_results.extend(persona_results);
+    }
+
+    // Aggregate all eval sentences into a single clean summary row.
+    let report = build_report(args.max_p95_ms, all_eval_results);
+    let o = &report.overall;
+    println!();
+    println!(
+        "=== Personal Eval ({} | mode={}) ===",
+        path.display(),
+        args.memory_mode
+    );
+    println!(
+        "Sents={} | P50={:.3}ms P95={:.3}ms P99={:.3}ms | KSR={:.1}% | Top1NW={:.1}% Top3NW={:.1}% | MidW={:.1}% | Acc={:.1}% FAR={:.1}% | LLM Top1={:.1}% ({}/{}) Top3={:.1}% ({}/{}) | Blend Top1={:.1}% ({}/{}) Top3={:.1}% ({}/{})",
+        o.sentences_evaluated,
+        o.p50_ms,
+        o.p95_ms,
+        o.p99_ms,
+        o.ksr_percent,
+        o.top1_next_word_acc_percent,
+        o.top3_next_word_acc_percent,
+        o.mid_word_acc_percent,
+        o.acceptance_rate_percent,
+        o.false_accept_risk_percent,
+        pct(o.llm_next_word.top1, o.llm_next_word.answers),
+        o.llm_next_word.top1,
+        o.llm_next_word.answers,
+        pct(o.llm_next_word.top3, o.llm_next_word.answers),
+        o.llm_next_word.top3,
+        o.llm_next_word.answers,
+        pct(o.blended_next_word.top1, o.blended_next_word.answers),
+        o.blended_next_word.top1,
+        o.blended_next_word.answers,
+        pct(o.blended_next_word.top3, o.blended_next_word.answers),
+        o.blended_next_word.top3,
+        o.blended_next_word.answers,
+    );
+    Ok(report.all_scenarios_passed)
+}
+
+/// Prefills `BuiltinProvider`'s Tier-1.5 word memory from a `<domain>\t<sentence>` TSV file,
+/// optionally saving the binary snapshot for reproducible filled-memory evaluations.
+fn prefill_builtin_memory(
+    builtin: &BuiltinProvider,
+    path: &std::path::Path,
+    rounds: usize,
+    sessions_per_round: usize,
+    save_path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use core_types::AppCategory;
+
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read prefill file '{}': {e}", path.display()))?;
+    let rows: Vec<(AppCategory, &str)> = raw
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let (dom, sent) = trimmed.split_once('\t')?;
+            let app = match dom {
+                "chat" => AppCategory::Chat,
+                "email" => AppCategory::Email,
+                "docs" => AppCategory::Docs,
+                "tech" => AppCategory::Tech,
+                _ => AppCategory::General,
+            };
+            Some((app, sent))
+        })
+        .collect();
+
+    builtin.reset_memory();
+    builtin.set_learning_enabled(true);
+    let chunk_size = (rows.len() / sessions_per_round.max(1)).max(1);
+
+    for _round in 0..rounds {
+        for (idx, &(app, sentence)) in rows.iter().enumerate() {
+            if sessions_per_round > 1 && idx > 0 && idx % chunk_size == 0 {
+                builtin.start_new_memory_session();
+            }
+            let mut prev: Option<&str> = None;
+            for w in sentence.split_whitespace() {
+                builtin.record_word("", prev, w, app);
+                prev = Some(w);
+            }
+        }
+        builtin.start_new_memory_session();
+    }
+
+    let snap = builtin.memory_snapshot();
+    println!(
+        "Prefilled Tier-1.5 memory ({} rows, rounds={}, sessions/round={}): promoted={} session={} oov={}",
+        rows.len(),
+        rounds,
+        sessions_per_round,
+        snap.promoted_count,
+        snap.session_count,
+        snap.oov_count
+    );
+    if let Some(out) = save_path {
+        let bytes = builtin.export_memory_bytes()?;
+        std::fs::write(out, &bytes)
+            .map_err(|e| format!("Failed to write memory snapshot '{}': {e}", out.display()))?;
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {

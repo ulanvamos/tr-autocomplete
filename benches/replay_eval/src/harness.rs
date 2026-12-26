@@ -42,6 +42,14 @@ impl<E: SuggestionEngine> SuggestionEngine for EngineRef<'_, E> {
         self.0
             .suggest_candidates(state, app, deasciify_enabled, limit)
     }
+
+    fn clear_session_cache(&self) {
+        self.0.clear_session_cache();
+    }
+
+    fn take_back_word(&self, word: &str) {
+        self.0.take_back_word(word);
+    }
 }
 
 /// Lightweight mutable reference adapter allowing a `StyleProfileStore` to be passed into
@@ -470,7 +478,10 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                 if top3.iter().take(3).any(matches_next) {
                     acc.next_word_top3_hits += 1;
                 }
-                let answer = options.llm.as_ref().and_then(|l| l.local_answer(controller.input_state()));
+                let answer = options
+                    .llm
+                    .as_ref()
+                    .and_then(|l| l.local_answer_for_app(controller.input_state(), scenario.app_category));
                 if let Some((answer, rules)) = answer {
                     let tier1 = next_word_top_k.map_or_else(Vec::new, |f| {
                         f(

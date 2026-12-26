@@ -563,6 +563,7 @@ dependencies = [
  "redb",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
@@ -658,9 +659,12 @@ dependencies = [
 name = "tier15-lm"
 version = "1.5.1"
 dependencies = [
+ "bincode",
  "clap",
  "core-types",
  "memmap2",
+ "serde",
+ "sha2",
  "thiserror 2.0.21",
  "unicode-normalization",
 ]

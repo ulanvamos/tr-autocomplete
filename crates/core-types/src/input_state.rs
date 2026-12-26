@@ -16,6 +16,8 @@ pub struct InputState {
     buffer: String,
     desynced: bool,
     last_accepted: Option<AcceptedEdit>,
+    /// Byte position in `buffer` where the field may hold text that was not read.
+    gap: Option<usize>,
     /// The space at the end has not been typed, see [`Self::push_assumed_space`].
     assumed_space: bool,
 }
@@ -37,6 +39,26 @@ impl InputState {
     #[inline]
     pub fn buffer(&self) -> &str {
         &self.buffer
+    }
+
+    /// The part of the buffer that is known to be complete: everything behind the last gap,
+    /// starting at a space. Empty while the word being typed may have a part that was not read.
+    pub fn whole_text(&self) -> &str {
+        let Some(gap) = self.gap else {
+            return &self.buffer;
+        };
+        let behind = &self.buffer[gap.min(self.buffer.len())..];
+        behind.find(char::is_whitespace).map_or("", |at| &behind[at..])
+    }
+
+    /// Notes that something may stand in the field right here that is not in the buffer.
+    pub fn note_gap(&mut self) {
+        self.gap = Some(self.buffer.len());
+    }
+
+    /// Keeps the gap at the end when the text behind it is deleted.
+    fn clamp_gap(&mut self) {
+        self.gap = self.gap.map(|at| at.min(self.buffer.len()));
     }
 
     /// Returns a zero-allocation slice covering the trailing `count` extended grapheme clusters.
@@ -73,9 +95,10 @@ impl InputState {
         } else {
             self.buffer = text.nfc().collect();
         }
-        self.trim_to_capacity();
         self.desynced = false;
         self.last_accepted = None;
+        self.gap = None;
+        self.trim_to_capacity();
     }
 
     /// Appends typed text to the shadow buffer (NFC-normalized).
@@ -102,9 +125,7 @@ impl InputState {
             for ch in text.chars() {
                 if self.desynced {
                     if !ch.is_alphanumeric() && !is_apostrophe(ch) {
-                        self.desynced = false;
-                        self.buffer.clear();
-                        self.buffer.push(ch);
+                        self.resume_at(ch);
                     }
                     continue;
                 }
@@ -119,9 +140,7 @@ impl InputState {
             for ch in text.nfc() {
                 if self.desynced {
                     if !ch.is_alphanumeric() && !is_apostrophe(ch) {
-                        self.desynced = false;
-                        self.buffer.clear();
-                        self.buffer.push(ch);
+                        self.resume_at(ch);
                     }
                     continue;
                 }
@@ -142,6 +161,15 @@ impl InputState {
         }
     }
 
+    /// Starts reading again at the first mark or space. A mark may belong to a word whose
+    /// beginning was not read.
+    fn resume_at(&mut self, ch: char) {
+        self.desynced = false;
+        self.buffer.clear();
+        self.gap = (!ch.is_whitespace()).then_some(0);
+        self.buffer.push(ch);
+    }
+
     /// Adds a space to a copy of the state, to ask what could follow the word at its end. The word
     /// itself may still go on.
     pub fn push_assumed_space(&mut self) {
@@ -149,20 +177,21 @@ impl InputState {
         self.assumed_space = true;
     }
 
-    /// Everything up to the last space. An assumed one finishes a plain word, but not something
+    /// Everything whole up to the last space. An assumed one finishes a plain word, but not something
     /// with a mark in it: `kiraz.merhaba` may become an address or a password.
     pub fn finished_text(&self) -> &str {
         let up_to_space =
             |text: &str| text.rfind(char::is_whitespace).map_or(0, |at| at + 1);
-        let end = up_to_space(&self.buffer);
+        let text = self.whole_text();
+        let end = up_to_space(text);
         if self.assumed_space {
-            let typed = &self.buffer[..end - 1];
+            let typed = &text[..end - 1];
             let start = up_to_space(typed);
             if !typed[start..].chars().all(|c| c.is_alphanumeric() || is_apostrophe(c)) {
-                return &self.buffer[..start];
+                return &text[..start];
             }
         }
-        &self.buffer[..end]
+        &text[..end]
     }
 
     /// Appends a single character to the shadow buffer.
@@ -175,16 +204,27 @@ impl InputState {
     pub fn backspace(&mut self) {
         self.last_accepted = None;
         if self.desynced || self.buffer.is_empty() {
+            // It deleted something in front of what was read.
+            self.note_gap();
             return;
         }
         if let Some((idx, _)) = self.buffer.grapheme_indices(true).next_back() {
             self.buffer.truncate(idx);
         }
+        self.clamp_gap();
     }
 
     /// Deletes the trailing word (preserving Turkish word-internal apostrophes as part of
     /// that word), consuming any trailing whitespace first.
     pub fn ctrl_backspace(&mut self) {
+        if self.buffer.is_empty() {
+            self.note_gap();
+        }
+        self.delete_last_word();
+        self.clamp_gap();
+    }
+
+    fn delete_last_word(&mut self) {
         self.last_accepted = None;
         if self.desynced || self.buffer.is_empty() {
             return;
@@ -360,6 +400,7 @@ impl InputState {
                 }
             }
         }
+        self.clamp_gap();
         Some(edit)
     }
 
@@ -369,6 +410,7 @@ impl InputState {
         self.buffer.clear();
         self.last_accepted = None;
         self.desynced = true;
+        self.gap = None;
     }
 
     /// Clears the shadow buffer, drops any pending undo, and resets synchronization.
@@ -376,6 +418,7 @@ impl InputState {
         self.buffer.clear();
         self.last_accepted = None;
         self.desynced = false;
+        self.gap = None;
     }
 
     #[inline]
@@ -389,6 +432,7 @@ impl InputState {
             let skip = char_count - MAX_BUFFER_CHARS;
             if let Some((byte_idx, _)) = self.buffer.char_indices().nth(skip) {
                 self.buffer.drain(..byte_idx);
+                self.gap = Some(self.gap.map_or(0, |at| at.saturating_sub(byte_idx)));
             }
         }
     }
@@ -581,5 +625,48 @@ mod tests {
         st.push_text(" yeni");
         assert!(!st.is_desynced());
         assert_eq!(st.current_word(), "yeni");
+    }
+
+    #[test]
+    fn a_word_with_an_unread_part_is_never_whole() {
+        let typed = |text: &str| {
+            let mut st = InputState::new();
+            st.push_text(text);
+            st
+        };
+        assert_eq!(typed("ayse yaz").whole_text(), "ayse yaz");
+
+        // The caret moved into a word: what follows it is not a word of its own.
+        let mut st = typed("ayse");
+        st.mark_desync();
+        st.push_text("yilmaz@gmail.com yaz");
+        assert_eq!(st.buffer(), "@gmail.com yaz");
+        assert_eq!(st.whole_text(), " yaz");
+        for _ in 0..4 {
+            st.backspace();
+        }
+        assert_eq!(st.whole_text(), "", "back in the word that began unread");
+
+        // Keys went elsewhere in the middle of a word.
+        let mut st = typed("selam ayse");
+        st.note_gap();
+        st.push_text("com");
+        assert_eq!(st.whole_text(), "");
+        st.push_text(" yaz");
+        assert_eq!(st.whole_text(), " yaz");
+
+        // More was deleted than typed.
+        let mut st = typed("a");
+        st.backspace();
+        assert_eq!(st.whole_text(), "");
+        st.backspace();
+        st.push_text("yilmaz yaz");
+        assert_eq!(st.whole_text(), " yaz");
+
+        let long = "a".repeat(MAX_BUFFER_CHARS + 5);
+        assert_eq!(typed(&format!("{long} yaz")).whole_text(), " yaz");
+        st.clear();
+        st.push_text("yeni");
+        assert_eq!(st.whole_text(), "yeni");
     }
 }

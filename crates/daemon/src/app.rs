@@ -34,6 +34,7 @@ use win_platform::{AcceptKey, ListOpenKey, WinPlatformAdapter};
 
 use crate::apps::{AppInfo, RecentApps};
 use crate::snippets::SnippetStore;
+use crate::word_memory::{self, WordMemoryFile};
 use crate::config::{
     DaemonConfig, DEFAULT_GEMINI_PAUSE_DELAY_MS, DEFAULT_SEMANTIC_PAUSE_DELAY_MS,
 };
@@ -66,6 +67,36 @@ const CPU_SEMANTIC_TIMEOUT_MS: u64 = 450;
 
 /// How often finished downloads and newly selected models are picked up.
 const MODEL_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+/// Minimum typing inactivity gap before advancing the 3-session promotion counter automatically.
+const IDLE_SESSION_GAP: Duration = Duration::from_secs(30 * 60);
+/// Periodic interval for flushing dirty DPAPI-encrypted memory files to disk.
+const MEMORY_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Forgets all learned words, in memory and on disk. What can be deleted is, even if a part fails.
+fn reset_learned<P, E, S, R>(
+    controller: &mut DaemonController<P, E, S, R>,
+    word_file: &mut Option<WordMemoryFile>,
+) -> Result<(), String>
+where
+    P: PlatformAdapter,
+    E: SuggestionEngine,
+    S: StyleProfileStore,
+    R: OverlayRenderer,
+{
+    let mut errors = Vec::new();
+    if let Err(err) = controller.reset_style_profile() {
+        errors.push(format!("Stil profili: {err}"));
+    }
+    let removed = match word_file {
+        Some(file) => file.delete(),
+        // The built-in model is not there, but its file from before may be.
+        None => WordMemoryFile::delete_at(&WordMemoryFile::default_path()),
+    };
+    if let Err(err) = removed {
+        errors.push(format!("Kelime hafızası: {err}"));
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
 
 /// Dashboard values that do not come from the controller.
 struct SnapshotExtras {
@@ -776,8 +807,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             .map_err(|e| format!("Hafıza kapatılamadı: {e}"))?;
     }
     let builtin_path = resolve_cli_path(&args.builtin_model);
+    let mut word_file: Option<WordMemoryFile> = None;
     let builtin = match BuiltinProvider::open(&builtin_path, BUILTIN_RULES) {
-        Ok(model) => Some(Arc::new(model)),
+        Ok(model) => {
+            word_file = Some(WordMemoryFile::open(WordMemoryFile::default_path(), &model));
+            Some(Arc::new(model))
+        }
         Err(err) => {
             warn!(error = %err, "The built-in model is not available; using the dictionary alone");
             None
@@ -1095,6 +1130,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let mut last_dashboard_sync = Instant::now();
     let mut last_usage_day_check = Instant::now();
     let mut last_activity_at = Instant::now();
+    let mut last_memory_flush = Instant::now();
     let mut last_metrics_sig = (0u64, 0u64, 0u64, 0u64);
 
     let mut restart: Option<PathBuf> = None;
@@ -1186,8 +1222,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     tray.show_status_dialog(&summary);
                 }
                 TrayCommand::ResetProfile => {
-                    if let Err(err) = controller.reset_style_profile() {
-                        warn!(error = %err, "Failed to reset style profile");
+                    if let Err(err) = reset_learned(&mut controller, &mut word_file) {
+                        warn!(error = %err, "Failed to reset what was learned");
+                        tray.show_note("Yazma stili tam silinemedi", &err);
                     }
                 }
                 TrayCommand::Exit => {
@@ -1406,10 +1443,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         };
                         let _ = reply.send(resp);
                     }
-                    DashboardCommand::ResetProfile => {
-                        if let Err(err) = controller.reset_style_profile() {
-                            warn!(error = %err, "Failed to reset style profile from dashboard");
+                    DashboardCommand::ResetProfile { reply } => {
+                        let result = reset_learned(&mut controller, &mut word_file);
+                        if let Err(ref err) = result {
+                            warn!(error = %err, "Failed to reset what was learned");
                         }
+                        let _ = reply.send(result);
                     }
                     DashboardCommand::NotesUpdated => {
                         if let Some(ref rag) = rag_engine {
@@ -1455,8 +1494,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                     .lock()
                                     .map_err(|_| "Not deposu kilitlenemedi".to_string())?
                                     .list();
+                                let tier15_mem = controller
+                                    .builtin_provider()
+                                    .map(|b| word_memory::export(b));
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "stil_profili": style,
+                                    "tier15_kelime_hafizasi": tier15_mem,
                                     "notlar_ve_yakalanan_cumleler": notes,
                                     "kisayollar": snippet_store.lock().map(|s| s.list()).unwrap_or_default(),
                                     "kullanim_istatistikleri": usage.export(),
@@ -1466,12 +1509,59 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             });
                         let _ = reply.send(res);
                     }
+                    DashboardCommand::GetWordMemory { reply } => {
+                        let res = controller
+                            .style()
+                            .export_json()
+                            .map_err(|e| format!("Stil profili okunamadı: {e}"))
+                            .and_then(|style_json| {
+                                let style: serde_json::Value = serde_json::from_str(&style_json)
+                                    .map_err(|e| format!("Stil profili çözülemedi: {e}"))?;
+                                let tier15_active = controller.builtin_provider().is_some();
+                                let tier15 = controller
+                                    .builtin_provider()
+                                    .map(|b| b.memory_snapshot())
+                                    .unwrap_or_default();
+                                serde_json::to_string(&serde_json::json!({
+                                    "tier15_active": tier15_active,
+                                    "tier15": tier15,
+                                    "problem": word_file.as_ref().and_then(WordMemoryFile::problem),
+                                    "style": style,
+                                }))
+                                .map_err(|e| format!("Kelime hafızası hazırlanamadı: {e}"))
+                            });
+                        let _ = reply.send(res);
+                    }
+                    DashboardCommand::PinWord { word, reply } => {
+                        let res = match (controller.builtin_provider(), &word_file) {
+                            (Some(model), Some(file)) => file.add(model, &word),
+                            _ => Err("Yerleşik model hazır değil.".to_string()),
+                        };
+                        let _ = reply.send(res);
+                    }
+                    DashboardCommand::ForgetWord { word, reply } => {
+                        let removed = controller.forget_word(&word);
+                        let mut err_msg: Option<String> = None;
+                        if let Err(e) = controller.style().flush_if_dirty() {
+                            err_msg = Some(format!("Stil profili güncellenemedi: {e}"));
+                        }
+                        if let (Some(model), Some(file)) =
+                            (controller.builtin_provider(), &word_file)
+                        {
+                            if let Err(e) = file.save_forgotten(model) {
+                                err_msg = Some(e);
+                            }
+                        }
+                        let _ = reply.send(match err_msg {
+                            Some(e) => Err(e),
+                            None => Ok(removed),
+                        });
+                    }
                     DashboardCommand::ResetAllData { reply } => {
                         let mut errors: Vec<String> = Vec::new();
-                        if let Err(e) = controller.reset_style_profile() {
-                            errors.push(format!("Stil profili: {e}"));
+                        if let Err(e) = reset_learned(&mut controller, &mut word_file) {
+                            errors.push(e);
                         }
-                        controller.engine().clear_session_cache();
                         if let Err(e) = controller.forget_typing_context() {
                             errors.push(format!("Yazma bağlamı: {e}"));
                         }
@@ -1545,6 +1635,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             idle_poll_timeout
         };
         if let Some(action) = controller.platform_mut().recv_event_timeout(poll_timeout) {
+            if last_activity_at.elapsed() >= IDLE_SESSION_GAP {
+                controller.start_new_session();
+            }
             last_activity_at = Instant::now();
             // Read before the key is handled: Enter may move the focus and empty the buffer.
             let sentence = auto_rag_enabled
@@ -1647,6 +1740,18 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             usage.absorb(&metrics, local_day());
         }
         usage.save_if_due();
+
+        if last_memory_flush.elapsed() >= MEMORY_FLUSH_INTERVAL {
+            last_memory_flush = Instant::now();
+            if let Err(err) = controller.style().flush_in_background() {
+                warn!(error = %err, "Failed periodic flush of style profile");
+            }
+            if let (Some(model), Some(file)) = (controller.builtin_provider(), &word_file) {
+                if let Err(err) = file.save_in_background(model) {
+                    warn!(error = %err, "Failed periodic flush of Tier-1.5 word memory");
+                }
+            }
+        }
 
         // Activate newly installed or selected models without a restart.
         if reload_pending && last_reload_check.elapsed() >= MODEL_RELOAD_INTERVAL {
@@ -1754,6 +1859,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let _ = controller.set_paused(true);
     if let Err(err) = controller.style().flush_if_dirty() {
         warn!(error = %err, "Failed to flush style profile on shutdown");
+    }
+    if let (Some(model), Some(file)) = (controller.builtin_provider(), &word_file) {
+        if let Err(err) = file.save(model) {
+            warn!(error = %err, "Failed to flush Tier-1.5 word memory on shutdown");
+        }
     }
     tray.shutdown();
     if let Some(exe) = restart {

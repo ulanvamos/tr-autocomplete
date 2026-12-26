@@ -1,0 +1,40 @@
+# Fixed Synthetic Personal Evaluation Dataset (DO NOT MODIFY AFTER CREATION)
+# Format: <phase:learn|eval>\t<session:1..4>\t<domain:chat|email|tech>\t<sentence>
+learn	1	tech	Sabah toplantısında Nihan ile PoyrazAPI geçişini konuştuk
+learn	1	tech	VadiDB tarafında yavaş sorguları inceledim
+learn	1	tech	YelkenUI ekranındaki tabloyu güncelledim
+learn	1	email	Haftalık raporu Serdar'a ilettim
+learn	1	chat	Akşam Kaan ile kahve içmeye çıkacağız
+learn	1	tech	PoyrazAPI servisini yeniden başlatmamız gerekiyor
+learn	2	tech	Bugün PoyrazAPI tarafındaki hata kayıtlarını temizledim
+learn	2	tech	VadiDB yedekleme betiğini kontrol ettim
+learn	2	email	Aylık sunumu Nihan'a ilettim
+learn	2	chat	Yarın sabah Ekin ile toplantıya gireceğim
+learn	2	tech	YelkenUI tasarımında küçük düzeltmeler yaptım
+learn	2	email	Proje özetini Serdar'a ilettim
+learn	3	tech	Öğleden sonra PoyrazAPI testlerini koşturdum
+learn	3	tech	VadiDB sunucusunu yeni sürüme yükselttim
+learn	3	tech	YelkenUI deposundaki değişiklikleri birleştirdim
+learn	3	email	Bütçe tablosunu Nihan'a ilettim
+learn	3	chat	Birazdan Kaan ile öğle yemeğine ineceğiz
+learn	3	chat	Akşam Ekin ile proje planını konuşacağız
+eval	4	tech	Yarın sabah PoyrazAPI performans testlerini çalıştıracağım
+eval	4	tech	Akşam VadiDB kümesindeki bağlantıları kontrol ettim
+eval	4	tech	Bugün YelkenUI tarafında yeni filtre ekledim
+eval	4	email	Güncel listeyi Kaan'a ilettim
+eval	4	email	Son taslağı Ekin'e ilettim
+eval	4	chat	Öğleden sonra Nihan ile tasarım detaylarını konuşacağız
+eval	4	chat	Yarın Serdar ile teknik görüşme yapacağız
+eval	4	tech	Yeni sürümde PoyrazAPI önbellek süresini artırdım
+eval	4	tech	Sabah VadiDB tarafında yeni indeks oluşturdum
+eval	4	tech	Ekip olarak YelkenUI testlerini tamamladık
+eval	4	email	Müşteri notlarını Serdar'a ilettim
+eval	4	email	Toplantı tutanağını Nihan'a ilettim
+eval	4	chat	Birazdan Ekin ile kısa bir arama yapacağız
+eval	4	chat	Akşam Kaan ile yeni özellikleri değerlendireceğiz
+eval	4	tech	Hata ayıklarken PoyrazAPI günlüklerini inceledim
+eval	4	tech	Gece VadiDB replikasyon durumunu izledim
+eval	4	chat	Bugün hava gerçekten çok güzel görünüyor
+eval	4	email	Yardımlarınız için çok teşekkür ederim
+eval	4	tech	Sunucu tarafında bellek kullanımı oldukça dengeli görünüyor
+eval	4	chat	Yarın sabah erkenden yola çıkacağım

@@ -324,6 +324,11 @@ pub fn normalize_apostrophes_cow(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// The one spelling a word is kept under: no apostrophes around it, `'` inside. Letter case stays.
+pub fn plain_word_cow(word: &str) -> Cow<'_, str> {
+    normalize_apostrophes_cow(word.trim_matches(|c: char| is_apostrophe(c) || c.is_whitespace()))
+}
+
 /// Tokenizes Turkish text while preserving word-internal apostrophes between alphanumeric
 /// characters (e.g. `istanbul'da`, `docker'ı`, `2026'da`).
 ///

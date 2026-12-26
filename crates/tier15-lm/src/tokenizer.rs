@@ -454,7 +454,7 @@ pub fn pretokenize_llama3(text: &str) -> Vec<&str> {
 }
 
 /// Standard GPT-2 `bytes_to_unicode()` bijection mapping every byte `0..=255` to a printable char.
-fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
+pub(crate) fn build_gpt2_byte_tables() -> ([char; 256], HashMap<char, u8>) {
     let mut bs: Vec<u32> = Vec::with_capacity(256);
     bs.extend(33u32..=126);
     bs.extend(161u32..=172);

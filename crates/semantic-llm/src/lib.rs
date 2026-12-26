@@ -28,6 +28,9 @@ pub use client::{
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
 pub use builtin::{BuiltinProvider, BUILTIN_RULES};
+pub use tier15_lm::{MemoryConfig, WordMemorySnapshot, WordMemorySummaryItem};
+#[doc(hidden)]
+pub use tier15_lm::test_support;
 pub use gguf::space_style;
 pub use embedding::{
     cosine_similarity, delete_vector_cache, l2_normalize, parse_embedding_response,
@@ -158,20 +161,37 @@ impl SemanticBackend {
 
     /// Filters the cached slot shortlist by `state.current_word()` with zero extra LLM/API calls.
     pub fn suggest_from_cached_shortlist(&self, state: &InputState) -> Option<Suggestion> {
+        self.suggest_from_cached_shortlist_for_app(state, AppCategory::General)
+    }
+
+    pub fn suggest_from_cached_shortlist_for_app(
+        &self,
+        state: &InputState,
+        app: AppCategory,
+    ) -> Option<Suggestion> {
         match self {
             Self::Kumru(k) => k.suggest_from_cached_shortlist(state),
             Self::Cloud(g) => g.suggest_from_cached_shortlist(state),
-            Self::Builtin(b) => b.suggest_from_cached_shortlist(state),
+            Self::Builtin(b) => b.suggest_from_cached_shortlist_for_app(state, app),
         }
     }
 
     /// What the local model expects at the word `state` is in, and the rules to judge it by.
     #[must_use]
     pub fn local_answer(&self, state: &InputState) -> Option<(LocalAnswer, SemanticRules)> {
+        self.local_answer_for_app(state, AppCategory::General)
+    }
+
+    #[must_use]
+    pub fn local_answer_for_app(
+        &self,
+        state: &InputState,
+        app: AppCategory,
+    ) -> Option<(LocalAnswer, SemanticRules)> {
         match self {
             Self::Kumru(k) => k.answer_for(state),
             Self::Cloud(_) => None,
-            Self::Builtin(b) => b.answer_for(state),
+            Self::Builtin(b) => b.answer_for_app(state, app),
         }
     }
 
@@ -193,7 +213,9 @@ impl SemanticBackend {
         match self {
             Self::Kumru(k) => k.request_prediction(state),
             Self::Cloud(g) => g.request_prediction_for_app(state, app),
-            Self::Builtin(b) => b.request_prediction(state),
+            Self::Builtin(b) => {
+                b.request_prediction_for_app(state, app.unwrap_or(AppCategory::General))
+            }
         }
     }
 

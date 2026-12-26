@@ -198,9 +198,17 @@
     .note p { font-size: 17px; white-space: pre-wrap; overflow-wrap: anywhere; }
     .note b { font: 600 19px/1.35 var(--display); }
     .note small { display: block; margin-top: 2px; color: var(--soft); font-size: 14px; }
-    .words { display: flex; flex-wrap: wrap; gap: 3px 18px; padding: 8px 0 18px; font-size: 18px; }
+    .words { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 8px 0 18px; font-size: 18px; }
     .words small { color: var(--soft); font-size: 13px; margin-left: 4px; }
+    .word-chip { display: inline-flex; align-items: center; gap: 4px; }
+    .word-chip .chip-act { border: 0; background: transparent; color: var(--soft); cursor: pointer; font: 600 14px/1 var(--ui); padding: 2px 4px; border-radius: 6px; opacity: 0.45; transition: opacity 0.12s, color 0.12s; }
+    .word-chip:hover .chip-act, .word-chip .chip-act:focus-visible { opacity: 1; }
+    .word-chip .chip-act.del:hover { color: var(--danger, #d94646); }
+    .word-chip .chip-act.pin:hover { color: var(--ink); }
+    .word-add { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; width: 100%; margin: 10px 0 6px; }
+    .word-add .field { flex: 1 1 200px; font-size: 15px; padding: 8px 12px; }
     #notes-list h3 { margin-top: 14px; font: 600 19px/1.35 var(--display); }
+    #notes-list p.mem-hint { margin-top: 4px; color: var(--soft); font-size: 14px; }
 
     /* ---------- Shortcuts ---------- */
     #tab-snippets { grid-template-columns: minmax(0, 1fr) minmax(0, 1.08fr); gap: 64px; }
@@ -459,12 +467,16 @@
         <div class="pick" id="mem-tabs" role="group" aria-label="Kayıtlı bilgiler">
           <button data-mem="notes" class="active">Notların <span id="notes-count">0</span></button>
           <button data-mem="auto">Hatırlanan cümleler <span id="auto-count">0</span></button>
-          <button data-mem="words">Öğrenilen kelimeler</button>
+          <button data-mem="words">Öğrenilen kelimeler <span id="words-count">0</span></button>
         </div>
         <div class="finder">
           <input id="note-search" class="field" type="search" placeholder="Ara" aria-label="Kayıtlarda ara" />
           <button id="btn-clear-auto" class="btn-danger-quiet" style="display:none;">Hepsini unut</button>
         </div>
+        <form id="word-add-form" class="word-add" style="display:none;">
+          <input id="word-add-input" class="field" maxlength="40" autocomplete="off" spellcheck="false" placeholder="Özel kelime ya da isim ekle" aria-label="Özel kelime ekle" />
+          <button type="submit" class="btn-secondary sm">Ekle</button>
+        </form>
         <div id="notes-list" class="scroll-pane"></div>
       </div>
     </section>
@@ -687,12 +699,12 @@
         <div>
           <h3>1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</h3>
           Yerel modlarda (hafif motor, yerel yapay zekâ ve hafıza modeli) TR Flow %100 cihaz içi çalışır; geliştiriciye veya üçüncü taraf sunuculara hiçbir metin, tuş vuruşu, not, analitik veya telemetri gönderilmez.
-          Yazma stiliniz, notlarınız ve otomatik yakalanan cümleleriniz (en fazla 500) yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır; kullanım istatistikleri yalnızca sayı içerir;
+          Yazma stiliniz, öğrenilen kelimeleriniz, notlarınız, metin kısayollarınız, otomatik yakalanan cümleleriniz (en fazla 500), bunların vektörleri ve varsa API anahtarlarınız yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır; kullanım istatistikleri yalnızca sayı içerir;
           parola alanlarında ve IDE/terminallerde yazılanlar kaydedilmez. TCKN, TR IBAN, kart ve OTP otomatik bir süzgeçle ayıklanır; süzgeç her parolayı ve kısa kodu tanıyamaz. Yalnızca kendi API anahtarınızla bir yapay zekâ servisini (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığınız adres) özellikle seçerseniz tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
         </div>
         <div>
           <h3>2. Ağ Bağlantıları</h3>
-          Uygulama çevrimdışı çalışır. Ağ erişimi yalnızca (a) model indirirken Hugging Face'e, (b) yerel AI motoru (llama.cpp) kurulurken GitHub'a, (c) açılışta model listesi ve yeni sürüm kontrolü için GitHub'a ve (d) kendi API anahtarınızı eklerseniz seçtiğiniz servise yapılır.
+          Uygulama çevrimdışı çalışır. Ağ erişimi yalnızca (a) model indirirken Hugging Face'e, (b) yerel AI motoru (llama.cpp) kurulurken GitHub'a, (c) açılışta model listesi ve yeni sürüm kontrolü için GitHub'a, (d) siz güncellemeyi başlattığınızda yeni sürümü indirmek için GitHub'a (indirilen dosya SHA-256 ile doğrulanır) ve (e) kendi API anahtarınızı eklerseniz seçtiğiniz servise yapılır.
         </div>
         <div>
           <h3>3. Kullanım Koşulları ve Sorumluluk Reddi</h3>
@@ -2735,27 +2747,87 @@
       return el;
     }
 
-    function wordBlock(title, items, query) {
+    function wordBlock(title, items, query, opts) {
+      opts = opts || {};
       const found = items.filter((w) => fold(w.text).includes(query));
       if (!found.length) return [];
       const head = document.createElement("h3");
       head.textContent = title + " (" + found.length.toLocaleString("tr-TR") + ")";
+      const nodes = [head];
+      if (opts.hint) {
+        const hint = document.createElement("p");
+        hint.className = "mem-hint";
+        hint.textContent = opts.hint;
+        nodes.push(hint);
+      }
       const box = document.createElement("div");
       box.className = "words";
       for (const w of found.slice(0, WORDS_SHOWN)) {
         const el = document.createElement("span");
-        el.textContent = w.text;
+        el.className = "word-chip";
+        const label = document.createElement("span");
+        label.textContent = w.text;
+        el.appendChild(label);
+
         const count = document.createElement("small");
-        count.textContent = w.count;
-        el.title = w.count + " kez yazdın";
+        if (opts.session) {
+          count.textContent = (w.sessions_seen || 1) + "/" + (w.sessions_required || 3);
+          el.title = w.count + " kez yazdın · " + count.textContent + " oturumda görüldü";
+        } else {
+          count.textContent = w.pinned ? "eklendi" : String(w.count);
+          el.title = w.pinned ? "Elle eklendi" : (w.count + " kez yazdın");
+        }
         el.appendChild(count);
+
+        if (opts.session && learned && learned.tier15Active && !learned.problem) {
+          const pinBtn = document.createElement("button");
+          pinBtn.type = "button";
+          pinBtn.className = "chip-act pin";
+          pinBtn.textContent = "+";
+          pinBtn.title = "Kalıcı yap";
+          pinBtn.setAttribute("aria-label", w.text + " kelimesini kalıcı yap");
+          pinBtn.addEventListener("click", () => pinLearnedWord(w.text));
+          el.appendChild(pinBtn);
+        }
+        if (opts.forgettable) {
+          const delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "chip-act del";
+          delBtn.textContent = "×";
+          delBtn.title = "Bu kelimeyi unut";
+          delBtn.setAttribute("aria-label", w.text + " kelimesini unut");
+          delBtn.addEventListener("click", () => forgetLearnedWord(w.text));
+          el.appendChild(delBtn);
+        }
         box.appendChild(el);
       }
-      const nodes = [head, box];
+      nodes.push(box);
       if (found.length > WORDS_SHOWN) {
         nodes.push(emptyState("En sık kullandığın " + WORDS_SHOWN + " tanesi görünüyor. Diğerleri için ara."));
       }
       return nodes;
+    }
+
+    async function pinLearnedWord(word) {
+      const clean = (word || "").trim();
+      if (!clean) return;
+      try {
+        await postJson("/api/memory/words", { word: clean });
+        toast("“" + clean + "” kelime hafızasına eklendi");
+        await refreshLearned();
+      } catch (err) {
+        toast("Kelime eklenemedi: " + errorText(err));
+      }
+    }
+
+    async function forgetLearnedWord(word) {
+      try {
+        await postJson("/api/memory/words/forget", { word });
+        toast("“" + word + "” unutuldu");
+        await refreshLearned();
+      } catch (err) {
+        toast("Kelime silinemedi: " + errorText(err));
+      }
     }
 
     function renderMemory() {
@@ -2763,8 +2835,13 @@
       const auto = allNotes.filter((n) => n.auto_captured);
       setTextIfChanged(document.getElementById("notes-count"), String(manual.length));
       setTextIfChanged(document.getElementById("auto-count"), String(auto.length));
+      if (learned) {
+        const totalWords = (learned.words ? learned.words.length : 0) + (learned.session ? learned.session.length : 0);
+        setTextIfChanged(document.getElementById("words-count"), String(totalWords));
+      }
       document.querySelectorAll("#mem-tabs button").forEach((b) => setPressed(b, b.dataset.mem === memoryTab));
       setDisplayIfChanged(document.getElementById("btn-clear-auto"), memoryTab === "auto" && auto.length ? "inline-flex" : "none");
+      setDisplayIfChanged(document.getElementById("word-add-form"), memoryTab === "words" && (!learned || (learned.tier15Active && !learned.problem)) ? "flex" : "none");
 
       const list = document.getElementById("notes-list");
       const query = fold(document.getElementById("note-search").value.trim());
@@ -2774,13 +2851,19 @@
           return;
         }
         const nodes = [
-          ...wordBlock("Kelimeler", learned.words, query),
-          ...wordBlock("Birlikte kullandıkların", learned.phrases, query)
+          ...wordBlock("Kalıcı kelimeler", learned.words, query, { forgettable: true }),
+          ...wordBlock("Bu oturumda yazdıkların", learned.session, query, {
+            session: true,
+            forgettable: true,
+            hint: "Üç ayrı oturumda geçince kalıcı olur; şimdilik yalnızca bu oturumda tutulur."
+          }),
+          ...wordBlock("Birlikte kullandıkların", learned.phrases, query, {})
         ];
         if (nodes.length && !query) nodes.push(emptyState("Hepsini unutturmak için Gizlilik bölümündeki “Yazma stilimi unut” düğmesini kullan."));
+        if (learned.problem) nodes.unshift(emptyState(learned.problem));
         list.replaceChildren(...(nodes.length ? nodes : [emptyState(query
           ? "Böyle bir kelime öğrenilmemiş."
-          : "Henüz öğrenilen kelime yok. Bir kelime üç ayrı oturumda geçince öğrenilir.")]));
+          : "Henüz öğrenilen kelime yok. Sık yazdığın kelimeler üç ayrı oturumda geçince kalıcı olur, ya da yukarıdan hemen ekleyebilirsin.")]));
         return;
       }
       const source = memoryTab === "auto" ? auto : manual;
@@ -2799,24 +2882,58 @@
       } catch (_) {}
     }
 
-    /** The style profile keeps counts per kind of app; the user sees one list. */
+    /** Combines Tier-1.5 personal word memory with style profile n-grams for the Hafıza tab. */
     async function refreshLearned() {
       try {
-        const r = await fetch("/api/data/export", { headers: { "X-TRFlow-Token": SESSION_TOKEN }, cache: "no-store" });
+        const r = await fetch("/api/memory/words", { headers: { "X-TRFlow-Token": SESSION_TOKEN }, cache: "no-store" });
         if (!r.ok) throw new Error(await r.text());
-        const profile = (await r.json()).stil_profili || {};
-        const merge = (rows, text) => {
+        const data = await r.json();
+        const profile = data.style || {};
+        const tier15 = data.tier15 || {};
+
+        const mergedWords = new Map();
+        for (const row of tier15.promoted || []) {
+          mergedWords.set(row.lower, {
+            text: row.word,
+            count: row.count || 0,
+            pinned: !!row.pinned
+          });
+        }
+        for (const row of profile.unigrams || []) {
+          const key = fold(row.word);
+          const cur = mergedWords.get(key);
+          if (cur) {
+            cur.count = Math.max(cur.count, row.count || 0);
+          } else {
+            mergedWords.set(key, { text: row.word, count: row.count || 0, pinned: false });
+          }
+        }
+        const words = Array.from(mergedWords.values()).sort((a, b) =>
+          (b.pinned - a.pinned) || (b.count - a.count) || a.text.localeCompare(b.text, "tr")
+        );
+
+        const session = (tier15.session || []).map((row) => ({
+          text: row.word,
+          count: row.count || 0,
+          sessions_seen: row.sessions_seen || 1,
+          sessions_required: row.sessions_required || 3
+        }));
+
+        const mergePhrases = (rows, text) => {
           const total = new Map();
           for (const row of rows || []) total.set(text(row), (total.get(text(row)) || 0) + row.count);
           return Array.from(total, ([t, count]) => ({ text: t, count })).sort((a, b) => b.count - a.count || a.text.localeCompare(b.text, "tr"));
         };
         learned = {
-          words: merge(profile.unigrams, (x) => x.word),
-          phrases: merge([...(profile.bigrams || []), ...(profile.trigrams || [])],
+          tier15Active: !!data.tier15_active,
+          problem: data.problem || "",
+          words,
+          session,
+          phrases: mergePhrases([...(profile.bigrams || []), ...(profile.trigrams || [])],
             (x) => [x.prev2, x.prev1 || x.prev, x.word].filter(Boolean).join(" "))
         };
       } catch (err) {
-        learned = { words: [], phrases: [] };
+        learned = { tier15Active: false, words: [], session: [], phrases: [] };
         toast("Öğrenilen kelimeler okunamadı: " + errorText(err));
       }
       renderMemory();
@@ -2990,6 +3107,16 @@
 
     document.getElementById("note-search").addEventListener("input", renderMemory);
 
+    document.getElementById("word-add-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const wInput = document.getElementById("word-add-input");
+      const word = wInput.value.trim();
+      if (!word) { wInput.focus(); return; }
+      await pinLearnedWord(word);
+      wInput.value = "";
+      wInput.focus();
+    });
+
     document.getElementById("btn-export").addEventListener("click", async () => {
       const r = await fetch("/api/data/export", { headers: { "X-TRFlow-Token": SESSION_TOKEN } });
       if (!r.ok) {
@@ -3009,8 +3136,14 @@
 
     document.getElementById("btn-reset").addEventListener("click", async () => {
       if (!confirm("Öğrenilen yazma stilin silinsin mi? Bu işlem geri alınamaz.")) return;
-      await postJson("/api/profile/reset", {});
-      toast("Yazma stili sıfırlandı");
+      try {
+        await postJson("/api/profile/reset", {});
+        toast("Yazma stili sıfırlandı");
+      } catch (err) {
+        toast("Yazma stili tam silinemedi: " + errorText(err));
+      }
+      learned = null;
+      refreshMemory();
       setTimeout(refreshState, 80);
     });
 

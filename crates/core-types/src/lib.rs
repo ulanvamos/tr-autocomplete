@@ -16,7 +16,7 @@ pub use input_state::{words_of, InputState};
 pub use sentence::{finished_sentence, is_sentence_mark, last_sentence_start};
 pub use tr_unicode::{
     ascii_fold_tr, ascii_folded_starts_with, fold_tr_char, is_apostrophe, normalize_apostrophes,
-    normalize_apostrophes_cow, preserve_turkish_case, repair_mojibake, tokenize_turkish,
+    normalize_apostrophes_cow, plain_word_cow, preserve_turkish_case, repair_mojibake, tokenize_turkish,
     tokenize_turkish_lower, tr_to_lowercase, tr_to_lowercase_cow, tr_to_uppercase, MOJIBAKE_MAP,
 };
 pub use traits::{
