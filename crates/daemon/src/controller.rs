@@ -3505,4 +3505,27 @@ mod tests {
         let learned: Vec<_> = ctrl.style().recorded_words.iter().map(|w| w.2.as_str()).collect();
         assert_eq!(learned, ["dün", "geldim", "yarın", "evet", "hayır"]);
     }
+
+    #[test]
+    fn a_password_typed_behind_unread_text_is_not_learned() {
+        let click = EditAction::NavigationOrMouseDesync { timestamp_ms: 10 };
+        let learned = |ctrl: &TestController| -> Vec<String> {
+            ctrl.style().recorded_words.iter().map(|w| w.2.clone()).collect()
+        };
+        // "şifrem" stands in the box and is not seen; the click is right behind it.
+        let mut ctrl = make_controller();
+        ctrl.handle_action(click.clone()).unwrap();
+        finished_while_typing(&mut ctrl, " zumrut2026 oldu bugün ");
+        assert_eq!(learned(&ctrl), ["oldu", "bugün"]);
+
+        // A long text that no longer fits the buffer, and an empty box, lose nothing.
+        let mut ctrl = make_controller();
+        let long = "dün akşam eve geldim ".repeat(60);
+        finished_while_typing(&mut ctrl, &long);
+        assert_eq!(learned(&ctrl).len(), 240);
+        assert!(ctrl.style().recorded_words[3..].iter().all(|(_, prev, _)| prev.len() == 3));
+        ctrl.handle_action(EditAction::FocusChanged { hwnd: 1001, timestamp_ms: 20 }).unwrap();
+        finished_while_typing(&mut ctrl, "win32 ");
+        assert_eq!(learned(&ctrl).len(), 241);
+    }
 }

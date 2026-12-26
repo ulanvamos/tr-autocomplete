@@ -43,19 +43,26 @@ pub fn learnable_words(text: &str) -> Vec<LearnableWord> {
 
 /// The words in front of the stretch `text` ends with; that one may still be unfinished. `None`
 /// if it is already sensitive. Words behind something sensitive do not reach across it.
+///
+/// A space at the front of `text` stands for something that was not read, such as after a click
+/// into the middle. The word behind it is left out, for it may be the password after "şifrem:".
 #[must_use]
 pub fn context_of_chunk(text: &str) -> Option<Vec<String>> {
     let chunk = last_chunk(text);
-    let before = text[..text.len() - chunk.len()].split_whitespace().rev();
-    let mut earlier: Vec<&str> = before.take(CONTEXT_CHUNKS).collect();
+    let mut before = text[..text.len() - chunk.len()].split_whitespace().rev();
+    let mut earlier: Vec<&str> = before.by_ref().take(CONTEXT_CHUNKS).collect();
     earlier.reverse();
+    let behind_unread = text.starts_with(char::is_whitespace) && before.next().is_none();
+    if behind_unread && earlier.is_empty() {
+        return None;
+    }
     // In reading order, because a password may be known only by the word in front of it.
     let mut context: Vec<String> = Vec::new();
     // The last word for a password and how many words came after it. Kept apart from the context,
     // which starts over at a rejected word: in "şifrem GitHub için …" the password is yet to come.
-    let mut named: Option<(&str, usize)> = None;
-    for part in earlier {
-        let rejected = is_sensitive_behind(named, &context, part);
+    let mut named: Option<(&str, usize)> = behind_unread.then_some(("şifre", 0));
+    for (i, part) in earlier.into_iter().enumerate() {
+        let rejected = (behind_unread && i == 0) || is_sensitive_behind(named, &context, part);
         let words = words_of(part);
         named = match word_for_password(part) {
             Some(word) => Some((word, 0)),
@@ -166,5 +173,21 @@ mod tests {
         );
         assert_eq!(learned("NETFLIX şifresi değişti"), pairs(&[("NETFLIX şifresi", "değişti")]));
         assert_eq!(learned("ŞİFREMİ UNUTTUM YARDIM"), pairs(&[("ŞİFREMİ UNUTTUM", "YARDIM")]));
+    }
+
+    #[test]
+    fn behind_unread_text_the_first_word_is_neither_learned_nor_context() {
+        // A space at the front says that something stands there, maybe "şifrem:".
+        for text in [" zumrut2026", " zumrutkale", " benim zumrut2026", " benim yeni zumrut2026"] {
+            assert_eq!(learned(text), [], "{text}");
+        }
+        assert_eq!(learned(" zumrutkale oldu"), pairs(&[("", "oldu")]));
+        assert_eq!(learned(" zumrut2026 oldu bugün"), pairs(&[("oldu", "bugün")]));
+        assert_eq!(context_of_chunk(" zumrutkale ol"), Some(vec![]));
+        assert_eq!(context_of_chunk(" zumrut"), None);
+        // Everyday words go on right after it, and names with digits three words later.
+        assert_eq!(learned(" dün akşam eve win32"), pairs(&[("akşam eve", "win32")]));
+        // An empty box has no space at the front; nothing is missing there.
+        assert_eq!(learned("win32"), pairs(&[("", "win32")]));
     }
 }
