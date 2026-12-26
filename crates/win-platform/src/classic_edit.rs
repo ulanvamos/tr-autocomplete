@@ -3,7 +3,7 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
-    EM_GETLINE, EM_GETPASSWORDCHAR, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX,
+    EM_GETLINE, EM_GETPASSWORDCHAR, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX, EM_LINELENGTH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindowLongW, SendMessageTimeoutW, ES_PASSWORD, GWL_STYLE, SMTO_ABORTIFHUNG,
@@ -45,8 +45,15 @@ pub(crate) fn read_around_caret(window: HWND, chars: usize) -> Option<(String, S
     let mut before = text.get(..caret.checked_sub(line_start)?)?.to_vec();
     if before.len() < chars && line > 0 {
         // The line above, and its break unless the text is only wrapped there.
-        let mut above = read_line(window, line - 1)?;
-        if ask(window, EM_LINEINDEX, line - 1, 0)? + above.len() < line_start {
+        let above_start = ask(window, EM_LINEINDEX, line - 1, 0)?;
+        let mut above = match read_line(window, line - 1) {
+            Some(above) => above,
+            // Too long to be read, but it ends there. What it ends with does not matter then.
+            None if (LINE_CHARS..line_start.saturating_sub(above_start))
+                .contains(&ask(window, EM_LINELENGTH, above_start, 0)?) => Vec::new(),
+            None => return None,
+        };
+        if above_start + above.len() < line_start {
             above.push(u16::from(b'\n'));
         }
         above.append(&mut before);
@@ -102,7 +109,7 @@ mod tests {
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
     use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETPASSWORDCHAR, EM_SETSEL};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SendMessageW, SetWindowLongW, ES_MULTILINE,
+        CreateWindowExW, DestroyWindow, SendMessageW, SetWindowLongW, ES_AUTOHSCROLL, ES_MULTILINE,
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETTEXT, WS_POPUP,
     };
 
@@ -130,6 +137,11 @@ mod tests {
                 SendMessageW(new.0, WM_SETTEXT, WPARAM(0), LPARAM(text.as_ptr() as isize));
             }
             new
+        }
+
+        fn line_start(&self, line: usize) -> usize {
+            // SAFETY: Asks a window of this thread for a number.
+            unsafe { SendMessageW(self.0, EM_LINEINDEX, WPARAM(line), LPARAM(0)) }.0 as usize
         }
 
         fn around(&self, start: usize, end: usize, chars: usize) -> Option<(String, String)> {
@@ -174,6 +186,23 @@ mod tests {
             let (before, _) = wrapped.around(caret, caret, 3).unwrap();
             assert_eq!(before.len(), caret.min(3), "{caret}");
         }
+    }
+
+    #[test]
+    fn a_line_too_long_to_read_ends_in_front_of_the_next_one() {
+        // SAFETY: Loads the system's rich text box, which registers its class.
+        unsafe { LoadLibraryW(w!("msftedit.dll")) }.unwrap();
+        // `EDIT` wraps every 1024 characters, whatever its style.
+        let long = "m".repeat(LINE_CHARS + 100);
+        let style = ES_MULTILINE | ES_AUTOHSCROLL;
+        let text = TextBox::new(w!("RICHEDIT50W"), style, 600, &format!("{long}\r\nme ya"));
+        let next = text.line_start(1);
+        assert!(next > LINE_CHARS, "wrapped at {next}");
+        // The break is there: without it the word would look like the first one in the box.
+        assert_eq!(text.around(next + 2, next + 2, 3), pair("\nme", " "));
+        assert_eq!(text.around(next, next, 3), pair("\n", "m"));
+        assert_eq!(text.around(next + 5, next + 5, 3), pair(" ya", ""));
+        assert_eq!(text.around(50, 50, 3), None, "the long line itself is not read");
     }
 
     #[test]
