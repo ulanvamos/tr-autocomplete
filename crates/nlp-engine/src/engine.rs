@@ -1125,8 +1125,12 @@ impl TurkishNlpEngine {
                 }
                 if ascii_match {
                     let wlen = word.chars().count();
-                    if wlen < prefix_char_count + required_append_gain && wlen != prefix_char_count
-                    {
+                    let min_len = if backspaces > 0 {
+                        prefix_char_count
+                    } else {
+                        prefix_char_count + required_append_gain
+                    };
+                    if wlen < min_len {
                         min_gain_filtered = true;
                         continue;
                     }
@@ -1377,6 +1381,7 @@ impl TurkishNlpEngine {
 
         // 4. Contextual Deasciifier (both exact-length restoration and ASCII-prefix completion
         // evaluated on the same unified Kneser-Ney probability scale), reusing `&ctx`!
+        let mut exact_deasc_pair_conf: f32 = 0.0;
         if deasciify_enabled && !ends_with_apostrophe {
             let deasciify_ranked = rank_deasciify_candidates_with_context(
                 &self.reader,
@@ -1430,6 +1435,7 @@ impl TurkishNlpEngine {
                                     exact_prefix_mass *= 0.15;
                                 }
 
+                                exact_deasc_pair_conf = top.confidence;
                                 upsert_mid_word(
                                     &mut pool,
                                     top.word.clone(),
@@ -1454,13 +1460,16 @@ impl TurkishNlpEngine {
             }
 
             // Always probe `tr_ascii.fst` by prefix using O(|prefix|) range seek when the user
-            // typed >= 3 pure-ASCII characters, using the FST value directly (zero extra lookups!).
+            // typed >= 3 pure-ASCII characters. Scan up to 64 entries and retain the top 16 by
+            // O(1) Kneser-Ney unigram probability (zero extra FST lookups!) so common stems
+            // (`çalışma`, `çalışmak`, `çalışıyor`) are not hidden behind alphabetical entries.
             if is_pure_ascii && prefix_char_count >= 3 {
                 let prefix_bytes = ascii_key.as_bytes();
                 let mut stream = self.reader.ascii_fst().range().ge(prefix_bytes).into_stream();
                 let mut scanned = 0usize;
+                let mut top_ascii: Vec<(f32, u32)> = Vec::with_capacity(16);
                 while let Some((key_bytes, raw_ref)) = stream.next() {
-                    if !key_bytes.starts_with(prefix_bytes) || scanned >= 24 {
+                    if !key_bytes.starts_with(prefix_bytes) || scanned >= 64 {
                         break;
                     }
                     if let Ok(matched_ascii) = std::str::from_utf8(key_bytes) {
@@ -1468,59 +1477,69 @@ impl TurkishNlpEngine {
                         if matched_ascii == ascii_key {
                             continue;
                         }
-                        if matched_ascii.len() < prefix_char_count + required_append_gain {
+                        if matched_ascii.len() < prefix_char_count + 1 {
                             min_gain_filtered = true;
                             continue;
                         }
                         for entry in self.reader.deasciify_raw_from_ref(raw_ref).iter().take(2) {
-                            let Some(cand_word) = self.reader.word(entry.word_id) else {
-                                continue;
-                            };
-                            if pool.contains_key(cand_word)
-                                || !preserves_explicit_turkish_diacritics(&lower_prefix, cand_word)
+                            let rank_score = self.reader.unigram_kn_prob(entry.word_id);
+                            if top_ascii.len() < 16 {
+                                top_ascii.push((rank_score, entry.word_id));
+                            } else if let Some((min_i, &(min_s, _))) = top_ascii
+                                .iter()
+                                .enumerate()
+                                .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0))
                             {
-                                continue;
-                            }
-                            if let Some(meta) = self.reader.lookup_lexicon(cand_word) {
-                                let cased = preserve_turkish_case_apostrophe_aware(
-                                    &typed_norm,
-                                    cand_word,
-                                );
-                                let (backspaces, replacement) =
-                                    minimal_diff_slices(typed_raw, &cased);
-                                if backspaces == 0
-                                    && replacement.chars().count() < required_append_gain
-                                {
-                                    continue;
+                                if rank_score > min_s {
+                                    top_ascii[min_i] = (rank_score, entry.word_id);
                                 }
-                                let (score, _, matched_order) = self.score_lexicon_candidate_kn(
-                                    cand_word,
-                                    meta,
-                                    &ctx,
-                                    has_context,
-                                    unigram_backoff,
-                                    app,
-                                    &prev_lower,
-                                    cache_ref,
-                                    prev_bi_map,
-                                    style,
-                                );
-                                let discounted = score * 0.94;
-                                upsert_mid_word(
-                                    &mut pool,
-                                    cand_word.to_owned(),
-                                    ScoredMidWordCandidate {
-                                        word_id: Some(meta.word_id),
-                                        cased_target: cased,
-                                        score: discounted,
-                                        confidence: 0.0,
-                                        matched_order,
-                                        source: SuggestionSource::Deasciifier,
-                                        is_tech_synthetic: meta.is_tech_synthetic(),
-                                    },
-                                );
                             }
                         }
+                    }
+                }
+                top_ascii.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+                for (_, word_id) in top_ascii {
+                    let Some(cand_word) = self.reader.word(word_id) else {
+                        continue;
+                    };
+                    if pool.contains_key(cand_word)
+                        || !preserves_explicit_turkish_diacritics(&lower_prefix, cand_word)
+                    {
+                        continue;
+                    }
+                    if let Some(meta) = self.reader.lookup_lexicon(cand_word) {
+                        let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, cand_word);
+                        let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
+                        if backspaces == 0 && replacement.chars().count() < required_append_gain {
+                            min_gain_filtered = true;
+                            continue;
+                        }
+                        let (score, _, matched_order) = self.score_lexicon_candidate_kn(
+                            cand_word,
+                            meta,
+                            &ctx,
+                            has_context,
+                            unigram_backoff,
+                            app,
+                            &prev_lower,
+                            cache_ref,
+                            prev_bi_map,
+                            style,
+                        );
+                        let discounted = score * 0.94;
+                        upsert_mid_word(
+                            &mut pool,
+                            cand_word.to_owned(),
+                            ScoredMidWordCandidate {
+                                word_id: Some(meta.word_id),
+                                cased_target: cased,
+                                score: discounted,
+                                confidence: 0.0,
+                                matched_order,
+                                source: SuggestionSource::Deasciifier,
+                                is_tech_synthetic: meta.is_tech_synthetic(),
+                            },
+                        );
                     }
                 }
             }
@@ -1567,7 +1586,11 @@ impl TurkishNlpEngine {
                 })
                 .collect();
             for i in 0..items.len() {
-                if meta_info[i].3 {
+                // Never penalize apostrophe forms or exact-length deasciifier restorations
+                // (`değil`, `şimdi`, `öğrenci`, `düşün`, `söyle`) for having longer inflections.
+                let is_exact_len_deasc = items[i].1.source == SuggestionSource::Deasciifier
+                    && items[i].0.chars().count() == prefix_char_count;
+                if meta_info[i].3 || is_exact_len_deasc {
                     continue;
                 }
                 let word_len = items[i].0.len();
@@ -1714,6 +1737,14 @@ impl TurkishNlpEngine {
             let req = if exact_len_deasc {
                 if prefix_char_count <= 2 {
                     0.82
+                } else if exact_deasc_pair_conf >= 0.85 && prefix_char_count >= 6 {
+                    // Unambiguous non-ASCII Turkish word (`ogrenci` -> `öğrenci`, `tesekkur` ->
+                    // `teşekkür`) where pairwise deasciification certainty is >= 85%, whose
+                    // subtree share is diluted only by inflected suffixes (`öğrenciler*`).
+                    if c.matched_order >= 2 { 0.24 } else { 0.25 }
+                } else if exact_deasc_pair_conf >= 0.85 && prefix_char_count == 5 {
+                    // Unambiguous 5-char restorations (`degil` -> `değil`, `simdi` -> `şimdi`).
+                    if c.matched_order >= 2 { 0.28 } else { 0.30 }
                 } else if c.matched_order >= 2 {
                     self.config.tau_deasciify
                 } else {
