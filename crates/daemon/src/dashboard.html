@@ -448,7 +448,7 @@
             <span class="t">Yazdığım cümleleri de <span class="verb">hatırla<span class="neg"><span>ma</span></span></span></span>
             <input id="sw-auto-rag" type="checkbox" checked aria-label="Yazdığım cümleleri hatırla" /><span class="sw"></span>
           </label>
-          <p class="soft" style="font-size:15px;">Parola, kimlik ve kart bilgisi ayıklanır. En fazla 500 cümle, bu bilgisayarda şifreli.</p>
+          <p class="soft" style="font-size:15px;">Parola, kimlik ve kart bilgisinin çoğu ayıklanır, hepsi değil. En fazla 500 cümle, bu bilgisayarda şifreli.</p>
         </div>
       </div>
       <div class="col">
@@ -633,7 +633,7 @@
       <div class="col">
         <h1>Yazdıkların <span class="m">bu bilgisayarda</span> kalır.</h1>
         <p>TR Flow seni bu bilgisayarda tanır; tuş vuruşun, metnin ve kullanım bilgin dışarı gitmez. Kişisel verilerin şifrelidir, yalnızca senin Windows oturumunla açılır.</p>
-        <p>Parola alanlarında, kod editörlerinde ve terminalde kendini kapatır. Kimlik, IBAN, kart ve doğrulama kodu kaydetmez.</p>
+        <p>Parola alanlarında, kod editörlerinde ve terminalde kendini kapatır. Kimlik, IBAN, kart ve doğrulama kodlarının çoğunu ayıklar.</p>
         <p>Yalnızca kendi API anahtarını kullanırsan, tamamlanan cümle seçtiğin servise gönderilir.</p>
         <p><button id="btn-open-legal" class="btn-secondary sm">KVKK ve koşulların tamamı</button></p>
         <p class="small">TR Flow: PolyForm Noncommercial 1.0.0 (ticari olmayan kullanım), © 2026 Abdullah Kasım Özkan. Kumru: Apache-2.0. llama.cpp: MIT. Hafif motorun modeli FineWeb-2 (ODC-BY 1.0) ve OPUS-100 metinleriyle eğitildi. TRFlow-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong>: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir. <span id="app-version"></span></p>
@@ -684,7 +684,7 @@
           <h3>1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</h3>
           Yerel modlarda (hafif motor, yerel yapay zekâ ve hafıza modeli) TR Flow %100 cihaz içi çalışır; geliştiriciye veya üçüncü taraf sunuculara hiçbir metin, tuş vuruşu, not, analitik veya telemetri gönderilmez.
           Yazma stiliniz, notlarınız ve otomatik yakalanan cümleleriniz (en fazla 500) yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır; kullanım istatistikleri yalnızca sayı içerir;
-          parola alanları, IDE/terminaller, TCKN, TR IBAN, kart ve OTP otomatik olarak engellenir. Yalnızca kendi API anahtarınızla bir yapay zekâ servisini (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığınız adres) özellikle seçerseniz tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
+          parola alanlarında ve IDE/terminallerde yazılanlar kaydedilmez. TCKN, TR IBAN, kart ve OTP otomatik bir süzgeçle ayıklanır; süzgeç her parolayı ve kısa kodu tanıyamaz. Yalnızca kendi API anahtarınızla bir yapay zekâ servisini (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığınız adres) özellikle seçerseniz tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
         </div>
         <div>
           <h3>2. Ağ Bağlantıları</h3>
