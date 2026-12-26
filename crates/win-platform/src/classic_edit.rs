@@ -7,6 +7,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindowLongW, SendMessageTimeoutW, ES_PASSWORD, GWL_STYLE, SMTO_ABORTIFHUNG,
+    WM_GETTEXTLENGTH,
 };
 
 /// How long the program may take for one of the few answers.
@@ -31,11 +32,12 @@ pub(crate) fn read_around_caret(window: HWND, chars: usize) -> Option<(String, S
         return None;
     }
 
-    let selection = ask(window, EM_GETSEL, 0, 0)?;
-    // Also the answer for texts too long for it.
-    if selection == u32::MAX as usize {
+    // The answer has 16 bits for each end. Behind that `Edit` cuts the place off without a word and
+    // `RichEdit` returns -1.
+    if ask(window, WM_GETTEXTLENGTH, 0, 0)? >= 0xFFFF {
         return None;
     }
+    let selection = ask(window, EM_GETSEL, 0, 0)?;
     let (caret, end) = (selection & 0xFFFF, selection >> 16 & 0xFFFF);
     let line = ask(window, EM_LINEFROMCHAR, caret, 0)?;
     let line_start = ask(window, EM_LINEINDEX, line, 0)?;
@@ -98,10 +100,10 @@ mod tests {
     use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
-    use windows::Win32::UI::Controls::{EM_SETPASSWORDCHAR, EM_SETSEL};
+    use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETPASSWORDCHAR, EM_SETSEL};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, SendMessageW, SetWindowLongW, ES_MULTILINE,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WS_POPUP,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETTEXT, WS_POPUP,
     };
 
     /// A real text box nobody sees.
@@ -116,6 +118,18 @@ mod tests {
                 CreateWindowExW(WINDOW_EX_STYLE(0), class, &text, style, 0, 0, width, 200, None, None, None, None)
             }
             .unwrap())
+        }
+
+        /// For texts too long to create the box with.
+        fn filled(class: PCWSTR, text: &str) -> Self {
+            let new = Self::new(class, ES_MULTILINE, 600, "");
+            let text = HSTRING::from(text);
+            // SAFETY: Raises the limit and sets the text of a window of this thread; the text ends with 0.
+            unsafe {
+                SendMessageW(new.0, EM_SETLIMITTEXT, WPARAM(1_000_000), LPARAM(0));
+                SendMessageW(new.0, WM_SETTEXT, WPARAM(0), LPARAM(text.as_ptr() as isize));
+            }
+            new
         }
 
         fn around(&self, start: usize, end: usize, chars: usize) -> Option<(String, String)> {
@@ -159,6 +173,21 @@ mod tests {
         for caret in 1..200 {
             let (before, _) = wrapped.around(caret, caret, 3).unwrap();
             assert_eq!(before.len(), caret.min(3), "{caret}");
+        }
+    }
+
+    #[test]
+    fn nothing_is_said_about_texts_too_long_for_the_answer() {
+        // SAFETY: Loads the system's rich text box, which registers its class.
+        unsafe { LoadLibraryW(w!("msftedit.dll")) }.unwrap();
+        for class in [w!("EDIT"), w!("RICHEDIT50W")] {
+            // Lines, because long ones are not read anyway.
+            let long = TextBox::filled(class, &"selam dünya\r\n".repeat(6_000));
+            for caret in [65_534, 65_535, 65_536, 65_540, 70_000] {
+                assert_eq!(long.around(caret, caret, 3), None, "{caret}");
+            }
+            let short = TextBox::filled(class, &"selam dünya\r\n".repeat(4_000));
+            assert!(short.around(40_005, 40_005, 3).is_some());
         }
     }
 
