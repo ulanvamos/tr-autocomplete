@@ -1,50 +1,50 @@
-Dün akşam yeni sürümü staging ortamına deploy ettim, sorunsuz çalışıyor.
-Açtığım PR'a review yapabilir misin, iki küçük değişiklik kaldı?
-Production loglarında beklenmedik bir timeout hatası gördüm.
-Bu bug'ı lokal ortamımda yeniden üretmeyi başardım.
-Branch'i güncelleyip commit'lerimi tekrar push ettim.
-CI pipeline'ında testlerden birinin neden sürekli kırmızı yandığını biliyor musun?
-Yazdığım unit testler aslında cache davranışını hiç kapsamıyor.
-Conflict'leri çözüp merge edebilirsin.
-API endpoint'inden dönen latency değerinin son deploy'dan sonra arttığını gördüm.
-Stack trace'e baktım ama hatanın kaynağını hâlâ bulamadım.
-Bu ticket için yarın sabah kısa bir toplantı yapmak ister misin?
-Docker container'ı yeniden başlattım, bellek kullanımı normale döndü.
-Migration script'ini çalıştırmadan önce veritabanının yedeğini aldım.
-Code review'da bıraktığın yorumların hepsini düzelttim.
-Yeni endpoint için dokümantasyonu güncellemeni rica ediyorum.
-Build başarısız olunca log dosyasına bakıp eksik dependency'yi buldum.
-Bu hatayı reproduce edebilmem için environment değişkenlerini, ilgili log dosyalarını, kullandığın komutları ve hatanın hangi commit'te başladığını benimle paylaşır mısın?
-Kubernetes pod'unun sürekli restart olduğunu gördüm, sanırım memory limiti düşük kalmış.
-Sprint toplantısında backlog'u birlikte gözden geçirmek ister misin?
-Yazdığım refactor sonrası tüm testler yeşile döndü.
-Production'a deploy etmeden önce rollback planını da hazırlamalısın.
-Log seviyesini debug yapıp tekrar deneyebilir misin?
-Query'nin latency'si çok yüksek, ona bir index ekleyebilir misin?
-Hotfix branch'ini açıp kritik bug'ı hemen düzelttim.
-Release notlarını hazırlarken kapanan issue'ları da ekledim.
-Test coverage raporuna baktım, auth modülü hâlâ eksik görünüyor.
-Queue'daki worker'ların takıldığını gördüm, sanırım bir job sonsuz döngüye girmiş.
-Yeni özelliği feature flag arkasına alıp önce staging'de denedim.
-Bu PR çok büyüdü, mantıklı parçalara ayırıp her biri için ayrı bir açıklama yazmalısın ve ayrı ayrı review istemelisin.
-Config dosyasındaki yanlış env değerini düzelttim, servis artık ayağa kalkıyor.
-E2E testlerini gece çalışacak şekilde CI'ya ekledim.
-Bugünkü toplantıda release takvimini netleştirmeni rica ediyorum.
-Webhook isteklerini loglayıp payload'ı kontrol edebilir misin?
-Servisin response süresi benchmark'ta iki katına çıkmış, bir bakabilir misin?
-Dependency'leri güncelledim ama iki test hâlâ kırık durumda.
-Merge conflict'ini çözerken kendi değişikliğimi yanlışlıkla sildim.
-Yeni bir bug report aldım, ekran görüntüsünü ticket'a ekledim.
-Auth token'ının süresi dolmuş olabilir, yeniden alıp dener misin?
-Staging'deki veritabanını production'dan aldığım snapshot ile yeniledim.
-Endpoint'in request şemasını değiştirirsem breaking change olur mu sence?
-Logları biraz daha detaylı yazarsan sorunu daha hızlı bulabilirim.
-Son commit'te fark ettiğim küçük bir typo'yu düzelttim.
-Container image'ını yeniden build edip registry'ye push ettim.
-Bugün deploy penceresi var mı, yoksa yarın mı çıkmak istersin?
-Unit testte mock kullanmadan bu servisi test etmenin zor olduğunu düşünüyorum.
-Pull request'ime approve verirsen merge edip release'i başlatacağım.
-Cron job'un gece yarısı çalışmadığını fark ettim, loglarda hiçbir iz yok.
-Bu hatanın production'da tekrar etmemesi için bir alarm ekleyebilir misin?
-Kodun okunabilirliğini artırmak için küçük bir refactor yaptım.
-Yarınki teknik toplantıda mimari kararları konuşmak ister misin?
+Bu fonksiyon thread-safe değil.
+Sunucu sürekli 502 döndürüyor, nginx loglarına bakmak gerekiyor.
+Log seviyesini debug yaptım.
+Migration başarıyla tamamlandı.
+Port zaten kullanımda.
+Token süresi dolmuş.
+Kod derleniyor ama testler düşüyor.
+build süresi çok uzadı.
+API yanıtındaki tarih UTC dönüyor, istemci yerel saate çevirmeli.
+redis zaman aşımına uğruyor.
+Sorgu gereğinden fazla satır tarıyor, uygun bir indeks eklemeliyiz.
+json çıktısında alan adları tutarsız, şemayı tekrar tanımlamak en doğrusu olacak.
+Hata ayıklama için geçici logger ekledim, üretime çıkmadan kaldırılmalı.
+tcp bağlantısı yarı yolda kopuyor, keep-alive süresini artırmayı deneyeceğim.
+Bellek sızıntısı şüphesi var, heap profilini akşam almalıyız.
+async fonksiyon içinde hata yakalanmıyor, dolayısıyla istek sessizce düşüyor.
+Docker imajı büyük çıktı, gereksiz katmanları temizleyip yeniden derleyeceğim.
+git rebase sırasında iki çakışma çıktı, ikisini de çözdüm.
+Üretim ortamındaki veritabanı yedeği dün gece başarıyla alınmış.
+cache katmanını devre dışı bıraktım, gecikme ciddi şekilde arttı.
+Servis başlarken health check başarısız oluyor, başlangıç süresini uzatmalıyız.
+sql join sırası değişince sorgu performansı belirgin şekilde düzeldi.
+Kullanıcı oturumu sona erdiğinde geçici dosyalar temizlenmiyor, bunun için zamanlanmış ayrı bir temizlik görevi yazıp dağıtıma eklememiz gerekiyor.
+linux üzerinde dosya izinleri yüzünden servis başlamıyor, loglara baktım.
+Kuyruk birikmiş görünüyor, worker sayısını geçici olarak ikiye çıkardım.
+ssl sertifikasının süresi doluyor, yenileme komutunu önceden çalıştırmalıyız.
+Response gövdesindeki iki alan yanlış tiple serileştiriliyor, DTO'yu düzelttim.
+jwt doğrulamasında saat farkı sorun çıkarıyor, toleransı yapılandırılabilir yapacağım.
+Testler yerelde geçiyor ama CI üzerinde rastgele düşüyor.
+worker havuzu sabah saatlerinde tükeniyor, görevlerin çoğu dış servisin yanıtını beklerken uzun süre zaman aşımına uğruyor.
+Sürüm notlarına göre bu API artık eski parametreleri kabul etmiyor, bu nedenle istemcileri güncellemeden önce etkilenen tüm servisleri tek tek belirlememiz gerekiyor.
+feature branch üzerinde çalışırken ana daldaki değişiklikleri de düzenli olarak çekmek faydalı oluyor.
+Yerel geliştirme ortamında postgres yerine sqlite kullanıyoruz ama bu bazı sorgularda farklı sonuçlar üretiyor.
+log rotasyonu yapılandırılmamış, disk alanı iki gün içinde dolabilir.
+Yeni sürümde bellek kullanımı yüzde on beş kadar azaldı, ancak soğuk başlangıç süresi hâlâ hedefin üzerinde kalıyor.
+hata mesajları kullanıcıya olduğu gibi gösteriliyor, bunları daha anlaşılır metinlerle değiştireceğiz.
+Eski sürümle geriye dönük uyumluluğu korumak için yeni alanları isteğe bağlı yaptım.
+http isteğinde yeniden deneme mekanizması yok, ağ hatasında işlem tamamen kayboluyor.
+Kullanılmayan bağımlılıkları kaldırdım, üretim paketinin boyutu yaklaşık üç megabayt küçüldü.
+queue tükendiğinde producer bloklanıyor, bu yüzden kuyruk kapasitesini artırıp geri baskı politikasını değiştirdim.
+Veri tabanı bağlantıları istek sonunda kapatılmıyor, birkaç saat sonra bağlantı sınırına ulaşıyoruz.
+unit testlerinde zaman bağımlılığı var, sahte saat kullanmak testleri tamamen güvenilir hale getirecek ama birkaç testi güncellememiz gerekecek.
+Bu sunucuda swap alanı hiç açılmamış, ani bellek artışında süreç öldürülüyor.
+production ortamında debug logları açık kalmış, günlük dosyası çok hızlı büyüyor.
+Yedekleme betiği başarısız olduğunda kimseye bildirim gitmiyor, bu yüzden izleme tarafına bir uyarı ekleyip hata durumunda nöbetçiye otomatik mesaj göndermek gerekiyor.
+API sözleşmesi değiştiği için istemci tarafındaki iki modeli de güncelledim, ancak dokümantasyon henüz hazır değil.
+k8s podları sürekli yeniden başlıyor, readiness probe değerlerini kontrol etmemiz gerekiyor.
+Büyük dosyaları tek seferde belleğe yüklemek yerine parça parça okuyan bir yardımcı yazdım.
+clippy uyarılarını temizledim, derleme süresi değişmedi ama kodun okunabilirliği belirgin şekilde arttı.
+Dağıtık izleme verileri henüz toplanmıyor, bu yüzden yavaş isteklerin kaynağını bulmak çok zorlaşıyor.
