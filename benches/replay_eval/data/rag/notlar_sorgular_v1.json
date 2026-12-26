@@ -1,0 +1,134 @@
+{
+  "version": "1.0",
+  "description": "Frozen 18-note Turkish personal RAG benchmark (fictional notes, zero real people) with Group (i) zero-lexical-overlap paraphrase queries and Group (ii) shared-word queries.",
+  "notes": [
+    {
+      "id": 1,
+      "title": "Haftalık Ekip Görüşmesi",
+      "body": "Pazartesi sabah 10:30'da ürün ve yazılım birimleriyle ilerleme değerlendirmesi yapılıyor."
+    },
+    {
+      "id": 2,
+      "title": "Müşteri Sunumu",
+      "body": "Perşembe öğleden sonra Kıvılcım A.Ş. yöneticilerine yeni arayüz demosu anlatılacak."
+    },
+    {
+      "id": 3,
+      "title": "Ofis Otoparkı",
+      "body": "Giriş kartı bozulunca zemin kattaki danışmadan geçici misafir geçişi alınıyor."
+    },
+    {
+      "id": 4,
+      "title": "Kargo Teslimatı",
+      "body": "Paketler güvenlik kulübesine bırakılıyor, akşam çıkmadan imza karşılığı teslim alınıyor."
+    },
+    {
+      "id": 5,
+      "title": "İzmir Uçuşu",
+      "body": "Cumartesi 07:45 seferiyle Adnan Menderes Havalimanı'na iniyorum, otel transferi hazır."
+    },
+    {
+      "id": 6,
+      "title": "Araç Bakımı",
+      "body": "Kilometre 60 bine gelince fren balatası ve motor yağı yetkili serviste yenilenecek."
+    },
+    {
+      "id": 7,
+      "title": "Diş Hekimi",
+      "body": "Salı 16:00'da dolgu kontrolü için Kadıköy kliniğinde Doktor Mert Kaya ile randevum var."
+    },
+    {
+      "id": 8,
+      "title": "Spor Salonu",
+      "body": "Üyelik her ayın on beşinde yenileniyor, havlu ve kilit dolap için yanında götür."
+    },
+    {
+      "id": 9,
+      "title": "Kira Ödemesi",
+      "body": "Ayın ilk üç iş gününde ev sahibi Selim Bey'in hesabına havale geçiliyor."
+    },
+    {
+      "id": 10,
+      "title": "İnternet Faturası",
+      "body": "Fiber abonelik bedeli her ayın yirmisinde otomatik tahsilatla karttan çekiliyor."
+    },
+    {
+      "id": 11,
+      "title": "KuzeyDB Sunucusu",
+      "body": "Test veritabanı yerel ağda 5439 portunda çalışıyor, yedekler gece üçte alınıyor."
+    },
+    {
+      "id": 12,
+      "title": "Sürüm Kontrol Listesi",
+      "body": "Paketlemeden önce değişiklik günlüğü güncellenir, imzalama doğrulaması ve yama notları hazırlanır."
+    },
+    {
+      "id": 13,
+      "title": "Mutfak Tamiratı",
+      "body": "Lavabo altındaki musluk contası sızdırıyor, tesisatçı Cuma öğlen gelip değiştirecek."
+    },
+    {
+      "id": 14,
+      "title": "Haftalık Pazar Listesi",
+      "body": "Taze ıspanak, zeytin, köy yumurtası, ceviz içi ve kepekli ekmek alınacak."
+    },
+    {
+      "id": 15,
+      "title": "Doğum Günü Yemeği",
+      "body": "Kardeşim Defne için Pazar akşamı Moda'daki deniz ürünleri lokantasında masa ayırtıldı."
+    },
+    {
+      "id": 16,
+      "title": "Kahve Çekirdeği",
+      "body": "Orta kavrulmuş Etiyopya filtre çekirdeğini Karaköy'deki kavurmacıdan alıyoruz."
+    },
+    {
+      "id": 17,
+      "title": "Almanca Kursu",
+      "body": "Salı ve Perşembe akşamları 19:30'da B1 seviye çevrimiçi derslere katılıyorum."
+    },
+    {
+      "id": 18,
+      "title": "Kütüphane Kitapları",
+      "body": "Ödünç alınan iki romanın iade süresi ayın yirmi dördünde doluyor, uzatma çevrimiçi yapılıyor."
+    }
+  ],
+  "queries": [
+    {"id": "p01", "group": "paraphrase", "target_note_id": 1, "query": "ilk mesai günü erken saatlerde takımla durum konuşacağız"},
+    {"id": "p02", "group": "paraphrase", "target_note_id": 2, "query": "dördüncü iş gününde dış paydaşlara tasarım tanıtımı yapacağım"},
+    {"id": "p03", "group": "paraphrase", "target_note_id": 3, "query": "arabayı bırakırken bariyer açılmazsa alt lobiden günlük izin belgesi istemeliyim"},
+    {"id": "p04", "group": "paraphrase", "target_note_id": 4, "query": "sipariş ettiğim koli bina kapısındaki görevliye gelmiş mesai bitiminde uğrayayım"},
+    {"id": "p05", "group": "paraphrase", "target_note_id": 5, "query": "hafta sonu erkenden Ege'ye uçakla gideceğim terminalden araç karşılayacak"},
+    {"id": "p06", "group": "paraphrase", "target_note_id": 6, "query": "otomobilin periyodik kontrolü yaklaştı tamirhaneye gidip parçaları değiştirmem lazım"},
+    {"id": "p07", "group": "paraphrase", "target_note_id": 7, "query": "çürük tedavisi muayenesi yüzünden muayenehaneye uğrayacağım ağız sağlığı görüşmem"},
+    {"id": "p08", "group": "paraphrase", "target_note_id": 8, "query": "antrenman tesisindeki aboneliğim ay ortasında uzuyor çantaya eşya koymayı unutma"},
+    {"id": "p09", "group": "paraphrase", "target_note_id": 9, "query": "oturduğum dairenin aylık bedelini dönem başında banka transferiyle yollayacağım"},
+    {"id": "p10", "group": "paraphrase", "target_note_id": 10, "query": "evdeki genişbant bağlantı ücreti her dönem sonunda banka hesabımdan kesiliyor"},
+    {"id": "p11", "group": "paraphrase", "target_note_id": 11, "query": "deneme ortamındaki kayıt deposuna erişmek için bağlantı numarasını kontrol ediyorum"},
+    {"id": "p12", "group": "paraphrase", "target_note_id": 12, "query": "yeni versiyonu yayınlamadan evvel tüm denetimleri bitirip duyuru metnini yazalım"},
+    {"id": "p13", "group": "paraphrase", "target_note_id": 13, "query": "evyeden su damlıyor usta hafta bitmeden boru bağlantısını onaracak"},
+    {"id": "p14", "group": "paraphrase", "target_note_id": 14, "query": "manavdan yeşillik kahvaltılık kuruyemiş fırından da somun almam gerekiyor"},
+    {"id": "p15", "group": "paraphrase", "target_note_id": 15, "query": "ailece kutlama sofrasında sahildeki balık restoranında buluşacağız rezervasyon tamam"},
+    {"id": "p16", "group": "paraphrase", "target_note_id": 16, "query": "sabah demlemek için taze öğütülmüş sıcak içecek hammaddesini dükkandan temin edelim"},
+    {"id": "p17", "group": "paraphrase", "target_note_id": 17, "query": "yabancı dil eğitimimde hafta içi iki gün internet üzerinden sınıfa giriyorum"},
+    {"id": "p18", "group": "paraphrase", "target_note_id": 18, "query": "okumak üzere aldığım eserleri geri verme zamanı yaklaştı tarihi webden ekleyeyim"},
+    {"id": "s01", "group": "shared", "target_note_id": 1, "query": "pazartesi sabah ekip görüşmesi saat kaçta başlıyor"},
+    {"id": "s02", "group": "shared", "target_note_id": 2, "query": "perşembe günü Kıvılcım yöneticilerine arayüz demosu"},
+    {"id": "s03", "group": "shared", "target_note_id": 3, "query": "ofis otoparkı giriş kartı çalışmıyor danışmadan"},
+    {"id": "s04", "group": "shared", "target_note_id": 4, "query": "kargo paketi güvenlik kulübesine bırakılmış imza ile"},
+    {"id": "s05", "group": "shared", "target_note_id": 5, "query": "cumartesi İzmir uçuşu saat kaçta otel transferi"},
+    {"id": "s06", "group": "shared", "target_note_id": 6, "query": "araç bakımı için yetkili serviste motor yağı"},
+    {"id": "s07", "group": "shared", "target_note_id": 7, "query": "salı günü diş hekimi randevum Kadıköy kliniğinde"},
+    {"id": "s08", "group": "shared", "target_note_id": 8, "query": "spor salonu üyelik ne zaman yenileniyor dolap kilidi"},
+    {"id": "s09", "group": "shared", "target_note_id": 9, "query": "kira ödemesi için Selim Bey'in hesabına havale"},
+    {"id": "s10", "group": "shared", "target_note_id": 10, "query": "internet faturası fiber abonelik otomatik tahsilat"},
+    {"id": "s11", "group": "shared", "target_note_id": 11, "query": "KuzeyDB test veritabanı hangi portta çalışıyor yedekler"},
+    {"id": "s12", "group": "shared", "target_note_id": 12, "query": "sürüm kontrol listesi değişiklik günlüğü ve imzalama doğrulaması"},
+    {"id": "s13", "group": "shared", "target_note_id": 13, "query": "mutfak lavabo musluk contası sızdırıyor tesisatçı cuma"},
+    {"id": "s14", "group": "shared", "target_note_id": 14, "query": "pazar listesinde ıspanak köy yumurtası ve kepekli ekmek"},
+    {"id": "s15", "group": "shared", "target_note_id": 15, "query": "pazar akşamı Defne doğum günü yemeği Moda lokantası"},
+    {"id": "s16", "group": "shared", "target_note_id": 16, "query": "Etiyopya filtre kahve çekirdeği Karaköy kavurmacıdan"},
+    {"id": "s17", "group": "shared", "target_note_id": 17, "query": "Almanca kursu B1 çevrimiçi dersleri saat kaçta"},
+    {"id": "s18", "group": "shared", "target_note_id": 18, "query": "kütüphane ödünç kitapların iade süresi ne zaman doluyor"}
+  ]
+}
