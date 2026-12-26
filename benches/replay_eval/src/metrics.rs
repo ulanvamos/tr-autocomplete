@@ -44,6 +44,14 @@ pub struct DiagnosticStats {
     pub silence_reasons: BTreeMap<String, usize>,
     /// Count of each silence reason label for mid-word prefixes with `len >= 2`.
     pub mid_word_2plus_reasons: BTreeMap<String, usize>,
+    /// Keystroke stats restricted strictly to the first word of each sentence (`word_idx == 0`).
+    pub first_word: PrefixBucketStats,
+    pub first_word_baseline_ks: usize,
+    pub first_word_actual_ks: usize,
+    /// Valid pure-ASCII target words at exact full length vs how many got overwritten by a wrong
+    /// `ReplaceCurrentWord` (deasciifier corruption risk on real text).
+    pub valid_ascii_words: usize,
+    pub valid_ascii_corrupted: usize,
 }
 
 impl DiagnosticStats {
@@ -73,6 +81,11 @@ impl DiagnosticStats {
         for (k, &v) in &other.mid_word_2plus_reasons {
             *self.mid_word_2plus_reasons.entry(k.clone()).or_insert(0) += v;
         }
+        self.first_word.add(other.first_word);
+        self.first_word_baseline_ks += other.first_word_baseline_ks;
+        self.first_word_actual_ks += other.first_word_actual_ks;
+        self.valid_ascii_words += other.valid_ascii_words;
+        self.valid_ascii_corrupted += other.valid_ascii_corrupted;
     }
 }
 
@@ -519,6 +532,33 @@ pub fn format_diagnostics(diag: &DiagnosticStats) -> String {
                 pct(cnt, mid2_silent)
             ));
         }
+    }
+    if diag.first_word.opportunities > 0 {
+        let fw = diag.first_word;
+        let saved = diag.first_word_baseline_ks.saturating_sub(diag.first_word_actual_ks);
+        let ksr = pct(saved, diag.first_word_baseline_ks);
+        let acc = pct(fw.accepted, fw.shown);
+        let pref = pct(fw.prefix_hits, fw.shown);
+        let show = pct(fw.shown, fw.opportunities);
+        let wrong = fw.shown.saturating_sub(fw.accepted);
+        let wks = if saved == 0 { 0.0 } else { wrong as f64 / saved as f64 };
+        out.push_str(&format!(
+            "\nIlk kelime (word_idx=0): KSR={ksr:.1}% ({saved}/{}), Acc={acc:.1}% ({}/{}), Pref={pref:.1}% ({}), Show={show:.1}% ({}/{}), W/KS={wks:.2}\n",
+            diag.first_word_baseline_ks,
+            fw.accepted,
+            fw.shown,
+            fw.prefix_hits,
+            fw.shown,
+            fw.opportunities,
+        ));
+    }
+    if diag.valid_ascii_words > 0 {
+        out.push_str(&format!(
+            "Gecerli ASCII kelime bozma riski: {}/{} ({:.2}%)\n",
+            diag.valid_ascii_corrupted,
+            diag.valid_ascii_words,
+            pct(diag.valid_ascii_corrupted, diag.valid_ascii_words),
+        ));
     }
     out
 }

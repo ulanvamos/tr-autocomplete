@@ -567,6 +567,10 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
             // Type the word character-by-character until completed or accepted via Tab.
             acc.mid_word_opportunities += 1;
             let typed_chars: Vec<char> = typed_word.chars().collect();
+            let is_first_word = word_idx == 0;
+            if options.diagnose && is_first_word {
+                acc.diagnostics.first_word_baseline_ks += typed_chars.len();
+            }
             let mut char_idx = 0;
             let mut words_advanced = 1usize;
 
@@ -587,15 +591,29 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                 let bucket_idx = DiagnosticStats::bucket_index(cur_prefix_len);
                 if options.diagnose {
                     acc.diagnostics.buckets[bucket_idx].opportunities += 1;
+                    if is_first_word {
+                        acc.diagnostics.first_word.opportunities += 1;
+                        acc.diagnostics.first_word_actual_ks += 1;
+                    }
+                }
+
+                let at_end = char_idx == typed_chars.len();
+                let is_valid_ascii_target = at_end
+                    && typed_word.is_ascii()
+                    && tr_to_lowercase(typed_word) == target_lower;
+                if options.diagnose && is_valid_ascii_target {
+                    acc.diagnostics.valid_ascii_words += 1;
                 }
 
                 if let Some(suggestion) = controller.active_suggestion().cloned() {
                     acc.suggestions_shown += 1;
                     if options.diagnose {
                         acc.diagnostics.buckets[bucket_idx].shown += 1;
+                        if is_first_word {
+                            acc.diagnostics.first_word.shown += 1;
+                        }
                     }
                     let cur_word = controller.input_state().current_word();
-                    let at_end = char_idx == typed_chars.len();
                     let matches_two = two_word_target_lower.as_deref().is_some_and(|two_target| {
                         suggestion_matches_word(cur_word, &suggestion, two_target, false)
                     });
@@ -612,6 +630,10 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                         acc.suggestions_accepted += 1;
                         if options.diagnose {
                             acc.diagnostics.buckets[bucket_idx].accepted += 1;
+                            if is_first_word {
+                                acc.diagnostics.first_word.accepted += 1;
+                                acc.diagnostics.first_word_actual_ks += 1;
+                            }
                         }
                         acc.mid_word_completed_words += 1;
                         acc.actual_keystrokes += 1;
@@ -619,14 +641,26 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                         break;
                     } else {
                         acc.suggestions_mismatched += 1;
+                        if options.diagnose
+                            && is_valid_ascii_target
+                            && matches!(suggestion, Suggestion::ReplaceCurrentWord { .. })
+                        {
+                            acc.diagnostics.valid_ascii_corrupted += 1;
+                        }
                         if suggestion_is_valid_prefix(cur_word, &suggestion, &target_lower) {
                             acc.suggestions_prefix_hit += 1;
                             if options.diagnose {
                                 acc.diagnostics.buckets[bucket_idx].prefix_hits += 1;
+                                if is_first_word {
+                                    acc.diagnostics.first_word.prefix_hits += 1;
+                                }
                             }
                         }
                     }
                 } else if options.diagnose {
+                    if is_first_word {
+                        acc.diagnostics.first_word.silent += 1;
+                    }
                     record_silence_diagnostic(
                         &mut acc.diagnostics,
                         cur_prefix_len,
