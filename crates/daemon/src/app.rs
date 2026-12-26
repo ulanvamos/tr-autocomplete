@@ -600,6 +600,23 @@ fn show_last_app(tray: &TrayService, recent: &RecentApps, settings: &UserSetting
     }));
 }
 
+/// Adds a word the user typed on the page to the word memory.
+fn pin_word(
+    agreed: bool,
+    model: Option<&BuiltinProvider>,
+    file: Option<&WordMemoryFile>,
+    word: &str,
+) -> Result<String, String> {
+    if !agreed {
+        return Err("Önce gizlilik metnini onaylaman gerekiyor; o zamana kadar kelime kaydedilmez."
+            .to_string());
+    }
+    match (model, file) {
+        (Some(model), Some(file)) => file.add(model, word),
+        _ => Err("Yerleşik model hazır değil.".to_string()),
+    }
+}
+
 /// Switches suggestions on or off for one program and remembers it.
 fn set_app_enabled<P, E, S, R>(
     controller: &mut DaemonController<P, E, S, R>,
@@ -1592,10 +1609,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         let _ = reply.send(res);
                     }
                     DashboardCommand::PinWord { word, reply } => {
-                        let res = match (controller.builtin_provider(), &word_file) {
-                            (Some(model), Some(file)) => file.add(model, &word),
-                            _ => Err("Yerleşik model hazır değil.".to_string()),
-                        };
+                        let res = pin_word(
+                            user_settings.onboarding_dismissed,
+                            controller.builtin_provider().map(Arc::as_ref),
+                            word_file.as_ref(),
+                            &word,
+                        );
                         let _ = reply.send(res);
                     }
                     DashboardCommand::ForgetWord { word, reply } => {
@@ -1989,6 +2008,14 @@ pub fn run_app(gui_mode: bool) -> ExitCode {
 mod tests {
     use super::*;
     use crate::config::DEFAULT_SETTLE_DELAY_MS;
+
+    #[test]
+    fn no_word_is_added_before_the_user_agrees() {
+        let err = pin_word(false, None, None, "zorbukale").unwrap_err();
+        assert!(err.contains("onay"), "{err}");
+        let err = pin_word(true, None, None, "zorbukale").unwrap_err();
+        assert_eq!(err, "Yerleşik model hazır değil.");
+    }
 
     #[test]
     fn the_question_for_consent_does_not_swallow_the_warning() {
