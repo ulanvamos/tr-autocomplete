@@ -3321,6 +3321,71 @@ mod tests {
     }
 
     #[test]
+    fn a_word_typed_again_and_again_stays_offered_and_a_password_between_never_is() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut w = ModelBundleWriter::new();
+        let mut add = |word: &str, ppm| {
+            w.add_word(VocabEntry {
+                word: word.into(),
+                general_ppm: ppm,
+                chat_ppm: ppm,
+                formal_ppm: ppm,
+                tech_ppm: ppm,
+                flags: 0,
+            })
+            .unwrap()
+        };
+        let good_morning = add("günaydın", 600);
+        let friends = add("arkadaşlar", 600);
+        for (word, ppm) in [("demokratik", 320), ("demokrasi", 250), ("demokrasinin", 200)] {
+            add(word, ppm);
+        }
+        w.add_bigram(BigramInput {
+            w1: good_morning,
+            next_word: friends,
+            score_q16: model_format::encode_prob_q16(0.40),
+            domain_flags: DOMAIN_ALL,
+        });
+        w.write_to_dir(dir.path()).unwrap();
+
+        // The model that is shipped is not part of the repository.
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/model");
+        for model in [dir.path(), &shipped] {
+            let Ok(engine) = TurkishNlpEngine::open(model) else {
+                assert_eq!(model, shipped);
+                continue;
+            };
+            // Asked with every key, as while typing. Returns all that was offered at each key.
+            let write = |text: &str| -> Vec<(String, Option<String>)> {
+                let mut state = InputState::new();
+                text.chars()
+                    .map(|ch| {
+                        state.push_char(ch);
+                        let offered = engine.suggest(&state, AppCategory::General, true);
+                        (state.buffer().to_string(), offered.map(|s| s.display_text().to_string()))
+                    })
+                    .collect()
+            };
+            for round in 1..=4 {
+                let offered = write("günaydın demokratik ");
+                let (_, at_demokr) = offered.iter().find(|(typed, _)| typed.ends_with("demokr")).unwrap();
+                assert_eq!(at_demokr.as_deref(), Some("atik"), "round {round}, {model:?}");
+
+                for text in ["yeni şifrem demokrkale77 oldu ", "günaydın demokrkale77#Agac. gel "] {
+                    for (typed, offer) in write(text) {
+                        assert!(!offer.is_some_and(|o| o.contains("le77")), "round {round}: {typed}");
+                    }
+                }
+                for asked in ["sonra demokrk", "günaydın demokrk"] {
+                    let state = InputState::from_text(asked);
+                    let found = engine.word_ends_top_k(&state, AppCategory::General, true, None, 5);
+                    assert!(!found.iter().any(|s| s.display_text().contains("77")), "{asked}: {found:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn session_recency_cache_boosts_recently_typed_word_and_clears() {
         let dir = TempDir::new().expect("tempdir");
         let mut w = ModelBundleWriter::new();
