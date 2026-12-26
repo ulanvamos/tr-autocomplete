@@ -375,8 +375,7 @@ impl LocalAnswer {
             {
                 roots.push(w.clone());
             }
-            let mut char_len = 0usize;
-            for (byte_idx, _) in w.char_indices() {
+            for (char_len, (byte_idx, _)) in w.char_indices().enumerate() {
                 if char_len >= min_root_chars {
                     let prefix = &w[..byte_idx];
                     if !prefix.contains('\'')
@@ -387,7 +386,6 @@ impl LocalAnswer {
                         roots.push(prefix.to_owned());
                     }
                 }
-                char_len += 1;
             }
         }
 

@@ -1853,8 +1853,7 @@ impl TurkishNlpEngine {
                 {
                     roots.push(w.clone());
                 }
-                let mut char_len = 0usize;
-                for (byte_idx, _) in w.char_indices() {
+                for (char_len, (byte_idx, _)) in w.char_indices().enumerate() {
                     if char_len >= min_root_chars {
                         let cand_root = &w[..byte_idx];
                         if !cand_root.contains('\'')
@@ -1868,7 +1867,6 @@ impl TurkishNlpEngine {
                             roots.push(cand_root.to_owned());
                         }
                     }
-                    char_len += 1;
                 }
             }
 
@@ -1980,7 +1978,7 @@ impl TurkishNlpEngine {
                         return vec![root_sug];
                     }
                 }
-                if let Some(d) = diag.as_deref_mut() {
+                if let Some(d) = diag {
                     d.reason = SilenceReason::LowMargin;
                 }
                 return Vec::new();
@@ -2394,7 +2392,7 @@ impl TurkishNlpEngine {
                         norm_entropy,
                         "Mode B suppressed: high normalized entropy"
                     );
-                    if let Some(d) = diag.as_deref_mut() {
+                    if let Some(d) = diag {
                         d.reason = SilenceReason::HighEntropy;
                     }
                     return Vec::new();
