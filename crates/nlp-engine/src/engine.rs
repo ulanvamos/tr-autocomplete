@@ -31,7 +31,7 @@ use crate::deasciifier::{
 use crate::morphology::{
     build_suggestion_for_target, generate_apostrophe_suffixes, is_turkish_vowel,
     minimal_diff_slices, mutated_stem_variants, preserve_turkish_case_apostrophe_aware,
-    softens_before_vowel, tech_phonetic_profile, vowel_drop_stem,
+    tech_phonetic_profile,
 };
 
 /// Default Stupid Backoff factor `alpha` (Brants et al., 2007).
@@ -939,8 +939,38 @@ impl TurkishNlpEngine {
         // Deduplicated candidate map: candidate_lower -> ScoredMidWordCandidate
         let mut pool: HashMap<String, ScoredMidWordCandidate> = HashMap::with_capacity(64);
 
-        let stem_mutates_before_vowel =
-            softens_before_vowel(&lower_prefix) || vowel_drop_stem(&lower_prefix).is_some();
+        let exact_meta = if !ends_with_apostrophe {
+            self.reader.lookup_lexicon(&lower_prefix)
+        } else {
+            None
+        };
+        // Only treat `lower_prefix + vowel_rest` as an invalid unmutated inflection when
+        // `lower_prefix` is itself a complete dictionary stem AND a mutated counterpart
+        // (`mutated_stem + rest`) exists in the lexicon. Incomplete prefixes ending in `p/ç/t/k`
+        // (`teşekk`, `üniversit`, `başbak`, `matemat`) must NOT have their vowel continuations
+        // (`teşekkür`, `üniversite`, `başbakan`, `matematik`) blocked.
+        let mutated_stems_for_filter: Vec<String> = if exact_meta.is_some() {
+            mutated_stem_variants(&lower_prefix)
+        } else {
+            Vec::new()
+        };
+        let is_invalid_unmutated = |word: &str| -> bool {
+            if mutated_stems_for_filter.is_empty() {
+                return false;
+            }
+            let Some(rest) = word.strip_prefix(lower_prefix.as_str()) else {
+                return false;
+            };
+            if !rest.chars().next().is_some_and(is_turkish_vowel) {
+                return false;
+            }
+            mutated_stems_for_filter.iter().any(|ms| {
+                let mut mutated_word = String::with_capacity(ms.len() + rest.len());
+                mutated_word.push_str(ms);
+                mutated_word.push_str(rest);
+                self.reader.lookup_lexicon(&mutated_word).is_some()
+            })
+        };
 
         // 0. Context-conditioned N-gram prefix injection: scan all active 4-gram, 3-gram, and
         // 2-gram continuations first so high-probability contextual completions are never missed
@@ -973,12 +1003,8 @@ impl TurkishNlpEngine {
                 if pool.contains_key(word) {
                     continue;
                 }
-                if direct_match && stem_mutates_before_vowel {
-                    if let Some(rest) = word.strip_prefix(lower_prefix.as_str()) {
-                        if rest.chars().next().is_some_and(is_turkish_vowel) {
-                            continue;
-                        }
-                    }
+                if direct_match && is_invalid_unmutated(word) {
+                    continue;
                 }
 
                 let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, word);
@@ -1040,22 +1066,20 @@ impl TurkishNlpEngine {
         );
 
         let mut exact_prefix_mass = 0.0f32;
-        if !ends_with_apostrophe {
-            if let Some(exact_meta) = self.reader.lookup_lexicon(&lower_prefix) {
-                let (exact_score, _, _) = self.score_lexicon_candidate_kn(
-                    &lower_prefix,
-                    exact_meta,
-                    &ctx,
-                    has_context,
-                    unigram_backoff,
-                    app,
-                    &prev_lower,
-                    cache_ref,
-                    prev_bi_map,
-                    style,
-                );
-                exact_prefix_mass = exact_score;
-            }
+        if let Some(exact_meta) = exact_meta {
+            let (exact_score, _, _) = self.score_lexicon_candidate_kn(
+                &lower_prefix,
+                exact_meta,
+                &ctx,
+                has_context,
+                unigram_backoff,
+                app,
+                &prev_lower,
+                cache_ref,
+                prev_bi_map,
+                style,
+            );
+            exact_prefix_mass = exact_score;
         }
 
         for (word, meta) in fst_hits {
@@ -1064,12 +1088,8 @@ impl TurkishNlpEngine {
             }
             // Enforce Turkish phonology contract: never suggest invalid unsoftened/un-dropped
             // vowel suffixes like `kitapı` or `ağaçı` or `burunu`.
-            if stem_mutates_before_vowel {
-                if let Some(rest) = word.strip_prefix(lower_prefix.as_str()) {
-                    if rest.chars().next().is_some_and(is_turkish_vowel) {
-                        continue;
-                    }
-                }
+            if is_invalid_unmutated(&word) {
+                continue;
             }
 
             let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &word);
@@ -3362,6 +3382,63 @@ mod tests {
                 .iter()
                 .any(|c| c.display_text() == "teşekkür ederim"),
             "expected 2-word phrase 'teşekkür ederim' in candidates, got {cands:?}"
+        );
+    }
+
+    #[test]
+    fn incomplete_prefix_ending_in_p_c_t_k_is_not_blocked_by_softening_filter() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut w = ModelBundleWriter::new();
+        for (word, ppm) in [
+            ("teşekkür", 900),
+            ("başbakan", 880),
+            ("matematik", 860),
+            ("kitap", 900),
+            ("kitabı", 850),
+            ("kitapı", 200),
+        ] {
+            w.add_word(VocabEntry {
+                word: word.into(),
+                general_ppm: ppm,
+                chat_ppm: ppm,
+                formal_ppm: ppm,
+                tech_ppm: ppm,
+                flags: 0,
+            })
+            .unwrap();
+        }
+        w.write_to_dir(dir.path()).unwrap();
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+
+        // Incomplete prefixes ending in k/t must still suggest vowel-continuing words!
+        let s1 = engine
+            .suggest(&InputState::from_text("teşekk"), AppCategory::General, true)
+            .expect("teşekk should suggest teşekkür");
+        assert_eq!(s1.display_text(), "ür");
+
+        let s2 = engine
+            .suggest(&InputState::from_text("başbak"), AppCategory::General, true)
+            .expect("başbak should suggest başbakan");
+        assert_eq!(s2.display_text(), "an");
+
+        let s3 = engine
+            .suggest(&InputState::from_text("matemat"), AppCategory::General, true)
+            .expect("matemat should suggest matematik");
+        assert_eq!(s3.display_text(), "ik");
+
+        // Complete stem `kitap` with mutated counterpart `kitabı` must still block invalid `kitapı`.
+        let cands = engine.suggest_candidates(
+            &InputState::from_text("kitap"),
+            AppCategory::General,
+            true,
+            5,
+        );
+        assert!(
+            !cands.iter().any(|c| matches!(
+                c,
+                Suggestion::AppendSuffix { suffix, .. } if suffix == "ı"
+            )),
+            "kitap must still block unsoftened AppendSuffix(\"ı\"): {cands:?}"
         );
     }
 }
