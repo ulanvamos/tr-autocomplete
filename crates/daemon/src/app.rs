@@ -2,6 +2,7 @@
 //! - `TRFlow.exe` (native Windows GUI binary, `#![windows_subsystem = "windows"]`, zero CMD window)
 //! - `daemon.exe` (console CLI binary for developers & live logs)
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -96,6 +97,53 @@ where
         errors.push(format!("Kelime hafızası: {err}"));
     }
     if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+/// How long the first note of the tray is left alone. The next one takes its place.
+const NEXT_START_NOTE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartText {
+    Consent,
+    Warning(String),
+}
+
+/// A note of the tray icon, and how long after the start it is shown.
+#[derive(Debug, PartialEq, Eq)]
+struct StartNote {
+    after: Duration,
+    text: StartText,
+}
+
+/// What the tray icon says after the start, in order.
+fn start_notes(asks_for_consent: bool, warning: Option<String>) -> VecDeque<StartNote> {
+    // Someone who used TR Flow without ever agreeing must not find out by chance.
+    let consent = asks_for_consent.then_some(StartText::Consent);
+    consent
+        .into_iter()
+        .chain(warning.map(StartText::Warning))
+        .enumerate()
+        .map(|(i, text)| StartNote { after: NEXT_START_NOTE * i as u32, text })
+        .collect()
+}
+
+/// Changes the service, its model, address or key, and what `cloud` says about them.
+fn set_cloud(
+    args: &CliArgs,
+    settings: &mut UserSettings,
+    cloud: &mut CloudChoice,
+    service: &str,
+    model: Option<String>,
+    custom_url: Option<String>,
+    key: Option<&str>,
+) -> Result<(), String> {
+    let changed = update_cloud_settings(settings, service, model, custom_url).and_then(|s| match key {
+        Some(key) => save_api_key(s.id, key),
+        None => Ok(()),
+    });
+    // At once: the page may ask for the list of models before the event loop comes round again.
+    *cloud = CloudChoice::from_settings(args, settings);
+    changed
 }
 
 /// Dashboard values that do not come from the controller.
@@ -1099,15 +1147,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
 
-    if !user_settings.onboarding_dismissed && (args.minimized || !should_open_dashboard) {
-        // Someone who used TR Flow without ever agreeing must not find out by chance.
-        tray.show_note(
-            "TR Flow onayını bekliyor",
-            "Öneriler çalışıyor ama yazdıkların hatırlanmıyor. Onay ekranını açmak için bu simgeye tıkla.",
-        );
-    } else if let Some(warning) = controller.check_startup_warnings() {
-        tray.show_warning_balloon("Windows Metin Önerileri Uyarısı", &warning);
-    }
+    let asks_for_consent =
+        !user_settings.onboarding_dismissed && (args.minimized || !should_open_dashboard);
+    let mut start_notes = start_notes(asks_for_consent, controller.check_startup_warnings());
+    let started_at = Instant::now();
 
     info!(
         gui_mode,
@@ -1149,6 +1192,19 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         if let Some(exe) = updater.take_ready() {
             restart = Some(exe);
             break 'event_loop;
+        }
+
+        while start_notes.front().is_some_and(|note| started_at.elapsed() >= note.after) {
+            match start_notes.pop_front().map(|note| note.text) {
+                Some(StartText::Consent) => tray.show_note(
+                    "TR Flow onayını bekliyor",
+                    "Öneriler çalışıyor ama yazdıkların hatırlanmıyor. Onay ekranını açmak için bu simgeye tıkla.",
+                ),
+                Some(StartText::Warning(text)) => {
+                    tray.show_warning_balloon("Windows Metin Önerileri Uyarısı", &text);
+                }
+                None => {}
+            }
         }
 
         while let Ok(cmd) = tray_rx.try_recv() {
@@ -1463,12 +1519,15 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         key,
                         reply,
                     } => {
-                        let changed =
-                            update_cloud_settings(&mut user_settings, &service, model, custom_url)
-                                .and_then(|s| match key {
-                                    Some(key) => save_api_key(s.id, &key.0),
-                                    None => Ok(()),
-                                });
+                        let changed = set_cloud(
+                            &args,
+                            &mut user_settings,
+                            &mut cloud,
+                            &service,
+                            model,
+                            custom_url,
+                            key.as_ref().map(|key| key.0.as_str()),
+                        );
                         persist_settings(&user_settings);
                         cloud_changed = true;
                         let _ = reply.send(changed);
@@ -1579,8 +1638,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if let Err(e) = cleared {
                             errors.push(e);
                         }
+                        // Notes that could not be deleted are still there.
                         if let Some(ref rag) = rag_engine {
-                            rag.sync_documents(Vec::new());
+                            rag.sync_documents(collect_rag_docs(&notes_store));
                         }
                         if let Err(e) = delete_vector_cache() {
                             errors.push(format!("Vektör önbelleği: {e}"));
@@ -1927,6 +1987,42 @@ pub fn run_app(gui_mode: bool) -> ExitCode {
 mod tests {
     use super::*;
     use crate::config::DEFAULT_SETTLE_DELAY_MS;
+
+    #[test]
+    fn the_question_for_consent_does_not_swallow_the_warning() {
+        let texts = |consent, warning: Option<&str>| -> Vec<StartText> {
+            start_notes(consent, warning.map(Into::into)).into_iter().map(|n| n.text).collect()
+        };
+        let warning = || StartText::Warning("uyarı".into());
+        assert_eq!(texts(false, None), []);
+        assert_eq!(texts(false, Some("uyarı")), [warning()]);
+        assert_eq!(texts(true, None), [StartText::Consent]);
+        assert_eq!(texts(true, Some("uyarı")), [StartText::Consent, warning()]);
+
+        // The first at once, the second only when the first has had its time.
+        let after: Vec<_> = start_notes(true, Some("uyarı".into())).iter().map(|n| n.after).collect();
+        assert_eq!(after, [Duration::ZERO, NEXT_START_NOTE]);
+    }
+
+    #[test]
+    fn a_changed_service_is_the_one_asked_for_its_models_right_away() {
+        // With the key given like this, none is read from the disk.
+        let args = CliArgs::try_parse_from(["TRFlow", "--gemini-api-key", "deneme"]).unwrap();
+        let mut settings = UserSettings::default();
+        let mut cloud = CloudChoice {
+            service: cloud_service(CUSTOM_SERVICE_ID).unwrap(),
+            model: "eski".into(),
+            custom_url: "http://localhost:1/v1".into(),
+            key: Some("eski".into()),
+            key_unreadable: false,
+            agreed: true,
+        };
+        let url = "http://localhost:2/v1";
+        set_cloud(&args, &mut settings, &mut cloud, "gemini", Some("yeni".into()), Some(url.into()), None)
+            .unwrap();
+        assert_eq!((cloud.service.id, cloud.model.as_str()), ("gemini", "yeni"));
+        assert_eq!((cloud.custom_url.as_str(), cloud.key.as_deref()), (url, Some("deneme")));
+    }
 
     #[test]
     fn cli_accept_key_and_presets_parse_cleanly() {
