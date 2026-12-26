@@ -26,7 +26,9 @@ use semantic_llm::{
     SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
-use style_profile::{context_of_chunk, learnable_words, LearnableWord};
+use style_profile::{
+    context_of_chunk, holds_the_named_password, learnable_words, password_may_follow, LearnableWord,
+};
 use tracing::{debug, info, warn};
 
 use crate::config::DaemonConfig;
@@ -369,6 +371,8 @@ where
     list_keys: Arc<AtomicU8>,
     snippets: SnippetMap,
     remembering: bool,
+    /// The window in which the text broke off right after the word for password, or 0.
+    password_named_in: isize,
 }
 
 impl<P, E, S, R> DaemonController<P, E, S, R>
@@ -414,6 +418,7 @@ where
             selected: None,
             list_keys: Arc::new(AtomicU8::new(LIST_KEYS_OFF)),
             remembering: true,
+            password_named_in: 0,
         }
     }
 
@@ -982,8 +987,14 @@ where
         {
             return None;
         }
-        core_types::finished_sentence(self.input_state.buffer(), *ch)
-            .map(|s| (self.focus.app_category, s.to_string()))
+        let buffer = self.input_state.buffer();
+        let sentence = core_types::finished_sentence(buffer, *ch)?;
+        // The notes judge the sentence alone. What stands before it is only known here.
+        let before = &buffer[..core_types::last_sentence_start(buffer.trim_end_matches([' ', '\t']))];
+        if password_may_follow(before) && holds_the_named_password(sentence) {
+            return None;
+        }
+        Some((self.focus.app_category, sentence.to_string()))
     }
 
     /// Polls one pending event from `PlatformAdapter` and processes it, if available.
@@ -1014,7 +1025,7 @@ where
             EditAction::FocusChanged { hwnd, .. } => {
                 // Fail-closed: immediately wipe shadow state, cancel semantic requests, clear cache,
                 // hide overlay, disarm Tab swallow, and mark focus unverified.
-                self.input_state.clear();
+                self.clear_for_window(hwnd);
                 self.last_accepted_meta = None;
                 self.last_caret = CaretContext::default();
                 self.cancel_and_clear_semantic();
@@ -1498,6 +1509,28 @@ where
         Ok(None)
     }
 
+    /// Forgets the text of the window that was in front. If a password was about to be typed there, it
+    /// may follow in the next window, or here once the user is back: that text then counts as one
+    /// with something unread in front of it.
+    fn clear_for_window(&mut self, hwnd: isize) {
+        let typed = self.input_state.buffer();
+        let mut may_follow = false;
+        if typed.trim().is_empty() {
+            // Nothing was typed since the last change.
+            may_follow = typed == " ";
+        } else if password_may_follow(typed) {
+            may_follow = true;
+            self.password_named_in = self.focus.hwnd;
+        } else if self.password_named_in == self.focus.hwnd {
+            self.password_named_in = 0;
+        }
+        may_follow |= hwnd != 0 && hwnd == self.password_named_in;
+        self.input_state.clear();
+        if may_follow {
+            self.input_state.push_char(' ');
+        }
+    }
+
     /// Tells the platform whether it may read in the window in front. What happens there while it may
     /// not goes unseen, so what is remembered of the text no longer counts.
     fn share_reading_allowed(&mut self) {
@@ -1530,7 +1563,7 @@ where
 
         // Detect silent window handle switch even if a FocusChanged event was dropped.
         if queried.hwnd != self.focus.hwnd && self.focus.hwnd != 0 {
-            self.input_state.clear();
+            self.clear_for_window(queried.hwnd);
             self.last_accepted_meta = None;
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -2766,6 +2799,51 @@ mod tests {
         assert_eq!(finished_while_typing(&mut ctrl, "x Geldim.\n"), ["Geldim."; 0]);
         ctrl.set_paused(true).unwrap();
         assert!(finished_while_typing(&mut ctrl, "Gizli kalsın. ").is_empty());
+    }
+
+    #[test]
+    fn a_sentence_behind_the_word_for_password_is_not_remembered() {
+        for (typed, remembered) in [
+            ("Yeni şifrem değişti! kirazli77 oldu artık onu kullan. ", &["Yeni şifrem değişti!"][..]),
+            ("Şifre:\nkirazli77 bunu kimseye söyleme lütfen\n", &["Şifre:"]),
+            ("Parolam şu. Tamam. kirazli77 bunu unutma. ", &["Parolam şu.", "Tamam."]),
+            // Everyday sentences behind it stay, and so does everything further on.
+            ("Şifremi unuttum. Yarın seni ararım. Saat 15.30 olur. ",
+             &["Şifremi unuttum.", "Yarın seni ararım.", "Saat 15.30 olur."]),
+            ("Dün geldim. Windows11 kurdum. ", &["Dün geldim.", "Windows11 kurdum."]),
+        ] {
+            assert_eq!(finished_while_typing(&mut make_controller(), typed), remembered, "{typed}");
+        }
+    }
+
+    #[test]
+    fn the_word_for_password_is_not_forgotten_when_the_window_changes() {
+        let to = |ctrl: &mut TestController, hwnd| {
+            ctrl.platform_mut().focus.hwnd = hwnd;
+            ctrl.handle_action(EditAction::FocusChanged { hwnd, timestamp_ms: 20 }).unwrap();
+        };
+        let learned = |ctrl: &TestController| -> Vec<String> {
+            ctrl.style().recorded_words.iter().map(|w| w.2.clone()).collect()
+        };
+        // Away to look it up and back, also with something typed there.
+        for elsewhere in ["", "bankam "] {
+            let mut ctrl = make_controller();
+            finished_while_typing(&mut ctrl, "Şifre: ");
+            to(&mut ctrl, 2002);
+            finished_while_typing(&mut ctrl, elsewhere);
+            to(&mut ctrl, 1001);
+            assert_eq!(finished_while_typing(&mut ctrl, "kirazli77 bunu kimseye söyleme.\n"), [""; 0]);
+            assert!(!learned(&ctrl).contains(&"kirazli77".to_string()), "{elsewhere:?}");
+            // Once more away and back it is an ordinary window again.
+            to(&mut ctrl, 2002);
+            to(&mut ctrl, 1001);
+            assert_eq!(finished_while_typing(&mut ctrl, "Yarın gelirim.\n"), ["Yarın gelirim."]);
+        }
+        // Without that word a change of window costs nothing.
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "Selam ");
+        to(&mut ctrl, 2002);
+        assert_eq!(finished_while_typing(&mut ctrl, "Yarın gelirim.\n"), ["Yarın gelirim."]);
     }
 
     #[test]

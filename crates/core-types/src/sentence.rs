@@ -12,6 +12,17 @@ fn ends_a_sentence(text: &str) -> bool {
         .ends_with(is_sentence_mark)
 }
 
+/// Where the last sentence or line of `text` begins, which has no space at its end.
+#[must_use]
+pub fn last_sentence_start(text: &str) -> usize {
+    text.char_indices()
+        .rev()
+        .find(|&(i, c)| {
+            matches!(c, '\n' | '\r') || (c.is_whitespace() && ends_a_sentence(&text[..i]))
+        })
+        .map_or(0, |(i, c)| i + c.len_utf8())
+}
+
 /// The sentence in the typing buffer that `ch`, typed next, completes: Enter always completes one,
 /// a space only behind a closing mark. The mark alone decides nothing, because it may stand inside
 /// an address, a time or a password (`gizliportal.com`, `15.30`, `Zumrut2026!`).
@@ -25,13 +36,7 @@ pub fn finished_sentence(buffer: &str, ch: char) -> Option<&str> {
         return None;
     }
     let text = buffer.trim_end_matches([' ', '\t']);
-    let start = text
-        .char_indices()
-        .rev()
-        .find(|&(i, c)| {
-            matches!(c, '\n' | '\r') || (c.is_whitespace() && ends_a_sentence(&text[..i]))
-        })
-        .map_or(0, |(i, c)| i + c.len_utf8());
+    let start = last_sentence_start(text);
     let sentence = text[start..].trim();
     let cut_off = start == 0
         && buffer.starts_with(|c: char| {

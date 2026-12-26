@@ -4,7 +4,7 @@
 //! everything between two spaces is judged at once: if the whole is sensitive, none of its words
 //! is learned, neither on its own nor as the word before another one.
 
-use core_types::words_of;
+use core_types::{last_sentence_start, words_of};
 
 use crate::pii::{is_sensitive_chunk, names_a_password, word_for_password};
 
@@ -78,6 +78,15 @@ pub fn context_of_chunk(text: &str) -> Option<Vec<String>> {
         context.drain(..context.len().saturating_sub(CONTEXT_WORDS));
     }
     (!is_sensitive_behind(named, &context, chunk)).then_some(context)
+}
+
+/// `true` if what is typed behind `before` may be a password: its last sentence or line speaks of
+/// one, or one of its last words does.
+#[must_use]
+pub fn password_may_follow(before: &str) -> bool {
+    let before = before.trim_end();
+    word_for_password(&before[last_sentence_start(before)..]).is_some()
+        || before.split_whitespace().rev().take(CONTEXT_WORDS).any(|w| word_for_password(w).is_some())
 }
 
 fn is_sensitive_behind(named: Option<(&str, usize)>, context: &[String], chunk: &str) -> bool {

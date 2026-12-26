@@ -13,7 +13,7 @@ pub mod types;
 pub use common_words::is_common_word;
 pub use error::CoreError;
 pub use input_state::{words_of, InputState};
-pub use sentence::{finished_sentence, is_sentence_mark};
+pub use sentence::{finished_sentence, is_sentence_mark, last_sentence_start};
 pub use tr_unicode::{
     ascii_fold_tr, ascii_folded_starts_with, fold_tr_char, is_apostrophe, normalize_apostrophes,
     normalize_apostrophes_cow, preserve_turkish_case, repair_mojibake, tokenize_turkish,

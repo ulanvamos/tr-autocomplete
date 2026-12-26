@@ -593,6 +593,11 @@ pub fn names_a_password(text: &str) -> bool {
         })
 }
 
+/// [`names_a_password`] for a sentence behind one that has named it.
+pub fn holds_the_named_password(sentence: &str) -> bool {
+    names_a_password(&format!("şifre {sentence}"))
+}
+
 /// The word in `text` that means password, with whatever ending it has.
 pub(crate) fn word_for_password(text: &str) -> Option<&str> {
     password_text_words(text).find(|word| {
