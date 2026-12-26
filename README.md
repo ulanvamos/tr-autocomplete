@@ -124,7 +124,7 @@ cargo run --release -p corpus-builder -- --bootstrap-seed --out-dir ./artifacts/
 cargo build --release -p daemon
 
 # 3. (İsteğe bağlı) Dağıtım zip'ini oluştur
-powershell -ExecutionPolicy Bypass -File scripts\package.ps1 -SkipBuild
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
 - **Geliştirici / CLI:** `.\target\release\daemon.exe --open-dashboard` (`--semantic off|auto|on|gemini`; `gemini`, ayarlarda seçilen API servisini kullanır, `--llm-preset bilge-mini|mini-15l`).

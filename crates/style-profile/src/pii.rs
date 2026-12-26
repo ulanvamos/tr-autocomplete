@@ -3,9 +3,10 @@
 //! All user-typed tokens pass through [`is_sensitive_or_pii`] before entering
 //! even volatile staging memory so sensitive data never reaches disk or suggestions.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use core_types::{is_apostrophe, tr_to_lowercase_cow};
+use core_types::{ascii_fold_tr, is_apostrophe, tr_to_lowercase, tr_to_lowercase_cow};
 
 /// Known API key, token, and credential prefixes that must always be rejected.
 const SECRET_PREFIXES: &[&str] = &[
@@ -53,7 +54,32 @@ const URL_CONTAINS_MARKERS: &[&str] = &[
 ];
 
 /// Domain suffixes treated as URLs when attached to a host token.
-const URL_DOMAIN_SUFFIXES: &[&str] = &[".com", ".org", ".net", ".edu", ".gov", ".io", ".co"];
+const URL_DOMAIN_SUFFIXES: &[&str] = &[
+    ".com", ".org", ".net", ".edu", ".gov", ".io", ".co", ".tr", ".dev", ".app", ".info", ".biz",
+    ".xyz", ".me", ".ai", ".online", ".shop", ".site",
+];
+
+/// Suffixes that are still recognised when a Turkish one is typed right behind them, as in
+/// `ornek.comda`. Shorter ones would match the beginning of a word after a missing space.
+const URL_SUFFIXES_WITH_ENDING: &[&str] =
+    &[".com", ".net", ".org", ".edu", ".gov", ".online", ".shop", ".xyz"];
+const LONGEST_ENDING: usize = 5;
+
+/// This many digits in a row are a code, whatever letters stand next to them.
+const CODE_DIGITS: usize = 5;
+
+/// Marks people put into passwords but hardly into words.
+const PASSWORD_MARKS: &str = "#$*!?&_+=^~%@";
+
+/// This many digits in one token are an ID, phone, card or account number however they are written.
+/// Two dates or two clock times joined by a dash stay below it.
+const LONG_NUMBER_DIGITS: usize = 9;
+
+/// Marks that join two things in one stretch of typing, e.g. `şifrem:Zumrut2026!`.
+const PART_SEPARATORS: &[char] = &[
+    ':', '=', ',', ';', '/', '\\', '|', '?', '&', '"', '\u{201C}', '\u{201D}', '\u{00AB}',
+    '\u{00BB}', '(', ')', '[', ']', '{', '}', '<', '>',
+];
 
 /// Validates an 11-digit Turkish Identity Number (T.C. Kimlik Numarası).
 ///
@@ -326,6 +352,15 @@ fn is_url_like(s: &str) -> bool {
         return true;
     }
     if !lower.contains(char::is_whitespace) {
+        let with_ending = URL_SUFFIXES_WITH_ENDING.iter().any(|suffix| {
+            lower.rfind(suffix).is_some_and(|at| {
+                lower[..at].ends_with(char::is_alphanumeric)
+                    && lower[at + suffix.len()..].chars().count() <= LONGEST_ENDING
+            })
+        });
+        if with_ending {
+            return true;
+        }
         for suffix in URL_DOMAIN_SUFFIXES {
             if let Some(host) = lower.strip_suffix(suffix) {
                 if !host.is_empty() && host.chars().any(char::is_alphanumeric) {
@@ -348,9 +383,11 @@ fn is_secret_or_password_like(s: &str) -> bool {
     let mut lower = 0usize;
     let mut digits = 0usize;
     let mut symbols = 0usize;
+    let mut password_marks = 0usize;
 
     for ch in s.chars() {
         char_len += 1;
+        password_marks += usize::from(PASSWORD_MARKS.contains(ch));
         if ch.is_ascii_digit() {
             digits += 1;
         } else if ch.is_uppercase() {
@@ -372,6 +409,11 @@ fn is_secret_or_password_like(s: &str) -> bool {
         return true;
     }
 
+    // The same without a capital, e.g. "zumrut2026!" or "zumrut_2026".
+    if char_len >= 8 && digits >= 1 && upper + lower >= 3 && password_marks >= 1 && !is_number_with_ending(s) {
+        return true;
+    }
+
     // Medium-length random alphanumeric passwords/secrets with heavy class mixing.
     if char_len >= 12 && upper >= 2 && lower >= 2 && digits >= 2 && shannon_entropy(s) >= 3.3 {
         return true;
@@ -380,43 +422,220 @@ fn is_secret_or_password_like(s: &str) -> bool {
     false
 }
 
+/// `3.katta!`, `%50'sinden`, `2026'daki?`: a small number or a year with a Turkish ending, maybe
+/// at the end of a question.
+fn is_number_with_ending(s: &str) -> bool {
+    if let Some((year, ending)) = s.split_once(is_apostrophe) {
+        if is_year(year) && is_ending(ending) && ending.chars().count() <= LONGEST_ENDING + 1 {
+            return true;
+        }
+    }
+    let s = s.trim_start_matches('%').trim_end_matches(['!', '?', '.']);
+    let Some(at) = s.find(|c: char| c == '.' || is_apostrophe(c)) else {
+        return false;
+    };
+    let ending = s[at..].trim_start_matches(|c: char| c == '.' || is_apostrophe(c));
+    let mut parts = s[..at].split(',');
+    parts.next().is_some_and(|n| is_number(n, 3))
+        && parts.next().is_none_or(|n| is_number(n, 2))
+        && parts.next().is_none()
+        && !ending.is_empty()
+        && ending.chars().all(char::is_alphabetic)
+}
+
+/// One to `max` digits and nothing else.
+fn is_number(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_year(s: &str) -> bool {
+    is_number(s, 4) && s.len() == 4 && (s.starts_with('1') || s.starts_with("20"))
+}
+
+/// `25.12.2026`
+fn is_date(s: &str) -> bool {
+    let within = |part: Option<&str>, max: u8| {
+        part.is_some_and(|p| is_number(p, 2) && p.parse().is_ok_and(|n: u8| (1..=max).contains(&n)))
+    };
+    let mut parts = s.split('.');
+    within(parts.next(), 31)
+        && within(parts.next(), 12)
+        && parts.next().is_some_and(is_year)
+        && parts.next().is_none()
+}
+
+/// A price with its small change: `1250,50`, `1.250,50`, `1250,50TL`.
+fn is_price(s: &str) -> bool {
+    let s = ["TL", "tl", "₺", "€", "$"].iter().find_map(|unit| s.strip_suffix(unit)).unwrap_or(s);
+    let Some((whole, change)) = s.split_once(',') else {
+        return false;
+    };
+    let mut groups = whole.split('.');
+    let first = groups.next().unwrap_or_default();
+    let rest: Vec<&str> = groups.collect();
+    is_number(change, 2)
+        && (if rest.is_empty() { is_number(first, 4) } else { is_number(first, 3) })
+        && rest.len() <= 2
+        && rest.iter().all(|g| g.len() == 3 && is_number(g, 3))
+}
+
+/// `text` without characters that cannot be seen; they could split a number unnoticed.
+fn visible(text: &str) -> Cow<'_, str> {
+    let hidden =
+        |c: char| matches!(c, '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}');
+    if text.contains(hidden) {
+        Cow::Owned(text.replace(hidden, ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 /// Master PII & secret filter combining TCKN, TR IBAN, Luhn cards, high-entropy tokens,
 /// secret prefixes, password-like tokens, URLs, emails, and numeric OTP/PIN strings.
 ///
 /// Always run on the raw token **before** lowercasing so uppercase prefixes and
-/// mixed-case password/entropy signals are preserved.
+/// mixed-case password/entropy signals are preserved. The part before a Turkish suffix is judged
+/// on its own too, so `12345678901'in` is as sensitive as `12345678901`.
 pub fn is_sensitive_or_pii(token: &str) -> bool {
+    let token = visible(token);
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return false;
     }
+    is_numeric_pii_or_otp(trimmed)
+        || is_sensitive_text(trimmed)
+        || trimmed
+            .trim_start_matches(is_apostrophe)
+            .split_once(is_apostrophe)
+            .is_some_and(|(stem, ending)| {
+                let everyday = is_year(stem) || is_date(stem) || is_price(stem);
+                if is_ending(ending) {
+                    !everyday && is_sensitive_part(stem)
+                } else {
+                    let digits = trimmed.bytes().filter(u8::is_ascii_digit).count();
+                    digits >= CODE_DIGITS || is_sensitive_part(stem)
+                }
+            })
+}
 
-    // 1. Emails
-    if trimmed.as_bytes().contains(&b'@') {
-        return true;
+/// What Turkish puts behind an apostrophe: letters, maybe with the end of the sentence.
+fn is_ending(s: &str) -> bool {
+    s.trim_end_matches(['!', '?', '.', ',', '\u{2026}'])
+        .chars()
+        .all(|c| c.is_alphabetic() || is_apostrophe(c))
+}
+
+/// Everything [`is_sensitive_or_pii`] checks except short plain numbers.
+fn is_sensitive_text(s: &str) -> bool {
+    s.as_bytes().contains(&b'@')
+        || s.bytes().filter(u8::is_ascii_digit).count() >= LONG_NUMBER_DIGITS
+        || s.split(|c: char| !c.is_ascii_digit()).any(|run| run.len() >= CODE_DIGITS)
+        || is_tr_iban_like(s)
+        || is_url_like(s)
+        || is_secret_or_password_like(s)
+}
+
+/// Checks a piece of a longer token. Years, clock times and small numbers are everyday words
+/// there (`2026'nın`, `15.30'da`, `10:00`), other numbers are codes.
+fn is_sensitive_part(part: &str) -> bool {
+    let digits = part.bytes().filter(u8::is_ascii_digit).count();
+    let year = part.len() == 4 && (part.starts_with("19") || part.starts_with("20"));
+    let code = digits >= 5 || (digits == 4 && part.len() == 4 && !year);
+    (code && is_numeric_pii_or_otp(part)) || is_sensitive_text(part)
+}
+
+/// Checks everything typed between two spaces, punctuation included. The marks a sentence puts
+/// around a word (quotes, brackets, a final `.` or `,`) do not count as part of it, but `!`, `#`
+/// and the like may belong to a password and stay.
+pub fn is_sensitive_chunk(chunk: &str) -> bool {
+    let quote = |c: char| is_apostrophe(c) || matches!(c, '"' | '\u{201C}' | '\u{201D}' | '\u{00AB}' | '\u{00BB}');
+    let chunk = visible(chunk);
+    let bare = chunk
+        .trim()
+        .trim_start_matches(|c: char| quote(c) || matches!(c, '(' | '[' | '{' | '<' | '-' | '\u{2013}' | '\u{2014}'))
+        .trim_end_matches(|c: char| {
+            quote(c) || matches!(c, ')' | ']' | '}' | '>' | ',' | ';' | ':' | '.' | '\u{2026}')
+        });
+    // The comma would split it into two numbers.
+    let (stem, ending) = bare.split_once(is_apostrophe).unwrap_or((bare, ""));
+    if is_price(stem) && is_ending(ending) {
+        return false;
     }
+    let core = bare.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | ':' | '/'));
+    is_sensitive_or_pii(bare)
+        || is_sensitive_or_pii(core)
+        || (bare.contains(PART_SEPARATORS)
+            && bare.split(PART_SEPARATORS).any(|part| {
+                let part = part.trim_matches(|c: char| is_apostrophe(c) || c == '.');
+                let stem = part.split(is_apostrophe).next().unwrap_or(part);
+                is_sensitive_part(part) || is_sensitive_part(stem)
+            }))
+        || names_a_password(bare)
+}
 
-    // 2. Numeric PII / OTP / PIN / TCKN / Luhn cards (subsumes `is_valid_tckn` and `is_valid_luhn_card`)
-    if is_numeric_pii_or_otp(trimmed) {
-        return true;
+/// `true` if `text` talks about a password and holds something that may be one: a digit, a mark or
+/// a capital inside a word. A password of small letters alone looks like any other word.
+pub fn names_a_password(text: &str) -> bool {
+    if word_for_password(text).is_none() {
+        return false;
     }
+    // In a text of capitals alone they say nothing.
+    let shouted = !text.chars().any(char::is_lowercase);
+    let mut starts_sentence = true;
+    password_text_words(text)
+        .any(|word| {
+            let first = std::mem::replace(
+                &mut starts_sentence,
+                word.ends_with(['.', '!', '?', '\u{2026}']),
+            );
+            looks_like_a_password(word)
+                || (!first && !shouted && word_for_password(word).is_none() && is_oddly_capitalised(word))
+        })
+}
 
-    // 3. Turkish IBAN (subsumes `is_valid_tr_iban`: any `TR` + >=16 digits)
-    if is_tr_iban_like(trimmed) {
-        return true;
-    }
+/// [`names_a_password`] for a sentence behind one that has named it.
+pub fn holds_the_named_password(sentence: &str) -> bool {
+    names_a_password(&format!("şifre {sentence}"))
+}
 
-    // 4. URLs & domains
-    if is_url_like(trimmed) {
-        return true;
-    }
+/// The word in `text` that means password, with whatever ending it has.
+pub(crate) fn word_for_password(text: &str) -> Option<&str> {
+    password_text_words(text).find(|word| {
+        // Folded, because SIFREM typed without Turkish letters has a dotless i when lowercased.
+        let plain = ascii_fold_tr(&tr_to_lowercase(word));
+        ["sifre", "parola", "password"].iter().any(|w| plain.contains(w))
+    })
+}
 
-    // 5. High-entropy tokens, API key prefixes, and mixed password-like tokens
-    if is_secret_or_password_like(trimmed) {
-        return true;
-    }
+/// Words the way they stand in `şifrem:Zumrut` and `parola = Zumrut`.
+fn password_text_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, ':' | '='))
+        .filter(|word| !word.is_empty())
+}
 
-    false
+/// A digit, a mark or a capital inside the word.
+fn looks_like_a_password(word: &str) -> bool {
+    let word =
+        word.trim_end_matches(['.', ',', ';', '!', '?', '\u{2026}', '"', ')', '\u{201D}']);
+    let capital_inside = word
+        .chars()
+        .zip(word.chars().skip(1))
+        .any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+    capital_inside
+        || word.bytes().any(|b| b.is_ascii_digit())
+        || word.contains(|c| PASSWORD_MARKS.contains(c))
+}
+
+/// `Kirazagaci!`, `KIRAZAGACI`, `Kiraz-Agaci`. Names look like this too, abbreviations and `Wi-Fi`
+/// do not.
+fn is_oddly_capitalised(word: &str) -> bool {
+    let plain = word.trim_matches(|c: char| !c.is_alphanumeric());
+    let starts_big = plain.starts_with(char::is_uppercase);
+    let all_big = plain.chars().count() >= 5 && plain.chars().all(char::is_uppercase);
+    let joined = plain
+        .split_once('-')
+        .is_some_and(|(a, b)| a.chars().count() >= 3 && b.chars().count() >= 3);
+    starts_big && (word.contains('!') || all_big || joined)
 }
 
 #[cfg(test)]
@@ -542,6 +761,177 @@ mod tests {
                 !is_sensitive_or_pii(word),
                 "legitimate token '{word}' was falsely flagged as sensitive/PII"
             );
+        }
+    }
+
+    #[test]
+    fn numbers_and_secrets_with_a_turkish_suffix_are_rejected() {
+        for sensitive in [
+            "12345678901'in",
+            "12345678901\u{2019}in",
+            "'12345678901'in",
+            "849201'i",
+            "4821'i",
+            "05321234567'yi",
+            "+905321234567",
+            "123/456/789/01",
+            "TR330006100519786457841326'ya",
+            "4111111111111111'in",
+            "ornek.com'a",
+            "Zumrut#Kale2026'nın",
+        ] {
+            assert!(is_sensitive_or_pii(sensitive), "{sensitive}");
+        }
+        for allowed in [
+            "2026'da", "2026'nın", "1999'da", "15.30'da", "10:00'da", "3.katta", "500'ü", "Win32'de",
+            "25/12/2026'da", "10:30-11:45'te",
+        ] {
+            assert!(!is_sensitive_or_pii(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_judged_as_a_whole_and_by_its_parts() {
+        for sensitive in [
+            "Zumrut2026!",
+            "#Zumrut2026",
+            "\"Zumrut2026!\"",
+            "\u{201C}Zumrut2026!\u{201D}.",
+            "'Zumrut2026!',",
+            "(Zumrut2026!)",
+            "şifrem:Zumrut2026!",
+            "şifrem:zumrut2026",
+            "parola=zumrut2026",
+            "adım:ayse,kod:482913",
+            "kod:4821'i",
+            "no:12345678901'in",
+            "(0532)1234567",
+            "gizliportal.com",
+            "gizliportal.com.",
+            "gizliportal.com'a,",
+            "bkz:gizliportal.dev/giris",
+            "ayse@ornek.com,",
+            "192.168.1.1:8080",
+        ] {
+            assert!(is_sensitive_chunk(sensitive), "{sensitive}");
+        }
+        for allowed in [
+            "geldim,", "(yarın)", "\"tamam\"", "Windows11", "Windows11.", "3.katta", "15.30'da",
+            "2026'nın", "10:00'da,", "evet/hayır", "şifrem:", "yarın...", "geldim.Sonra", "1,5",
+            "2025/2026", "'kerem'in",
+        ] {
+            assert!(!is_sensitive_chunk(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn passwords_need_no_capital_to_be_recognised() {
+        for sensitive in [
+            "zumrut2026!", "zumrut#2026", "zumrut_2026", "$2026zumrut", "\"zumrut2026!\"", "zumrut2026!,",
+        ] {
+            assert!(is_sensitive_chunk(sensitive), "{sensitive}");
+        }
+        for allowed in ["3.katta!", "5'inde?", "%50'sinden", "%12,5'inden", "10.sınıfta?!", "geldim!"] {
+            assert!(!is_sensitive_chunk(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn an_address_or_a_code_is_recognised_with_letters_attached() {
+        for sensitive in [
+            "gizliportal.comda", "gizliportal.comdan", "gizliportal.com-da", "gizliportal.netteki",
+            "gizliportal.online", "gizliportal.shop", "gizliportal.site", "gizliportal.shop'ta",
+            "482913ü", "849201nolu", "kod-482913", "kod482913", "482\u{200B}913",
+            "482\u{2060}913'ü", "1\u{200D}2345678901",
+        ] {
+            assert!(is_sensitive_chunk(sensitive), "{sensitive}");
+        }
+        for allowed in ["geldim.sonra", "iletişim.komisyon", "2.5'ten", "bölüm-12", "A101'e"] {
+            assert!(!is_sensitive_chunk(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn years_dates_and_prices_are_everyday_text() {
+        for allowed in [
+            "1453'te", "1881'de", "1800'lerde", "2026'nın", "25.12.2026'da", "1.5.2026'ya",
+            "25/12/2026'da", "1250,50", "1250,50'ye", "1.250,50", "138.354,07", "1250,50TL",
+            "(1250,50)",
+        ] {
+            assert!(!is_sensitive_chunk(allowed), "{allowed}");
+        }
+        for sensitive in [
+            "2100'e", "0999'u", "4821'i", "45.12.2026'da", "482913,50", "482.91,50", "4829,1300",
+            "kod:1453", "1453", "123.456.789.012,50",
+        ] {
+            assert!(is_sensitive_chunk(sensitive), "{sensitive}");
+        }
+    }
+
+    #[test]
+    fn a_word_beside_the_word_password_may_be_one() {
+        for sensitive in [
+            "Yeni şifrem ZumrutKale olarak değişti",
+            "Yeni şifrem Zumrut!Kale# olarak değişti",
+            "parolam zumrut_kale oldu",
+            "şifrem:ZumrutKale",
+            "SIFREM artık zumrut2026 oldu",
+            "ŞIFRE zumrut2026",
+            "ŞİFREM zumrut2026",
+        ] {
+            assert!(names_a_password(sensitive), "{sensitive}");
+        }
+        for allowed in [
+            "Şifremi unuttum, bana yeniden gönderir misin?",
+            "Ahmet e-posta şifresini yine unutmuş!",
+            "\"Şifre\" sözcüğünü İzmir'de duydum...",
+            "ZumrutKale adında bir yer",
+        ] {
+            assert!(!names_a_password(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn a_year_or_a_price_excuses_only_a_turkish_ending() {
+        for sensitive in [
+            "12,50'ayse@ornek.com",
+            "12,50'TR330006100519786457841326",
+            "12,50'4543590012345674",
+            "1987'4321",
+            "25.12.2026'4321",
+            "1987\u{2019}4321!",
+        ] {
+            assert!(is_sensitive_chunk(sensitive), "{sensitive}");
+        }
+        assert!(is_sensitive_or_pii("1987'4321"));
+        for allowed in ["12,50'ye", "1453'te", "2026'daki?", "2025'ten!", "2026'da,", "25.12.2026'da!"] {
+            assert!(!is_sensitive_chunk(allowed), "{allowed}");
+        }
+        assert!(is_sensitive_chunk("2026.zumrut!"));
+    }
+
+    #[test]
+    fn beside_the_word_password_a_capital_is_enough_to_doubt() {
+        for sensitive in [
+            "Yeni şifrem Kirazagaci! oldu",
+            "Yeni şifrem Kirazagaci!",
+            "şifrem:Kirazagaci!",
+            "Yeni şifrem KIRAZAGACI oldu",
+            "Yeni şifrem Kiraz-Agaci oldu",
+        ] {
+            assert!(names_a_password(sensitive), "{sensitive}");
+        }
+        for allowed in [
+            "Yeni şifrem oldu!",
+            "Tamam! Şifremi değiştirdim",
+            "Şifre değişti. Tamam!",
+            "Yeni Şifrem!",
+            "Wi-Fi şifresi ne?",
+            "e-Devlet şifremi unuttum",
+            "Ahmet TC ile SMS şifresi istedi",
+            "ŞİFREMİ UNUTTUM YARDIM EDİN",
+        ] {
+            assert!(!names_a_password(allowed), "{allowed}");
         }
     }
 }

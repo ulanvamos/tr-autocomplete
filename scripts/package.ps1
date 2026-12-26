@@ -10,10 +10,33 @@ try {
     $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
     if (-not $version) { throw 'Version not found in Cargo.toml' }
 
+    # The program must not carry the folders of the computer it was built on, and with them the
+    # name of the user. The last prefix that fits counts. Added to the flags in .cargo\config.toml.
+    $rustHost = [regex]::Match((rustc -vV | Out-String), '(?m)^host: (\S+)').Groups[1].Value
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+    $remap = "$env:USERPROFILE=home", "$cargoHome=cargo", "$cargoHome\registry\src=crates.io", "$root=trflow" |
+        ForEach-Object { "'--remap-path-prefix=$_'" }
+    $flags = "target.$rustHost.rustflags=[$($remap -join ',')]"
+
+    # Stops if the folder of the user is still in a finished program.
+    function Assert-NoUserFolder([string]$file) {
+        $latin1 = [Text.Encoding]::GetEncoding(28591)
+        $content = $latin1.GetString([IO.File]::ReadAllBytes($file))
+        foreach ($folder in $env:USERPROFILE, $env:USERPROFILE.Replace('\', '/')) {
+            foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) {
+                $wanted = $latin1.GetString($encoding.GetBytes($folder))
+                if ($content.IndexOf($wanted, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    throw "$file contains the folder of the user. Build it with this script, without -SkipBuild."
+                }
+            }
+        }
+    }
+
     if (-not $SkipBuild) {
-        cargo build --release --locked -p daemon
+        cargo build --release --locked --config $flags -p daemon
         if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
     }
+    Assert-NoUserFolder "$root\target\release\TRFlow.exe"
 
     $modelFiles = 'tr_lexicon.fst', 'tr_ascii.fst', 'tr_ascii_targets.bin', 'tr_ngram.bin'
     foreach ($f in $modelFiles) {
@@ -42,10 +65,11 @@ try {
 
     $env:TRFLOW_PACKAGE = $zip
     try {
-        cargo build --release --locked -p setup
+        cargo build --release --locked --config $flags -p setup
         if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
     }
     finally { Remove-Item Env:TRFLOW_PACKAGE }
+    Assert-NoUserFolder "$root\target\release\TRFlow-Kurulum.exe"
     $setup = Join-Path $root "dist\TRFlow-v$version-Kurulum.exe"
     Copy-Item 'target\release\TRFlow-Kurulum.exe' $setup -Force
 

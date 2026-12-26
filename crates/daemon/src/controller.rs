@@ -26,6 +26,9 @@ use semantic_llm::{
     SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
+use style_profile::{
+    context_of_chunk, holds_the_named_password, learnable_words, password_may_follow, LearnableWord,
+};
 use tracing::{debug, info, warn};
 
 use crate::config::DaemonConfig;
@@ -367,6 +370,9 @@ where
     selected: Option<usize>,
     list_keys: Arc<AtomicU8>,
     snippets: SnippetMap,
+    remembering: bool,
+    /// The window in which the text broke off right after the word for password, or 0.
+    password_named_in: isize,
 }
 
 impl<P, E, S, R> DaemonController<P, E, S, R>
@@ -411,6 +417,8 @@ where
             alternatives: None,
             selected: None,
             list_keys: Arc::new(AtomicU8::new(LIST_KEYS_OFF)),
+            remembering: true,
+            password_named_in: 0,
         }
     }
 
@@ -643,6 +651,7 @@ where
     /// Sets global pause state. Pausing immediately hides the overlay and disarms Tab swallow.
     pub fn set_paused(&mut self, paused: bool) -> Result<(), CoreError> {
         self.config.paused = paused;
+        self.share_reading_allowed();
         if paused {
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -776,6 +785,7 @@ where
     /// Sets per-application override enablement (`false` disables autocomplete for that process).
     pub fn set_app_enabled(&mut self, process_name: &str, enabled: bool) -> Result<(), CoreError> {
         self.config.set_process_enabled(process_name, enabled);
+        self.share_reading_allowed();
         if !enabled && self.config.is_process_disabled(&self.focus.process_name) {
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -786,6 +796,7 @@ where
     /// Toggles per-application enablement for `process_name` and returns the new enabled state.
     pub fn toggle_app_enabled(&mut self, process_name: &str) -> Result<bool, CoreError> {
         let now_enabled = self.config.toggle_process_enabled(process_name);
+        self.share_reading_allowed();
         if !now_enabled && self.config.is_process_disabled(&self.focus.process_name) {
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
@@ -797,6 +808,20 @@ where
     pub fn reset_style_profile(&mut self) -> Result<(), CoreError> {
         self.style.reset()?;
         info!("User style profile reset");
+        Ok(())
+    }
+
+    /// Whether anything that is typed may be remembered; suggestions go on either way. Off until the
+    /// user has agreed. What was typed before is not remembered later either.
+    pub fn set_remembering(&mut self, on: bool) -> Result<(), CoreError> {
+        if self.remembering == on {
+            return Ok(());
+        }
+        self.remembering = on;
+        self.engine.set_remembering(on);
+        self.forget_typing_context()?;
+        // As after a click: the rest of the word is not read, and the sentence lacks its beginning.
+        self.input_state.mark_desync();
         Ok(())
     }
 
@@ -948,6 +973,30 @@ where
         self.sync_tab_swallow_flag(now_ms);
     }
 
+    /// The sentence `action` is about to complete, for automatic remembering. Call it before
+    /// [`Self::handle_action`]: the buffer and the focus still belong to the field it was typed in.
+    #[must_use]
+    pub fn finished_sentence(&self, action: &EditAction) -> Option<(AppCategory, String)> {
+        let EditAction::WordBoundary { ch, .. } = action else {
+            return None;
+        };
+        if !self.remembering
+            || self.config.paused
+            || self.config.is_process_disabled(&self.focus.process_name)
+            || !self.focus.can_suggest()
+        {
+            return None;
+        }
+        let buffer = self.input_state.buffer();
+        let sentence = core_types::finished_sentence(buffer, *ch)?;
+        // The notes judge the sentence alone. What stands before it is only known here.
+        let before = &buffer[..core_types::last_sentence_start(buffer.trim_end_matches([' ', '\t']))];
+        if password_may_follow(before) && holds_the_named_password(sentence) {
+            return None;
+        }
+        Some((self.focus.app_category, sentence.to_string()))
+    }
+
     /// Polls one pending event from `PlatformAdapter` and processes it, if available.
     pub fn poll_and_handle(&mut self) -> Result<Option<ActionOutcome>, CoreError> {
         let Some(action) = self.platform.poll_event() else {
@@ -976,7 +1025,7 @@ where
             EditAction::FocusChanged { hwnd, .. } => {
                 // Fail-closed: immediately wipe shadow state, cancel semantic requests, clear cache,
                 // hide overlay, disarm Tab swallow, and mark focus unverified.
-                self.input_state.clear();
+                self.clear_for_window(hwnd);
                 self.last_accepted_meta = None;
                 self.last_caret = CaretContext::default();
                 self.cancel_and_clear_semantic();
@@ -988,6 +1037,19 @@ where
                 self.clear_and_hide()?;
                 debug!(hwnd, "FocusChanged: fail-closed state cleared");
                 Ok(ActionOutcome::Suppressed)
+            }
+
+            EditAction::CaretAtWordStart { behind_text, .. } => {
+                self.last_accepted_meta = None;
+                self.input_state.clear();
+                // As after any space that follows unread text: the sentence is known to lack its
+                // beginning and is not remembered.
+                if behind_text {
+                    self.input_state.push_char(' ');
+                }
+                self.cancel_and_clear_semantic();
+                self.clear_and_hide()?;
+                Ok(ActionOutcome::Dismissed)
             }
 
             EditAction::NavigationOrMouseDesync { .. } => {
@@ -1005,7 +1067,7 @@ where
                     .active_suggestion
                     .as_ref()
                     .is_some_and(|s| s.source() == SuggestionSource::Snippet);
-                if let Some(target) = self.active_target_word.take().filter(|_| !is_snippet) {
+                if let Some(target) = self.active_target_word.take().filter(|_| !is_snippet && self.remembering) {
                     if self.refresh_focus_and_check_hard_gate()? && self.focus.can_suggest() {
                         let prev = chain.as_ref().unwrap_or(&self.input_state).previous_words(3);
                         self.style
@@ -1123,8 +1185,9 @@ where
                         .map(|m| m.is_chromium_or_electron)
                         .unwrap_or(self.last_caret.is_chromium_or_electron);
 
+                    let done = usize::from(self.platform.undo_key_deletes());
                     let typed = self.platform.inject_replace(
-                        edit.undo_backspaces(),
+                        edit.undo_backspaces().saturating_sub(done),
                         edit.restore_text(),
                         is_electron,
                     );
@@ -1166,18 +1229,17 @@ where
         ch: char,
         timestamp_ms: u64,
     ) -> Result<ActionOutcome, CoreError> {
-        let completed_word = self.input_state.current_word().to_string();
-        let prev_words = self.input_state.previous_words(3);
+        // Nothing is learned before a space: only then is it known what the letters belong to.
+        if ch.is_whitespace() && self.remembering && self.focus.can_suggest() {
+            for LearnableWord { prev, word } in learnable_words(self.input_state.buffer()) {
+                self.style.record_word(self.focus.app_category, &prev, &word);
+            }
+        }
 
         self.last_accepted_meta = None;
         self.input_state.push_char(ch);
         self.last_typing_ms = Some(timestamp_ms);
         self.pending_semantic_pause = false;
-
-        if !completed_word.is_empty() && self.focus.can_suggest() {
-            self.style
-                .record_word(self.focus.app_category, &prev_words, &completed_word);
-        }
 
         if ch == ' ' {
             // Instant Tier-1 path first (<3 ms).
@@ -1447,6 +1509,40 @@ where
         Ok(None)
     }
 
+    /// Forgets the text of the window that was in front. If a password was about to be typed there, it
+    /// may follow in the next window, or here once the user is back: that text then counts as one
+    /// with something unread in front of it.
+    fn clear_for_window(&mut self, hwnd: isize) {
+        let typed = self.input_state.buffer();
+        let mut may_follow = false;
+        if typed.trim().is_empty() {
+            // Nothing was typed since the last change.
+            may_follow = typed == " ";
+        } else if password_may_follow(typed) {
+            may_follow = true;
+            self.password_named_in = self.focus.hwnd;
+        } else if self.password_named_in == self.focus.hwnd {
+            self.password_named_in = 0;
+        }
+        may_follow |= hwnd != 0 && hwnd == self.password_named_in;
+        self.input_state.clear();
+        if may_follow {
+            self.input_state.push_char(' ');
+        }
+    }
+
+    /// Tells the platform whether it may read in the window in front. What happens there while it may
+    /// not goes unseen, so what is remembered of the text no longer counts.
+    fn share_reading_allowed(&mut self) {
+        let allowed =
+            !self.config.paused && !self.config.is_process_disabled(&self.focus.process_name);
+        if !allowed {
+            self.input_state.mark_desync();
+            self.last_accepted_meta = None;
+        }
+        self.platform.set_reading_allowed(allowed);
+    }
+
     /// Queries `platform.query_focus()` and enforces hard fail-closed security gates
     /// (`hwnd != 0`, `focus_verified`, `is_editable`, `!is_password`, `!is_denylisted`,
     /// `!is_fullscreen_game`). If any hard gate fails, wipes `InputState` immediately so
@@ -1467,13 +1563,14 @@ where
 
         // Detect silent window handle switch even if a FocusChanged event was dropped.
         if queried.hwnd != self.focus.hwnd && self.focus.hwnd != 0 {
-            self.input_state.clear();
+            self.clear_for_window(queried.hwnd);
             self.last_accepted_meta = None;
             self.cancel_and_clear_semantic();
             self.clear_and_hide()?;
         }
 
         self.focus = queried;
+        self.share_reading_allowed();
 
         let hard_safe = self.focus.hwnd != 0
             && self.focus.focus_verified
@@ -1896,6 +1993,9 @@ where
             c
         };
 
+        // Typing takes a moment, and the word would appear on top of its own suggestion.
+        let _ = self.clear_and_hide();
+
         match &suggestion {
             Suggestion::AppendSuffix { suffix, .. } => {
                 let typed = self.platform.inject_append(suffix);
@@ -1939,8 +2039,8 @@ where
 
         // Read back from the buffer so phrases and chained words get the right context.
         let accepted_word = self.input_state.current_word().trim().to_string();
-        let prev_words = self.input_state.previous_words(3);
-        if !accepted_word.is_empty() {
+        let context = context_of_chunk(self.input_state.buffer());
+        if let Some(prev_words) = context.filter(|_| !accepted_word.is_empty() && self.remembering) {
             self.style
                 .record_accepted(self.focus.app_category, &prev_words, &accepted_word);
             self.last_accepted_meta = Some(AcceptedMeta {
@@ -1967,7 +2067,7 @@ where
             return Ok(());
         }
         let mut spaced = self.input_state.clone();
-        spaced.push_char(' ');
+        spaced.push_assumed_space();
 
         let real = std::mem::replace(&mut self.input_state, spaced);
         let best = self.select_best_suggestion();
@@ -2149,6 +2249,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
 
+    thread_local! {
+        /// What happened on the screen, in order.
+        static EVENTS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum InjectionCall {
         Append(String),
@@ -2163,8 +2268,10 @@ mod tests {
         events: VecDeque<EditAction>,
         focus: FocusState,
         caret: CaretContext,
+        reading_allowed: Option<bool>,
         injections: Vec<InjectionCall>,
         cut_short: bool,
+        undo_key_deletes: bool,
         hwkb_enabled: bool,
     }
 
@@ -2196,8 +2303,10 @@ mod tests {
                     window_title: "Notlar - Notepad".into(),
                     is_chromium_or_electron: false,
                 },
+                reading_allowed: None,
                 injections: Vec::new(),
                 cut_short: false,
+                undo_key_deletes: false,
                 hwkb_enabled: false,
             }
         }
@@ -2216,10 +2325,15 @@ mod tests {
             Ok(self.caret.clone())
         }
 
+        fn set_reading_allowed(&mut self, allowed: bool) {
+            self.reading_allowed = Some(allowed);
+        }
+
         fn inject_append(&mut self, text: &str) -> Result<(), CoreError> {
             if self.cut_short {
                 return Err(CoreError::Platform("cut short".into()));
             }
+            EVENTS.with_borrow_mut(|e| e.push("typed"));
             self.injections.push(InjectionCall::Append(text.to_string()));
             Ok(())
         }
@@ -2236,6 +2350,10 @@ mod tests {
                 is_electron,
             });
             Ok(())
+        }
+
+        fn undo_key_deletes(&self) -> bool {
+            self.undo_key_deletes
         }
 
         fn is_hwkb_text_prediction_enabled(&self) -> bool {
@@ -2386,6 +2504,9 @@ mod tests {
         }
 
         fn hide(&mut self) -> Result<(), CoreError> {
+            if self.visible {
+                EVENTS.with_borrow_mut(|e| e.push("hidden"));
+            }
             self.hide_count += 1;
             self.visible = false;
             Ok(())
@@ -2644,6 +2765,87 @@ mod tests {
         assert_eq!(ctrl.active_suggestion().unwrap().display_text(), "aba");
     }
 
+    /// Types `text` key by key and returns the sentences the main loop would remember.
+    fn finished_while_typing(ctrl: &mut TestController, text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for ch in text.chars() {
+            let action = if ch.is_alphanumeric() || core_types::is_apostrophe(ch) {
+                EditAction::InsertText { text: ch.into(), timestamp_ms: 10 }
+            } else {
+                EditAction::WordBoundary { ch, timestamp_ms: 10 }
+            };
+            found.extend(ctrl.finished_sentence(&action).map(|(_, s)| s));
+            ctrl.handle_action(action).unwrap();
+        }
+        found
+    }
+
+    #[test]
+    fn sentences_are_remembered_whole_and_only_from_the_field_they_were_typed_in() {
+        let mut ctrl = make_controller();
+        assert_eq!(
+            finished_while_typing(&mut ctrl, "Şifrem Zumrut2026! Adres gizliportal.com oldu.\nTamam\n"),
+            ["Şifrem Zumrut2026!", "Adres gizliportal.com oldu.", "Tamam"]
+        );
+
+        // Enter sends the form and a password field has the focus before the key is handled.
+        assert!(finished_while_typing(&mut ctrl, "Yarın gelirim").is_empty());
+        ctrl.platform_mut().focus.hwnd = 2002;
+        ctrl.platform_mut().focus.is_password = true;
+        assert_eq!(finished_while_typing(&mut ctrl, "\n"), ["Yarın gelirim"]);
+        assert!(finished_while_typing(&mut ctrl, "gizli parola. \n").is_empty());
+
+        ctrl.platform_mut().focus.is_password = false;
+        assert_eq!(finished_while_typing(&mut ctrl, "x Geldim.\n"), ["Geldim."; 0]);
+        ctrl.set_paused(true).unwrap();
+        assert!(finished_while_typing(&mut ctrl, "Gizli kalsın. ").is_empty());
+    }
+
+    #[test]
+    fn a_sentence_behind_the_word_for_password_is_not_remembered() {
+        for (typed, remembered) in [
+            ("Yeni şifrem değişti! kirazli77 oldu artık onu kullan. ", &["Yeni şifrem değişti!"][..]),
+            ("Şifre:\nkirazli77 bunu kimseye söyleme lütfen\n", &["Şifre:"]),
+            ("Parolam şu. Tamam. kirazli77 bunu unutma. ", &["Parolam şu.", "Tamam."]),
+            // Everyday sentences behind it stay, and so does everything further on.
+            ("Şifremi unuttum. Yarın seni ararım. Saat 15.30 olur. ",
+             &["Şifremi unuttum.", "Yarın seni ararım.", "Saat 15.30 olur."]),
+            ("Dün geldim. Windows11 kurdum. ", &["Dün geldim.", "Windows11 kurdum."]),
+        ] {
+            assert_eq!(finished_while_typing(&mut make_controller(), typed), remembered, "{typed}");
+        }
+    }
+
+    #[test]
+    fn the_word_for_password_is_not_forgotten_when_the_window_changes() {
+        let to = |ctrl: &mut TestController, hwnd| {
+            ctrl.platform_mut().focus.hwnd = hwnd;
+            ctrl.handle_action(EditAction::FocusChanged { hwnd, timestamp_ms: 20 }).unwrap();
+        };
+        let learned = |ctrl: &TestController| -> Vec<String> {
+            ctrl.style().recorded_words.iter().map(|w| w.2.clone()).collect()
+        };
+        // Away to look it up and back, also with something typed there.
+        for elsewhere in ["", "bankam "] {
+            let mut ctrl = make_controller();
+            finished_while_typing(&mut ctrl, "Şifre: ");
+            to(&mut ctrl, 2002);
+            finished_while_typing(&mut ctrl, elsewhere);
+            to(&mut ctrl, 1001);
+            assert_eq!(finished_while_typing(&mut ctrl, "kirazli77 bunu kimseye söyleme.\n"), [""; 0]);
+            assert!(!learned(&ctrl).contains(&"kirazli77".to_string()), "{elsewhere:?}");
+            // Once more away and back it is an ordinary window again.
+            to(&mut ctrl, 2002);
+            to(&mut ctrl, 1001);
+            assert_eq!(finished_while_typing(&mut ctrl, "Yarın gelirim.\n"), ["Yarın gelirim."]);
+        }
+        // Without that word a change of window costs nothing.
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "Selam ");
+        to(&mut ctrl, 2002);
+        assert_eq!(finished_while_typing(&mut ctrl, "Yarın gelirim.\n"), ["Yarın gelirim."]);
+    }
+
     #[test]
     fn typing_cut_short_is_neither_learned_nor_built_upon() {
         let mut ctrl = make_controller();
@@ -2697,6 +2899,87 @@ mod tests {
         assert_eq!(ctrl.active_suggestion().unwrap().display_text(), "iyorum");
         assert_eq!(list_keys(&ctrl), LIST_KEYS_READY);
         assert_eq!(ctrl.input_state().buffer(), "gid");
+    }
+
+    #[test]
+    fn after_a_click_backspace_neither_undoes_nor_counts_against_the_word() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "merh", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        ctrl.handle_action(EditAction::NavigationOrMouseDesync { timestamp_ms: 340 }).unwrap();
+        let outcome = ctrl.handle_action(EditAction::Backspace { timestamp_ms: 350 }).unwrap();
+        assert!(!matches!(outcome, ActionOutcome::Undone(_)));
+        assert_eq!(ctrl.platform().injections, [InjectionCall::Append("aba".into())]);
+        assert!(ctrl.style().rejected.is_empty());
+    }
+
+    #[test]
+    fn after_a_click_a_word_is_only_offered_where_one_can_start() {
+        let click = EditAction::NavigationOrMouseDesync { timestamp_ms: 200 };
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "nas", 100);
+        ctrl.handle_action(click.clone()).unwrap();
+        type_text(&mut ctrl, "merh", 300);
+        assert!(ctrl.active_suggestion().is_none());
+
+        ctrl.handle_action(click).unwrap();
+        ctrl.handle_action(EditAction::CaretAtWordStart { behind_text: false, timestamp_ms: 400 }).unwrap();
+        type_text(&mut ctrl, "merh", 400);
+        assert_eq!(ctrl.input_state().buffer(), "merh");
+        assert!(ctrl.active_suggestion().is_some());
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 700 }).unwrap();
+        assert_eq!(ctrl.platform().injections, [InjectionCall::Append("aba".into())]);
+    }
+
+    #[test]
+    fn a_sentence_joined_in_the_middle_is_marked_as_one_without_its_beginning() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "nas", 100);
+        for (behind_text, buffer) in [(true, " gitmedim çünkü"), (false, "gitmedim çünkü")] {
+            ctrl.handle_action(EditAction::NavigationOrMouseDesync { timestamp_ms: 200 }).unwrap();
+            ctrl.handle_action(EditAction::CaretAtWordStart { behind_text, timestamp_ms: 300 }).unwrap();
+            type_text(&mut ctrl, "gitmedim", 300);
+            ctrl.handle_action(EditAction::WordBoundary { ch: ' ', timestamp_ms: 400 }).unwrap();
+            type_text(&mut ctrl, "çünkü", 500);
+            // Sentences are only remembered whole, and a space at the front says that this one is not.
+            assert_eq!(ctrl.input_state().buffer(), buffer);
+        }
+    }
+
+    #[test]
+    fn the_platform_knows_when_it_may_not_read() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "m", 100);
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+        ctrl.set_paused(true).unwrap();
+        assert_eq!(ctrl.platform().reading_allowed, Some(false), "at once, not with the next key");
+        type_text(&mut ctrl, "e", 200);
+        assert_eq!(ctrl.platform().reading_allowed, Some(false));
+        ctrl.set_paused(false).unwrap();
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+        assert!(ctrl.input_state().is_desynced(), "nobody saw what happened meanwhile");
+
+        let program = ctrl.focus_state().process_name.clone();
+        ctrl.set_app_enabled(&program, false).unwrap();
+        assert_eq!(ctrl.platform().reading_allowed, Some(false));
+        // Another program comes to the front, and later the first one again.
+        ctrl.platform_mut().focus.process_name = "baska.exe".into();
+        type_text(&mut ctrl, "m", 300);
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+        ctrl.platform_mut().focus.process_name = program.clone();
+        type_text(&mut ctrl, "m", 400);
+        assert_eq!(ctrl.platform().reading_allowed, Some(false));
+        assert!(ctrl.toggle_app_enabled(&program).unwrap());
+        assert_eq!(ctrl.platform().reading_allowed, Some(true));
+    }
+
+    #[test]
+    fn the_suggestion_is_gone_before_the_accepted_word_is_typed_over_it() {
+        let mut ctrl = make_controller();
+        type_text(&mut ctrl, "merh", 100);
+        EVENTS.take();
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        assert_eq!(EVENTS.take()[..2], ["hidden", "typed"]);
     }
 
     #[test]
@@ -2902,6 +3185,18 @@ mod tests {
             assert_eq!(ctrl.input_state().buffer(), "teşekkür");
             assert!(ctrl.active_suggestion().is_none());
         }
+    }
+
+    #[test]
+    fn undo_leaves_out_what_the_key_itself_has_deleted() {
+        let mut ctrl = make_controller();
+        ctrl.platform_mut().undo_key_deletes = true;
+        type_text(&mut ctrl, "merh", 100);
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 350 }).unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "merh");
+        let last = ctrl.platform().injections.last();
+        assert!(matches!(last, Some(InjectionCall::Replace { backspaces: 2, .. })), "{last:?}");
     }
 
     #[test]
@@ -3427,5 +3722,159 @@ mod tests {
                 source: SuggestionSource::Semantic,
             })
         );
+    }
+
+    #[test]
+    fn no_part_of_a_password_or_an_address_reaches_the_style_profile() {
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "Zumrut2026! ayse.yilmaz@ornek.com zumrut#2026\n");
+        finished_while_typing(&mut ctrl, "şifrem:ZumrutKale ");
+        assert_eq!(ctrl.style().recorded_words, []);
+
+        // Nor as the word before another one, typed or accepted.
+        finished_while_typing(&mut ctrl, "bana ayse@ornek.com yaz merh");
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
+        let words = |list: &[(AppCategory, Vec<String>, String)]| -> Vec<(String, String)> {
+            list.iter().map(|(_, prev, word)| (prev.join(" "), word.clone())).collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(words(&ctrl.style().recorded_words), [pair("", "bana"), pair("", "yaz")]);
+        assert_eq!(words(&ctrl.style().accepted), [pair("yaz", "merhaba")]);
+
+        // Everyday marks do not stop learning.
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "dün geldim, (yarın) evet/hayır ");
+        let learned: Vec<_> = ctrl.style().recorded_words.iter().map(|w| w.2.as_str()).collect();
+        assert_eq!(learned, ["dün", "geldim", "yarın", "evet", "hayır"]);
+    }
+
+    #[test]
+    fn a_password_typed_behind_unread_text_is_not_learned() {
+        let click = EditAction::NavigationOrMouseDesync { timestamp_ms: 10 };
+        let learned = |ctrl: &TestController| -> Vec<String> {
+            ctrl.style().recorded_words.iter().map(|w| w.2.clone()).collect()
+        };
+        // "şifrem" stands in the box and is not seen; the click is right behind it.
+        let mut ctrl = make_controller();
+        ctrl.handle_action(click.clone()).unwrap();
+        finished_while_typing(&mut ctrl, " zumrut2026 oldu bugün ");
+        assert_eq!(learned(&ctrl), ["oldu", "bugün"]);
+
+        // A long text that no longer fits the buffer, and an empty box, lose nothing.
+        let mut ctrl = make_controller();
+        let long = "dün akşam eve geldim ".repeat(60);
+        finished_while_typing(&mut ctrl, &long);
+        assert_eq!(learned(&ctrl).len(), 240);
+        assert!(ctrl.style().recorded_words[3..].iter().all(|(_, prev, _)| prev.len() == 3));
+        ctrl.handle_action(EditAction::FocusChanged { hwnd: 1001, timestamp_ms: 20 }).unwrap();
+        finished_while_typing(&mut ctrl, "win32 ");
+        assert_eq!(learned(&ctrl).len(), 241);
+    }
+
+    /// A click behind "şifrem: " and a word the application says starts there, as the platform hands
+    /// it over, with the real engine and the real style profile.
+    #[test]
+    fn a_password_typed_after_a_click_behind_its_name_is_kept_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        model_format::ModelBundleWriter::new().write_to_dir(dir.path()).unwrap();
+        // Returns the sentences the main loop would remember, whether the style profile holds the
+        // first word, and what is offered for its first letters later in the session.
+        let write = |behind_text: bool, word: &str, rest: &str| {
+            let mut ctrl = DaemonController::new(
+                MockPlatform::new_verified(),
+                nlp_engine::TurkishNlpEngine::open(dir.path()).unwrap(),
+                style_profile::LocalStyleProfile::in_memory().unwrap(),
+                MockRenderer::default(),
+                DaemonConfig::default(),
+            );
+            let mut sentences = Vec::new();
+            for _ in 0..3 {
+                let (first, others) = word.split_at(1);
+                let (second, others) = others.split_at(1);
+                let start = [
+                    EditAction::NavigationOrMouseDesync { timestamp_ms: 10 },
+                    EditAction::InsertText { text: first.into(), timestamp_ms: 10 },
+                    EditAction::CaretAtWordStart { behind_text, timestamp_ms: 10 },
+                    EditAction::InsertText { text: format!("{first}{second}"), timestamp_ms: 10 },
+                ];
+                // The session counts a word again only after others.
+                let keys = others.chars().chain(rest.chars()).chain("bugün geldim ".chars()).map(|ch| match ch {
+                    ch if ch.is_alphanumeric() => {
+                        EditAction::InsertText { text: ch.into(), timestamp_ms: 10 }
+                    }
+                    ch => EditAction::WordBoundary { ch, timestamp_ms: 10 },
+                });
+                for action in start.into_iter().chain(keys) {
+                    sentences.extend(ctrl.finished_sentence(&action).map(|(_, s)| s));
+                    ctrl.handle_action(action).unwrap();
+                }
+            }
+            let app = ctrl.focus_state().app_category;
+            let learned = ctrl.style().is_staged_word(app, word);
+            let asked = InputState::from_text(&format!("sonra {}", &word[..4]));
+            let offered = ctrl.engine.word_ends_top_k(&asked, app, true, None, 5);
+            (sentences, learned, !offered.is_empty())
+        };
+
+        for word in ["zumrut2026", "zumrutkale"] {
+            for rest in [" ", "\n", " oldu bunu kimseye söyleme lütfen. ", " oldu bunu kimseye söyleme\n"] {
+                let (sentences, learned, offered) = write(true, word, rest);
+                assert_eq!(sentences, [""; 0], "{word}{rest:?}");
+                assert!(!learned, "style profile: {word}{rest:?}");
+                assert!(!offered, "session: {word}{rest:?}");
+            }
+        }
+
+        // In an empty box nothing stands in front, and the same way of asking finds the word.
+        let (sentences, learned, offered) = write(false, "zumrutkale", " oldu.\n");
+        assert_eq!(sentences[0], "zumrutkale oldu.");
+        assert_eq!((learned, offered), (true, true));
+    }
+
+    #[test]
+    fn nothing_typed_before_the_user_agrees_is_remembered_then_or_later() {
+        let mut ctrl = make_controller();
+        ctrl.set_remembering(false).unwrap();
+        // Learned, accepted, taken back and turned down; suggestions are there all along.
+        assert_eq!(finished_while_typing(&mut ctrl, "Dün akşam eve geldim. Bugün gid"), [""; 0]);
+        assert!(ctrl.active_suggestion().is_some());
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
+        assert_eq!(ctrl.platform().injections.len(), 1);
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 950 }).unwrap();
+        finished_while_typing(&mut ctrl, " merh");
+        ctrl.handle_action(EditAction::DismissEscape { timestamp_ms: 960 }).unwrap();
+        finished_while_typing(&mut ctrl, " yarın merh");
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 1900 }).unwrap();
+        let kept = |ctrl: &TestController| {
+            let style = ctrl.style();
+            style.recorded_words.len() + style.accepted.len() + style.rejected.len()
+        };
+        assert_eq!(kept(&ctrl), 0);
+
+        // The word and the sentence begun before stay out, also when they end afterwards.
+        ctrl.set_remembering(true).unwrap();
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 1950 }).unwrap();
+        assert_eq!(finished_while_typing(&mut ctrl, "lar geldi bunu gördüm."), [""; 0]);
+        assert_eq!(finished_while_typing(&mut ctrl, " Yarın görüşürüz.\n"), ["Yarın görüşürüz."]);
+        assert!(ctrl.style().rejected.is_empty());
+        let learned: Vec<_> = ctrl.style().recorded_words.iter().map(|w| w.2.as_str()).collect();
+        assert_eq!(learned, ["bunu", "gördüm", "Yarın", "görüşürüz"]);
+        // Agreeing again changes nothing, and it can be switched off again.
+        ctrl.set_remembering(true).unwrap();
+        assert_eq!(finished_while_typing(&mut ctrl, "Tamam olur.\n"), ["Tamam olur."]);
+        ctrl.set_remembering(false).unwrap();
+        let before = kept(&ctrl);
+        assert_eq!(finished_while_typing(&mut ctrl, "Bunu unut.\n"), [""; 0]);
+        assert_eq!(kept(&ctrl), before);
+    }
+
+    #[test]
+    fn a_part_with_a_mark_is_not_finished_by_accepting_a_word_in_it() {
+        for (typed, finished) in [("dün teş", "dün teşekkür "), ("dün kiraz.teş", "dün ")] {
+            let mut ctrl = make_controller();
+            finished_while_typing(&mut ctrl, typed);
+            ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
+            assert_eq!(ctrl.chain_state.as_ref().unwrap().finished_text(), finished);
+        }
     }
 }

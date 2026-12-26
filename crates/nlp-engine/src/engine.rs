@@ -31,7 +31,7 @@ use crate::deasciifier::{
 use crate::morphology::{
     build_suggestion_for_target, generate_apostrophe_suffixes, is_turkish_vowel,
     minimal_diff_slices, mutated_stem_variants, preserve_turkish_case_apostrophe_aware,
-    softens_before_vowel, tech_phonetic_profile, vowel_drop_stem,
+    tech_phonetic_profile,
 };
 
 /// Default Stupid Backoff factor `alpha` (Brants et al., 2007).
@@ -142,11 +142,33 @@ pub(crate) fn resolve_context_word_id(reader: &ModelBundleReader, word_lower: &s
     None
 }
 
+/// The last words of the current sentence that may be remembered for this session. Parts of an
+/// address or a password are not among them, see [`style_profile::learnable`].
+fn finished_words_lower(finished: &str) -> Vec<String> {
+    let start = finished
+        .char_indices()
+        .rev()
+        .find(|&(at, c)| {
+            matches!(c, '\n' | '\r')
+                || (c.is_whitespace() && finished[..at].ends_with(['.', '!', '?']))
+        })
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    // Judged with the sentence before, which may have named a password.
+    let words = style_profile::context_of_chunk(finished).unwrap_or_default();
+    let of_sentence = core_types::words_of(&finished[start..]).len();
+    words[words.len().saturating_sub(of_sentence)..].iter().map(|w| tr_to_lowercase(w)).collect()
+}
+
 /// Session recency cache tracking words and bigrams recently typed by the user.
 #[derive(Debug, Default)]
 struct SessionRecencyCache {
     step: u64,
     last_observed_tail: (String, String),
+    /// Hash of the text observed last, which changes only with a space, not with every letter. The
+    /// text itself is not kept, it may hold what the filter leaves out.
+    last_finished: u64,
+    /// The user has not agreed to anything being remembered.
+    off: bool,
     recent_unigrams: HashMap<String, (u64, u32)>,
     /// Secondary sorted index of unigrams with `count >= SESSION_PATTERN_MIN_COUNT` for O(log K) prefix lookup.
     repeated_unigrams: BTreeMap<String, u32>,
@@ -164,6 +186,19 @@ const MAX_SESSION_TRIGRAMS: usize = 1024;
 const SESSION_PATTERN_MIN_COUNT: u32 = 2;
 
 impl SessionRecencyCache {
+    fn observe_finished(&mut self, finished: &str) {
+        if self.off {
+            return;
+        }
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(finished, &mut hasher);
+        let hash = std::hash::Hasher::finish(&hasher);
+        if self.last_finished != hash {
+            self.last_finished = hash;
+            self.observe_context(&finished_words_lower(finished));
+        }
+    }
+
     fn observe_context(&mut self, prev_lower: &[String]) {
         let Some(last) = prev_lower.last() else {
             return;
@@ -378,6 +413,7 @@ impl SessionRecencyCache {
         self.recent_trigrams.clear();
         self.trigram_count = 0;
         self.last_observed_tail = (String::new(), String::new());
+        self.last_finished = 0;
         self.recent_unigrams.clear();
         self.repeated_unigrams.clear();
         self.recent_bigrams.clear();
@@ -878,7 +914,7 @@ impl TurkishNlpEngine {
         let prev_lower = state.previous_words_in_sentence_lower(3);
         let mut cache_guard = self.session_cache.lock().ok();
         if let Some(cache) = cache_guard.as_deref_mut() {
-            cache.observe_context(&prev_lower);
+            cache.observe_finished(state.finished_text());
         }
         let cache_ref = cache_guard.as_deref();
         let last_word_str = prev_lower.last().map(String::as_str).unwrap_or("");
@@ -908,8 +944,38 @@ impl TurkishNlpEngine {
         // Deduplicated candidate map: candidate_lower -> ScoredMidWordCandidate
         let mut pool: HashMap<String, ScoredMidWordCandidate> = HashMap::with_capacity(64);
 
-        let stem_mutates_before_vowel =
-            softens_before_vowel(&lower_prefix) || vowel_drop_stem(&lower_prefix).is_some();
+        let exact_meta = if !ends_with_apostrophe {
+            self.reader.lookup_lexicon(&lower_prefix)
+        } else {
+            None
+        };
+        // Only treat `lower_prefix + vowel_rest` as an invalid unmutated inflection when
+        // `lower_prefix` is itself a complete dictionary stem AND a mutated counterpart
+        // (`mutated_stem + rest`) exists in the lexicon. Incomplete prefixes ending in `p/ç/t/k`
+        // (`teşekk`, `üniversit`, `başbak`, `matemat`) must NOT have their vowel continuations
+        // (`teşekkür`, `üniversite`, `başbakan`, `matematik`) blocked.
+        let mutated_stems_for_filter: Vec<String> = if exact_meta.is_some() {
+            mutated_stem_variants(&lower_prefix)
+        } else {
+            Vec::new()
+        };
+        let is_invalid_unmutated = |word: &str| -> bool {
+            if mutated_stems_for_filter.is_empty() {
+                return false;
+            }
+            let Some(rest) = word.strip_prefix(lower_prefix.as_str()) else {
+                return false;
+            };
+            if !rest.chars().next().is_some_and(is_turkish_vowel) {
+                return false;
+            }
+            mutated_stems_for_filter.iter().any(|ms| {
+                let mut mutated_word = String::with_capacity(ms.len() + rest.len());
+                mutated_word.push_str(ms);
+                mutated_word.push_str(rest);
+                self.reader.lookup_lexicon(&mutated_word).is_some()
+            })
+        };
 
         // 0. Context-conditioned N-gram prefix injection: scan all active 4-gram, 3-gram, and
         // 2-gram continuations first so high-probability contextual completions are never missed
@@ -942,12 +1008,8 @@ impl TurkishNlpEngine {
                 if pool.contains_key(word) {
                     continue;
                 }
-                if direct_match && stem_mutates_before_vowel {
-                    if let Some(rest) = word.strip_prefix(lower_prefix.as_str()) {
-                        if rest.chars().next().is_some_and(is_turkish_vowel) {
-                            continue;
-                        }
-                    }
+                if direct_match && is_invalid_unmutated(word) {
+                    continue;
                 }
 
                 let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, word);
@@ -1009,22 +1071,20 @@ impl TurkishNlpEngine {
         );
 
         let mut exact_prefix_mass = 0.0f32;
-        if !ends_with_apostrophe {
-            if let Some(exact_meta) = self.reader.lookup_lexicon(&lower_prefix) {
-                let (exact_score, _, _) = self.score_lexicon_candidate_kn(
-                    &lower_prefix,
-                    exact_meta,
-                    &ctx,
-                    has_context,
-                    unigram_backoff,
-                    app,
-                    &prev_lower,
-                    cache_ref,
-                    prev_bi_map,
-                    style,
-                );
-                exact_prefix_mass = exact_score;
-            }
+        if let Some(exact_meta) = exact_meta {
+            let (exact_score, _, _) = self.score_lexicon_candidate_kn(
+                &lower_prefix,
+                exact_meta,
+                &ctx,
+                has_context,
+                unigram_backoff,
+                app,
+                &prev_lower,
+                cache_ref,
+                prev_bi_map,
+                style,
+            );
+            exact_prefix_mass = exact_score;
         }
 
         for (word, meta) in fst_hits {
@@ -1033,12 +1093,8 @@ impl TurkishNlpEngine {
             }
             // Enforce Turkish phonology contract: never suggest invalid unsoftened/un-dropped
             // vowel suffixes like `kitapı` or `ağaçı` or `burunu`.
-            if stem_mutates_before_vowel {
-                if let Some(rest) = word.strip_prefix(lower_prefix.as_str()) {
-                    if rest.chars().next().is_some_and(is_turkish_vowel) {
-                        continue;
-                    }
-                }
+            if is_invalid_unmutated(&word) {
+                continue;
             }
 
             let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &word);
@@ -1441,7 +1497,15 @@ impl TurkishNlpEngine {
         } else {
             tail_unigram_mass * tail_scale
         };
-        let has_ngram_match = items.iter().any(|(_, c)| c.matched_order >= 2);
+        // Only switch OOV mass to the higher static-ngram scale when an actual static 2/3/4-gram
+        // matched; session-recency (`recency_bi`) bumps `matched_order` to 2 on unigram-backoff
+        // scores (~1e-4), where jumping `oov_mass` ~160x to 0.0008 silences previously valid words.
+        let has_ngram_match = items.iter().any(|(_, c)| {
+            c.matched_order >= 2
+                && (c.source == SuggestionSource::Ngram
+                    || c.word_id
+                        .is_some_and(|wid| ctx.score_candidate(wid, app).is_some()))
+        });
         let is_numeric_apostrophe = ends_with_apostrophe
             && !lower_prefix
                 .trim_end_matches('\'')
@@ -1675,7 +1739,7 @@ impl TurkishNlpEngine {
         }
         let mut cache_guard = self.session_cache.lock().ok();
         if let Some(cache) = cache_guard.as_deref_mut() {
-            cache.observe_context(&prev_lower);
+            cache.observe_finished(state.finished_text());
         }
         let cache_ref = cache_guard.as_deref();
 
@@ -2249,6 +2313,13 @@ impl SuggestionEngine for TurkishNlpEngine {
     ) -> Vec<Suggestion> {
         self.suggest_candidates_with_style(state, app, deasciify_enabled, None, limit)
     }
+
+    fn set_remembering(&self, on: bool) {
+        if let Ok(mut cache) = self.session_cache.lock() {
+            cache.clear();
+            cache.off = !on;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2427,6 +2498,84 @@ mod tests {
 
     use super::*;
     use crate::deasciifier::{deasciify_word, rank_deasciify_candidates};
+
+    #[test]
+    fn typing_a_word_once_in_session_must_not_silence_it_via_oov_mass() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut w = ModelBundleWriter::new();
+        // Low-frequency words (ppm ~220..300 => decode_ppm_q10 ~1e-5) with NO static bigram after
+        // "günaydın", mirroring the real-world `"günaydın demokr"` -> `"demokratik"` bug.
+        let id_gunaydin = w
+            .add_word(VocabEntry {
+                word: "günaydın".into(),
+                general_ppm: 600,
+                chat_ppm: 600,
+                formal_ppm: 600,
+                tech_ppm: 600,
+                flags: 0,
+            })
+            .unwrap();
+        let id_arkadas = w
+            .add_word(VocabEntry {
+                word: "arkadaşlar".into(),
+                general_ppm: 600,
+                chat_ppm: 600,
+                formal_ppm: 600,
+                tech_ppm: 600,
+                flags: 0,
+            })
+            .unwrap();
+        for (word, ppm) in [
+            ("demokratik", 320),
+            ("demokrasi", 250),
+            ("demokrasinin", 200),
+        ] {
+            w.add_word(VocabEntry {
+                word: word.into(),
+                general_ppm: ppm,
+                chat_ppm: ppm,
+                formal_ppm: ppm,
+                tech_ppm: ppm,
+                flags: 0,
+            })
+            .unwrap();
+        }
+        // Give "günaydın" an unrelated static bigram so `has_context == true` and backoff applies.
+        w.add_bigram(BigramInput {
+            w1: id_gunaydin,
+            next_word: id_arkadas,
+            score_q16: model_format::encode_prob_q16(0.40),
+            domain_flags: DOMAIN_ALL,
+        });
+        w.write_to_dir(dir.path()).unwrap();
+
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+        let query = InputState::from_text("günaydın demokr");
+
+        let first = engine
+            .suggest(&query, AppCategory::General, true)
+            .expect("1st pass should suggest demokratik");
+        assert_eq!(first.display_text(), "atik");
+
+        // Typing "günaydın demokratik " once enters SessionRecencyCache (recency_bi > 0.05).
+        let _ = engine.suggest(
+            &InputState::from_text("günaydın demokratik "),
+            AppCategory::General,
+            true,
+        );
+
+        // 2nd pass MUST keep suggesting "demokratik" with >= confidence (never silenced by 160x OOV jump!).
+        let second = engine
+            .suggest(&query, AppCategory::General, true)
+            .expect("2nd pass after typing 'günaydın demokratik' must not go silent");
+        assert_eq!(second.display_text(), "atik");
+        assert!(
+            second.confidence() >= first.confidence(),
+            "2nd pass confidence ({:.3}) must not drop below 1st pass ({:.3})",
+            second.confidence(),
+            first.confidence()
+        );
+    }
 
     struct MockStyleProfile {
         boosted_word: String,
@@ -3110,6 +3259,171 @@ mod tests {
     }
 
     #[test]
+    fn a_password_typed_in_this_session_is_not_offered_again() {
+        let dir = TempDir::new().expect("tempdir");
+        ModelBundleWriter::new().write_to_dir(dir.path()).unwrap();
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+        // Asked after every letter and space, as while typing.
+        let write = |text: &str| {
+            let mut state = InputState::new();
+            for ch in text.chars() {
+                state.push_char(ch);
+                if ch.is_alphanumeric() || ch == ' ' {
+                    let _ = engine.suggest(&state, AppCategory::General, true);
+                }
+            }
+        };
+        let offered = |text: &str| -> Vec<String> {
+            let state = InputState::from_text(text);
+            let app = AppCategory::General;
+            let mut all = engine.word_ends_top_k(&state, app, true, None, 5);
+            all.extend(engine.predict_next_word_top_k(&state, app, None, 5));
+            all.iter().map(|s| s.display_text().trim().to_string()).collect()
+        };
+
+        for text in [
+            "yeni şifrem kirazli77 oldu ",
+            "Yeni şifrem değişti! kirazli77 oldu ",
+            "WhatsApp şifrem kirazli77 oldu ",
+            "bana kirazli77@ornek.com yaz ",
+            "yarın kirazli77#Agac. gel ",
+            // A click behind "şifrem:", which was not read.
+            " kirazli77 oldu ",
+        ] {
+            engine.clear_session_cache();
+            for _ in 0..3 {
+                write(text);
+            }
+            // Its first letters bring it back, and so do the words that stood in front of it.
+            let before = text.split("kirazli77").next().unwrap();
+            for asked in ["sonra kiraz", before] {
+                let found = offered(asked);
+                assert!(!found.iter().any(|w| w.contains("li77")), "{text}: {asked} -> {found:?}");
+            }
+        }
+
+        // What stands before an accepted word may still become an address: the space behind it is
+        // only assumed, to ask for the next word.
+        engine.clear_session_cache();
+        let accept = |text: &str| {
+            let mut chained = InputState::from_text(text);
+            chained.push_assumed_space();
+            let _ = engine.suggest(&chained, AppCategory::General, true);
+        };
+        for _ in 0..3 {
+            accept("yarın kirazli77.merhaba");
+            write("yarın kirazli77.merhaba@ornek.com ");
+        }
+        assert_eq!(offered("yarın kirazli77 "), [""; 0]);
+
+        // Everyday words are offered as before, also next to marks and in front of an address.
+        for text in ["dün zargonla geldim, ", "(dün) zargonla ayse@ornek.com ", " bak dün zargonla "] {
+            engine.clear_session_cache();
+            for _ in 0..2 {
+                write(text);
+            }
+            assert_eq!(offered("sonra zarg"), ["onla"], "{text}");
+        }
+        engine.clear_session_cache();
+        for _ in 0..2 {
+            accept("dün zargonla");
+            write("bak ");
+        }
+        assert_eq!(offered("sonra zarg"), ["onla"], "accepted, then Enter");
+    }
+
+    #[test]
+    fn a_word_typed_again_and_again_stays_offered_and_a_password_between_never_is() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut w = ModelBundleWriter::new();
+        let mut add = |word: &str, ppm| {
+            w.add_word(VocabEntry {
+                word: word.into(),
+                general_ppm: ppm,
+                chat_ppm: ppm,
+                formal_ppm: ppm,
+                tech_ppm: ppm,
+                flags: 0,
+            })
+            .unwrap()
+        };
+        let good_morning = add("günaydın", 600);
+        let friends = add("arkadaşlar", 600);
+        for (word, ppm) in [("demokratik", 320), ("demokrasi", 250), ("demokrasinin", 200)] {
+            add(word, ppm);
+        }
+        w.add_bigram(BigramInput {
+            w1: good_morning,
+            next_word: friends,
+            score_q16: model_format::encode_prob_q16(0.40),
+            domain_flags: DOMAIN_ALL,
+        });
+        w.write_to_dir(dir.path()).unwrap();
+
+        // The model that is shipped is not part of the repository.
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/model");
+        for model in [dir.path(), &shipped] {
+            let Ok(engine) = TurkishNlpEngine::open(model) else {
+                assert_eq!(model, shipped);
+                continue;
+            };
+            // Asked with every key, as while typing. Returns all that was offered at each key.
+            let write = |text: &str| -> Vec<(String, Option<String>)> {
+                let mut state = InputState::new();
+                text.chars()
+                    .map(|ch| {
+                        state.push_char(ch);
+                        let offered = engine.suggest(&state, AppCategory::General, true);
+                        (state.buffer().to_string(), offered.map(|s| s.display_text().to_string()))
+                    })
+                    .collect()
+            };
+            for round in 1..=4 {
+                let offered = write("günaydın demokratik ");
+                let (_, at_demokr) = offered.iter().find(|(typed, _)| typed.ends_with("demokr")).unwrap();
+                assert_eq!(at_demokr.as_deref(), Some("atik"), "round {round}, {model:?}");
+
+                for text in ["yeni şifrem demokrkale77 oldu ", "günaydın demokrkale77#Agac. gel "] {
+                    for (typed, offer) in write(text) {
+                        assert!(!offer.is_some_and(|o| o.contains("le77")), "round {round}: {typed}");
+                    }
+                }
+                for asked in ["sonra demokrk", "günaydın demokrk"] {
+                    let state = InputState::from_text(asked);
+                    let found = engine.word_ends_top_k(&state, AppCategory::General, true, None, 5);
+                    assert!(!found.iter().any(|s| s.display_text().contains("77")), "{asked}: {found:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_session_keeps_no_word_while_remembering_is_off() {
+        let dir = TempDir::new().expect("tempdir");
+        ModelBundleWriter::new().write_to_dir(dir.path()).unwrap();
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+        let write_twice = || {
+            for text in ["dün zargonla ", "dün zargonla geldim ", "bak zargonla "] {
+                let _ = engine.suggest(&InputState::from_text(text), AppCategory::General, true);
+            }
+        };
+        let offered = || {
+            let state = InputState::from_text("sonra zarg");
+            engine.word_ends_top_k(&state, AppCategory::General, true, None, 5).len()
+        };
+        let remember = |on| SuggestionEngine::set_remembering(&engine, on);
+        remember(false);
+        write_twice();
+        assert_eq!(offered(), 0);
+        remember(true);
+        assert_eq!(offered(), 0, "nor does it come back later");
+        write_twice();
+        assert_eq!(offered(), 1);
+        remember(false);
+        assert_eq!(offered(), 0, "what was kept is gone");
+    }
+
+    #[test]
     fn session_recency_cache_boosts_recently_typed_word_and_clears() {
         let dir = TempDir::new().expect("tempdir");
         let mut w = ModelBundleWriter::new();
@@ -3257,6 +3571,63 @@ mod tests {
                 .iter()
                 .any(|c| c.display_text() == "teşekkür ederim"),
             "expected 2-word phrase 'teşekkür ederim' in candidates, got {cands:?}"
+        );
+    }
+
+    #[test]
+    fn incomplete_prefix_ending_in_p_c_t_k_is_not_blocked_by_softening_filter() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut w = ModelBundleWriter::new();
+        for (word, ppm) in [
+            ("teşekkür", 900),
+            ("başbakan", 880),
+            ("matematik", 860),
+            ("kitap", 900),
+            ("kitabı", 850),
+            ("kitapı", 200),
+        ] {
+            w.add_word(VocabEntry {
+                word: word.into(),
+                general_ppm: ppm,
+                chat_ppm: ppm,
+                formal_ppm: ppm,
+                tech_ppm: ppm,
+                flags: 0,
+            })
+            .unwrap();
+        }
+        w.write_to_dir(dir.path()).unwrap();
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+
+        // Incomplete prefixes ending in k/t must still suggest vowel-continuing words!
+        let s1 = engine
+            .suggest(&InputState::from_text("teşekk"), AppCategory::General, true)
+            .expect("teşekk should suggest teşekkür");
+        assert_eq!(s1.display_text(), "ür");
+
+        let s2 = engine
+            .suggest(&InputState::from_text("başbak"), AppCategory::General, true)
+            .expect("başbak should suggest başbakan");
+        assert_eq!(s2.display_text(), "an");
+
+        let s3 = engine
+            .suggest(&InputState::from_text("matemat"), AppCategory::General, true)
+            .expect("matemat should suggest matematik");
+        assert_eq!(s3.display_text(), "ik");
+
+        // Complete stem `kitap` with mutated counterpart `kitabı` must still block invalid `kitapı`.
+        let cands = engine.suggest_candidates(
+            &InputState::from_text("kitap"),
+            AppCategory::General,
+            true,
+            5,
+        );
+        assert!(
+            !cands.iter().any(|c| matches!(
+                c,
+                Suggestion::AppendSuffix { suffix, .. } if suffix == "ı"
+            )),
+            "kitap must still block unsoftened AppendSuffix(\"ı\"): {cands:?}"
         );
     }
 }

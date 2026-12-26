@@ -25,6 +25,10 @@ pub trait PlatformAdapter: Send {
     /// Queries the current caret bounds, control bounds, font metrics, and theme.
     fn query_caret(&self) -> Result<CaretContext, CoreError>;
 
+    /// Tells whether the user lets TR Flow follow what is typed in the window in front. While it is
+    /// paused or switched off for that program, not even the text around the caret is asked for.
+    fn set_reading_allowed(&mut self, _allowed: bool) {}
+
     /// Injects `text` at the current caret position without deleting existing characters.
     fn inject_append(&mut self, text: &str) -> Result<(), CoreError>;
 
@@ -36,6 +40,11 @@ pub trait PlatformAdapter: Send {
         replacement: &str,
         is_electron: bool,
     ) -> Result<(), CoreError>;
+
+    /// Whether the user's own Backspace has already deleted a character when it is read as an undo.
+    fn undo_key_deletes(&self) -> bool {
+        false
+    }
 
     /// Returns `true` if Windows Hardware Keyboard Text Prediction is enabled in the registry.
     fn is_hwkb_text_prediction_enabled(&self) -> bool;
@@ -59,6 +68,9 @@ pub trait SuggestionEngine: Send + Sync {
         deasciify_enabled: bool,
         limit: usize,
     ) -> Vec<Suggestion>;
+
+    /// Whether typed words may be kept for later suggestions. Forgets the ones kept so far.
+    fn set_remembering(&self, _on: bool) {}
 }
 
 /// Persistent per-app user style & personalization profile contract.

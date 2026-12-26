@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use core_types::{
-    EditAction, OverlayRenderer, PlatformAdapter, StyleProfileStore, Suggestion, SuggestionEngine,
+    OverlayRenderer, PlatformAdapter, StyleProfileStore, Suggestion, SuggestionEngine,
     SuggestionSource,
 };
 use nlp_engine::TurkishNlpEngine;
@@ -19,7 +19,7 @@ use overlay_ui::{
 use semantic_llm::{
     BuiltinProvider, BUILTIN_RULES,
     cloud_service, CloudService, CLOUD_SERVICES, CUSTOM_SERVICE_ID,
-    delete_vector_cache, resolve_default_embedding_model_path, resolve_default_kumru_model_path, EmbeddingServerConfig,
+    delete_vector_cache, prune_vector_cache, resolve_default_embedding_model_path, resolve_default_kumru_model_path, EmbeddingServerConfig,
     CloudConfig, CloudSemanticProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
     RagDocument, SemanticMode, TurkishRagEngine, DEFAULT_BATTERY_HARD_TIMEOUT_MS,
     DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH, DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS,
@@ -416,6 +416,8 @@ struct CloudChoice {
     custom_url: String,
     key: Option<String>,
     key_unreadable: bool,
+    /// The user has agreed to the privacy text; until then no sentence is sent anywhere.
+    agreed: bool,
 }
 
 impl CloudChoice {
@@ -436,6 +438,7 @@ impl CloudChoice {
             custom_url: settings.cloud_custom_url.clone(),
             key,
             key_unreadable,
+            agreed: settings.onboarding_dismissed,
         }
     }
 
@@ -468,9 +471,9 @@ impl CloudChoice {
         }
     }
 
-    /// Returns `None` if a key, model or address is missing.
+    /// Returns `None` if a key, model or address is missing, or the user has not agreed yet.
     fn provider(&self, args: &CliArgs) -> Option<Arc<CloudSemanticProvider>> {
-        if !self.is_ready() {
+        if !self.agreed || !self.is_ready() {
             return None;
         }
         let timeout_ms = args.semantic_timeout_ms.unwrap_or(DEFAULT_GEMINI_TIMEOUT_MS);
@@ -596,6 +599,12 @@ fn local_provider_mode(selected: SemanticMode) -> SemanticMode {
 fn selection_ready(selected: &str) -> bool {
     let raw = selected.trim();
     raw.is_empty() || Path::new(raw).is_file() || resolve_llm_dir().join(raw).is_file()
+}
+
+/// Whether the window opens at the start. Also when Windows starts TR Flow minimized, as long as the
+/// user has not `agreed`: the window asks for it, and a notification alone may never be seen.
+fn opens_at_start(gui_mode: bool, args: &CliArgs, agreed: bool) -> bool {
+    (gui_mode && (!args.minimized || !agreed)) || args.open_dashboard
 }
 
 fn show_error_dialog_if_gui(gui_mode: bool, msg: &str) {
@@ -760,6 +769,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         .with_render_mode_decider(overlay_ui::decide_render_mode)
         .with_snippets(snippet_store.shared());
     let snippet_store = Arc::new(Mutex::new(snippet_store));
+    if !user_settings.onboarding_dismissed {
+        info!("The user has not agreed to the privacy text yet; nothing typed is remembered");
+        controller
+            .set_remembering(false)
+            .map_err(|e| format!("Hafıza kapatılamadı: {e}"))?;
+    }
     let builtin_path = resolve_cli_path(&args.builtin_model);
     let builtin = match BuiltinProvider::open(&builtin_path, BUILTIN_RULES) {
         Ok(model) => Some(Arc::new(model)),
@@ -820,6 +835,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let notes_store = Arc::new(Mutex::new(PersonalNotesStore::open(
         PersonalNotesStore::default_path(),
     )));
+    if let Some(ids) = notes_store.lock().ok().and_then(|s| s.known_ids()) {
+        prune_vector_cache(&EmbeddingServerConfig::default().vector_cache_path, &ids);
+    }
     let mut metrics = SessionMetrics::default();
 
     // Start local Turkish Embedding RAG engine if model & server exist.
@@ -883,6 +901,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let mut last_reload_check = Instant::now();
 
     let mut usage = UsageStore::open(UsageStore::default_path());
+    if !user_settings.onboarding_dismissed {
+        usage.hold();
+    }
     let updater = Updater::start();
     crate::install::remember_app_dir();
     #[cfg(windows)]
@@ -1007,7 +1028,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
 
-    let should_open_dashboard = (gui_mode && !args.minimized) || args.open_dashboard;
+    let should_open_dashboard = opens_at_start(gui_mode, &args, user_settings.onboarding_dismissed);
 
     let (dashboard_server, dashboard_rx) = match DashboardServer::start_with_models(
         build_dashboard_snapshot(
@@ -1043,7 +1064,13 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
 
-    if let Some(warning) = controller.check_startup_warnings() {
+    if !user_settings.onboarding_dismissed && (args.minimized || !should_open_dashboard) {
+        // Someone who used TR Flow without ever agreeing must not find out by chance.
+        tray.show_note(
+            "TR Flow onayını bekliyor",
+            "Öneriler çalışıyor ama yazdıkların hatırlanmıyor. Onay ekranını açmak için bu simgeye tıkla.",
+        );
+    } else if let Some(warning) = controller.check_startup_warnings() {
         tray.show_warning_balloon("Windows Metin Önerileri Uyarısı", &warning);
     }
 
@@ -1076,6 +1103,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
 
     'event_loop: loop {
         let mut ui_dirty = false;
+        let mut cloud_changed = false;
 
         #[cfg(windows)]
         if quit_requested.load(std::sync::atomic::Ordering::Acquire) {
@@ -1320,6 +1348,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     DashboardCommand::DismissOnboarding => {
                         user_settings.onboarding_dismissed = true;
                         persist_settings(&user_settings);
+                        if let Err(err) = controller.set_remembering(true) {
+                            warn!(error = %err, "Could not hide the suggestion");
+                        }
+                        usage.resume(&mut metrics);
+                        cloud_changed = true;
                     }
                     DashboardCommand::SelectLlmModel(filename) => {
                         user_settings.selected_llm_file = filename;
@@ -1398,19 +1431,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                     None => Ok(()),
                                 });
                         persist_settings(&user_settings);
-                        cloud = CloudChoice::from_settings(&args, &user_settings);
-                        if user_settings.semantic_mode == "gemini" {
-                            // Always rebuilt, so a changed or deleted key is never reused.
-                            controller.set_semantic_mode(SemanticMode::Off);
-                            if let Some(provider) = cloud.provider(&args) {
-                                controller = controller.with_cloud_provider(provider);
-                                active_model_display = cloud.label();
-                            } else {
-                                active_model_display = "Tier-1".to_string();
-                            }
-                            tray.set_semantic_backend_label(shown_name(&active_model_display));
-                            tray.set_semantic_enabled(controller.is_semantic_enabled());
-                        }
+                        cloud_changed = true;
                         let _ = reply.send(changed);
                     }
                     DashboardCommand::ListCloudModels { reply } => {
@@ -1499,6 +1520,22 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             }
         }
 
+        if cloud_changed {
+            cloud = CloudChoice::from_settings(&args, &user_settings);
+            if user_settings.semantic_mode == "gemini" {
+                // Always rebuilt, so a changed or deleted key is never reused.
+                controller.set_semantic_mode(SemanticMode::Off);
+                if let Some(provider) = cloud.provider(&args) {
+                    controller = controller.with_cloud_provider(provider);
+                    active_model_display = cloud.label();
+                } else {
+                    active_model_display = "Tier-1".to_string();
+                }
+                tray.set_semantic_backend_label(shown_name(&active_model_display));
+                tray.set_semantic_enabled(controller.is_semantic_enabled());
+            }
+        }
+
         let poll_timeout = if controller.active_suggestion().is_some()
             || reload_pending
             || last_activity_at.elapsed() < Duration::from_secs(2)
@@ -1509,38 +1546,28 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         };
         if let Some(action) = controller.platform_mut().recv_event_timeout(poll_timeout) {
             last_activity_at = Instant::now();
-            if auto_rag_enabled
-                && !controller.is_paused()
-                && !controller
-                    .config()
-                    .is_process_disabled(&controller.focus_state().process_name)
-                && controller.focus_state().can_suggest()
-            {
-                if let EditAction::WordBoundary { ch, .. } = &action {
-                    if matches!(ch, '.' | '!' | '?' | '\n' | '\r') {
-                        let sentence = crate::notes::last_sentence(controller.input_state().buffer());
-                        if let Some(last_sentence) = sentence {
-                            let cat = app_category_short_tr(controller.focus_state().app_category);
-                            let added = notes_store
-                                .lock()
-                                .ok()
-                                .and_then(|mut s| s.add_auto_sentence(cat, last_sentence).ok())
-                                .flatten()
-                                .is_some();
-                            if added {
-                                if let Some(ref rag) = rag_engine {
-                                    rag.sync_documents(collect_rag_docs(&notes_store));
-                                }
-                                share_notes(&notes_store);
-                                ui_dirty = true;
-                            }
-                        }
-                    }
-                }
-            }
+            // Read before the key is handled: Enter may move the focus and empty the buffer.
+            let sentence = auto_rag_enabled
+                .then(|| controller.finished_sentence(&action))
+                .flatten();
 
             let started = Instant::now();
             let handled = controller.handle_action(action);
+            if let Some((app, sentence)) = sentence {
+                let added = notes_store
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| s.add_auto_sentence(app_category_short_tr(app), &sentence).ok())
+                    .flatten()
+                    .is_some();
+                if added {
+                    if let Some(ref rag) = rag_engine {
+                        rag.sync_documents(collect_rag_docs(&notes_store));
+                    }
+                    share_notes(&notes_store);
+                    ui_dirty = true;
+                }
+            }
             if recent_apps.note(&controller.focus_state().process_name) {
                 show_last_app(&tray, &recent_apps, &user_settings);
             }
@@ -1565,7 +1592,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                 _ => sugg.display_text().chars().count(),
                             };
                             // Shortcuts often hold an address or a number; they are counted, not listed.
-                            let shown = if snippet { "" } else { sugg.display_text() };
+                            let listed = !snippet && user_settings.onboarding_dismissed;
+                            let shown = if listed { sugg.display_text() } else { "" };
                             if controller.active_suggestion().is_some() {
                                 metrics.record_shown_async();
                             }
@@ -1846,12 +1874,36 @@ mod tests {
             custom_url: url.into(),
             key: key.map(ToOwned::to_owned),
             key_unreadable: false,
+            agreed: true,
         };
         assert!(choice(CUSTOM_SERVICE_ID, "http://localhost:11434/v1", None).is_ready());
         assert!(!choice(CUSTOM_SERVICE_ID, "https://ornek.com/v1", None).is_ready());
         assert!(choice(CUSTOM_SERVICE_ID, "https://ornek.com/v1", Some("k")).is_ready());
         assert!(!choice("openai", "", None).is_ready());
         assert!(choice("openai", "", Some("k")).is_ready());
+    }
+
+    #[test]
+    fn the_window_opens_minimized_only_for_those_who_agreed() {
+        let args = |list: &[&str]| CliArgs::try_parse_from(["TRFlow"].iter().chain(list)).unwrap();
+        let (plain, minimized) = (args(&[]), args(&["--minimized"]));
+        assert!(!opens_at_start(true, &minimized, true));
+        assert!(opens_at_start(true, &minimized, false), "the question would go unseen");
+        assert!(opens_at_start(true, &plain, true) && opens_at_start(true, &plain, false));
+        // The command line program has no window of its own accord.
+        assert!(!opens_at_start(false, &plain, false));
+        assert!(opens_at_start(false, &args(&["--open-dashboard"]), true));
+    }
+
+    #[test]
+    fn no_sentence_leaves_the_computer_before_the_user_agreed() {
+        let args = CliArgs::try_parse_from(["TRFlow", "--gemini-api-key", "k"]).unwrap();
+        let mut settings = UserSettings { semantic_mode: "gemini".into(), ..Default::default() };
+        let choice = CloudChoice::from_settings(&args, &settings);
+        assert!(choice.is_ready(), "the choice itself is kept and shown");
+        assert!(choice.provider(&args).is_none());
+        settings.onboarding_dismissed = true;
+        assert!(CloudChoice::from_settings(&args, &settings).provider(&args).is_some());
     }
 
     #[test]

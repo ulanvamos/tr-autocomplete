@@ -101,6 +101,7 @@ pub struct TrayService {
 #[cfg(windows)]
 mod win_impl {
     use super::*;
+    use std::cell::Cell;
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,7 +114,7 @@ mod win_impl {
     };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
-        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -123,7 +124,7 @@ mod win_impl {
         GWLP_USERDATA, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MB_ICONINFORMATION, MB_OK,
         MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
-        WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP,
+        WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP,
         WNDCLASSW,
     };
 
@@ -148,9 +149,14 @@ mod win_impl {
 
     static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
+    /// Longer than the slowest double click Windows allows (0.9 s).
+    const ONE_REQUEST_MS: u64 = 1_000;
+
     struct TrayWindowCtx {
         cmd_tx: Sender<TrayCommand>,
         shared: Arc<Mutex<TraySharedState>>,
+        /// When the window was asked for last. Only the thread of this window uses it.
+        window_asked_ms: Cell<Option<u64>>,
     }
 
     pub(super) fn spawn_win32_tray(
@@ -266,6 +272,7 @@ mod win_impl {
         let ctx = Box::new(TrayWindowCtx {
             cmd_tx,
             shared: Arc::clone(&shared),
+            window_asked_ms: Cell::new(None),
         });
         let ctx_ptr = Box::into_raw(ctx);
         // SAFETY: Stores heap pointer owned by this thread until cleaned up after the loop.
@@ -369,6 +376,18 @@ mod win_impl {
         )
     }
 
+    /// Whether this message of the icon or its notification asks for the window. A double click is
+    /// two clicks and a message of its own, but one request.
+    pub(super) fn asks_for_window(msg: u32, now_ms: u64, last_ms: &Cell<Option<u64>>) -> bool {
+        if !matches!(msg, WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_BALLOONUSERCLICK)
+            || last_ms.get().is_some_and(|last| now_ms.saturating_sub(last) < ONE_REQUEST_MS)
+        {
+            return false;
+        }
+        last_ms.set(Some(now_ms));
+        true
+    }
+
     fn build_notify_icon_data(hwnd: HWND, tip: &str, icon: Option<HICON>) -> NOTIFYICONDATAW {
         let mut nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -410,7 +429,7 @@ mod win_impl {
                 let mouse_msg = (lparam.0 & 0xFFFF) as u32;
                 if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_CONTEXTMENU {
                     show_context_menu(hwnd, &ctx.shared);
-                } else if mouse_msg == WM_LBUTTONDBLCLK {
+                } else if asks_for_window(mouse_msg, win_platform::monotonic_now_ms(), &ctx.window_asked_ms) {
                     let _ = ctx.cmd_tx.send(TrayCommand::OpenDashboard);
                 }
                 LRESULT(0)
@@ -776,6 +795,30 @@ impl Drop for TrayService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_click_on_the_icon_or_the_notification_opens_the_window_once() {
+        use win_impl::asks_for_window;
+        use windows::Win32::UI::Shell::{NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN,
+            WM_RBUTTONUP,
+        };
+        let opened = |messages: &[(u32, u64)]| {
+            let last = std::cell::Cell::new(None);
+            messages.iter().filter(|&&(msg, at)| asks_for_window(msg, at, &last)).count()
+        };
+        assert_eq!(opened(&[(WM_LBUTTONDOWN, 0), (WM_LBUTTONUP, 80)]), 1);
+        assert_eq!(opened(&[(NIN_BALLOONSHOW, 0), (NIN_BALLOONUSERCLICK, 900)]), 1);
+        let double = [(WM_LBUTTONDOWN, 0), (WM_LBUTTONUP, 80), (WM_LBUTTONDBLCLK, 500), (WM_LBUTTONUP, 600)];
+        assert_eq!(opened(&double), 1);
+        assert_eq!(opened(&[(WM_LBUTTONDBLCLK, 0)]), 1);
+        assert_eq!(opened(&[(WM_LBUTTONUP, 0), (WM_LBUTTONUP, 3_000)]), 2);
+        // The menu has the right button for itself, and a notification nobody clicked is no request.
+        let others = [WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU, NIN_BALLOONTIMEOUT];
+        assert_eq!(opened(&others.map(|msg| (msg, 0))), 0);
+    }
 
     #[test]
     fn wide_encoding_preserves_turkish_characters_and_null_terminates() {

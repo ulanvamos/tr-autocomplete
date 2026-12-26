@@ -54,7 +54,12 @@ pub struct UserSettings {
     pub theme: String,
     /// Whether TR Flow launches minimized automatically on Windows sign-in.
     pub launch_at_startup: bool,
-    /// Whether the first-run setup banner has been dismissed by the user.
+    /// The user has agreed to the privacy text shown at the first start. Until then nothing typed
+    /// is remembered, see `DaemonController::set_remembering`.
+    ///
+    /// Every public version since 1.0.0 writes this. A file without it, one that cannot be read and
+    /// one with `false` therefore all mean that no consent is known, also when there are records
+    /// already: the user is asked again instead of consent being guessed.
     pub onboarding_dismissed: bool,
 }
 
@@ -127,7 +132,7 @@ impl UserSettings {
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, json.as_bytes())
             .map_err(|e| format!("Geçici ayar dosyası yazılamadı: {e}"))?;
-        let _ = fs::remove_file(path);
+        // Replaces the file; there is no moment without one, which would lose the user's consent.
         fs::rename(&tmp, path).map_err(|e| format!("Ayar dosyası kaydedilemedi: {e}"))?;
         Ok(())
     }
@@ -473,6 +478,27 @@ mod tests {
         assert_eq!(UserSettings::load_or_default(&path).semantic_mode, "auto");
         fs::write(&path, r#"{"semantic_mode":"on"}"#).unwrap();
         assert_eq!(UserSettings::load_or_default(&path).semantic_mode, "on");
+    }
+
+    #[test]
+    fn consent_is_only_what_the_file_says() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let agreed = |content: Option<&str>| {
+            if let Some(content) = content {
+                fs::write(&path, content).unwrap();
+            }
+            UserSettings::load_or_default(&path).onboarding_dismissed
+        };
+        assert!(!agreed(None), "first start");
+        // As written by every version so far; whoever agreed is not asked again.
+        assert!(agreed(Some(r#"{"theme":"dark","onboarding_dismissed":true}"#)));
+        assert!(!agreed(Some(r#"{"theme":"dark","onboarding_dismissed":false}"#)));
+        assert!(!agreed(Some(r#"{"theme":"dark"}"#)), "older than the question");
+        assert!(!agreed(Some(r#"{"onboarding_dismissed":true"#)), "damaged");
+        UserSettings { onboarding_dismissed: true, ..Default::default() }.save(&path).unwrap();
+        UserSettings { onboarding_dismissed: true, ..Default::default() }.save(&path).unwrap();
+        assert!(agreed(None), "saved over an older file");
     }
 
     #[test]

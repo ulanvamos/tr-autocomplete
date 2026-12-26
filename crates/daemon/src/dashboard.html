@@ -68,7 +68,7 @@
     #paint i { position: absolute; left: 0; width: 100%; }
 
     /* ---------- Header ---------- */
-    header { display: flex; align-items: center; gap: 34px; flex-shrink: 0; padding: 24px 52px 0; user-select: none; }
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 34px; flex-shrink: 0; padding: 24px 52px 0; user-select: none; }
     .logo { font: 700 20px/1 var(--display); letter-spacing: -0.4px; white-space: nowrap; }
     .nav { position: relative; display: flex; gap: 4px; }
     .nav-item { position: relative; padding: 7px 13px; color: var(--soft); font-weight: 600; font-size: 17px; white-space: nowrap; transition: color 0.2s; }
@@ -79,6 +79,7 @@
     @keyframes pulse { to { opacity: 0.25; } }
     .end { display: flex; align-items: center; gap: 14px; min-width: 0; margin-left: auto; }
     #engine-name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+    header.stacked .nav { order: 3; width: 100%; }
 
     /* TR Flow's own window has no title bar; the page provides the buttons and is dragged by its top. */
     #window-buttons { position: fixed; top: 24px; right: 16px; z-index: 115; display: none; gap: 2px; }
@@ -309,12 +310,17 @@
     .modal-backdrop.open { display: flex; }
     #legal-modal { z-index: 110; }
     .modal-shell { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 1040px; max-height: 100%; padding: 32px 38px 26px; border-radius: 20px; background: var(--page); overflow-y: auto; animation: rise 0.36s var(--out); }
+    /* Starts below the window buttons, which lie on top of it in a small window. */
+    .modal-shell::-webkit-scrollbar { width: 12px; }
+    .modal-shell::-webkit-scrollbar-track { margin: 44px 0 18px; }
+    .modal-shell::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 6px; background: var(--soft) content-box; }
     @keyframes rise { from { opacity: 0; transform: translateY(26px) scale(0.98); } }
     .modal-shell.narrow { max-width: 760px; }
     .modal-intro { display: flex; flex-direction: column; gap: 16px; max-width: 700px; margin: 0 auto; padding: 6px 0; }
     .modal-intro h2 { font-size: 46px; line-height: 1.08; letter-spacing: -1.6px; }
     .modal-intro > p { font-size: 18px; }
     .consent-box { display: flex; flex-direction: column; gap: 14px; padding: 18px 20px; border-radius: 14px; background: var(--card); font-size: 15px; }
+    .consent-box .link { display: block; margin-top: 10px; text-align: left; }
     .consent-check { display: flex; align-items: center; gap: 12px; font-weight: 600; font-size: 16px; cursor: pointer; }
     .consent-check input { flex-shrink: 0; width: 22px; height: 22px; accent-color: var(--ink); }
     .hw-header, .modal-footer { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
@@ -340,21 +346,26 @@
       header { gap: 14px; padding: 20px 28px 0; }
       #window-buttons { top: 20px; right: 10px; }
       .nav-item { padding: 7px 9px; font-size: 16px; }
-      #engine-name { max-width: 130px; }
       .view { padding: 30px 28px 26px; }
       h1 { font-size: 46px; letter-spacing: -1.5px; }
       .sandbox { font-size: 66px; letter-spacing: -2.3px; }
       #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .family { gap: 4px 36px; }
       #tab-style { grid-template-columns: minmax(0, 1fr) 300px; }
     }
+    @media (min-width: 1081px) and (max-width: 1280px) {
+      header { column-gap: 14px; }
+      .nav-item { padding: 7px 9px; }
+    }
     @media (max-width: 860px) {
-      header { flex-wrap: wrap; }
       .nav { order: 3; width: 100%; overflow-x: auto; scrollbar-width: none; }
       .view { overflow-y: auto; }
       #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .choices, .family, .foot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
       #tab-notes > .col { min-height: 420px; }
       .see { display: none; }
       .models-top { flex-direction: column; align-items: flex-start; }
+    }
+    @media (max-width: 760px) {
+      .end { gap: 8px; }
     }
     @media (max-height: 660px) {
       .view { padding-top: 26px; padding-bottom: 22px; }
@@ -441,7 +452,7 @@
             <span class="t">Yazdığım cümleleri de <span class="verb">hatırla<span class="neg"><span>ma</span></span></span></span>
             <input id="sw-auto-rag" type="checkbox" checked aria-label="Yazdığım cümleleri hatırla" /><span class="sw"></span>
           </label>
-          <p class="soft" style="font-size:15px;">Parola, kimlik ve kart bilgisi ayıklanır. En fazla 500 cümle, bu bilgisayarda şifreli.</p>
+          <p class="soft" style="font-size:15px;">Parola, kimlik ve kart bilgisinin çoğu ayıklanır, hepsi değil. En fazla 500 cümle, bu bilgisayarda şifreli.</p>
         </div>
       </div>
       <div class="col">
@@ -626,7 +637,7 @@
       <div class="col">
         <h1>Yazdıkların <span class="m">bu bilgisayarda</span> kalır.</h1>
         <p>TR Flow seni bu bilgisayarda tanır; tuş vuruşun, metnin ve kullanım bilgin dışarı gitmez. Kişisel verilerin şifrelidir, yalnızca senin Windows oturumunla açılır.</p>
-        <p>Parola alanlarında, kod editörlerinde ve terminalde kendini kapatır. Kimlik, IBAN, kart ve doğrulama kodu kaydetmez.</p>
+        <p>Parola alanlarında, kod editörlerinde ve terminalde kendini kapatır. Kimlik, IBAN, kart ve doğrulama kodlarının çoğunu ayıklar.</p>
         <p>Yalnızca kendi API anahtarını kullanırsan, tamamlanan cümle seçtiğin servise gönderilir.</p>
         <p><button id="btn-open-legal" class="btn-secondary sm">KVKK ve koşulların tamamı</button></p>
         <p class="small">TR Flow: PolyForm Noncommercial 1.0.0 (ticari olmayan kullanım), © 2026 Abdullah Kasım Özkan. Kumru: Apache-2.0. llama.cpp: MIT. Hafif motorun modeli FineWeb-2 (ODC-BY 1.0) ve OPUS-100 metinleriyle eğitildi. TRFlow-Bilge modelleri <strong>Bilge ile geliştirilmiştir</strong>: <a href="https://bilge.gov.tr/license" target="_blank" rel="noopener">bilge.gov.tr/license</a>. Resmî bir TÜBİTAK ürünü değildir. <span id="app-version"></span></p>
@@ -677,7 +688,7 @@
           <h3>1. Gizlilik ve KVKK (6698 Sayılı Kanun) Beyanı</h3>
           Yerel modlarda (hafif motor, yerel yapay zekâ ve hafıza modeli) TR Flow %100 cihaz içi çalışır; geliştiriciye veya üçüncü taraf sunuculara hiçbir metin, tuş vuruşu, not, analitik veya telemetri gönderilmez.
           Yazma stiliniz, notlarınız ve otomatik yakalanan cümleleriniz (en fazla 500) yalnızca kendi diskinizde (<code>%LOCALAPPDATA%\TrAutocomplete\</code>) Windows DPAPI ile şifrelenerek saklanır; kullanım istatistikleri yalnızca sayı içerir;
-          parola alanları, IDE/terminaller, TCKN, TR IBAN, kart ve OTP otomatik olarak engellenir. Yalnızca kendi API anahtarınızla bir yapay zekâ servisini (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığınız adres) özellikle seçerseniz tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
+          parola alanlarında ve IDE/terminallerde yazılanlar kaydedilmez. TCKN, TR IBAN, kart ve OTP otomatik bir süzgeçle ayıklanır; süzgeç her parolayı ve kısa kodu tanıyamaz. Yalnızca kendi API anahtarınızla bir yapay zekâ servisini (Gemini, OpenAI, Claude, OpenRouter, Groq, Mistral, DeepSeek, Grok veya kendi yazdığınız adres) özellikle seçerseniz tamamlama bağlamı doğrudan o servise iletilir ve o servisin gizlilik koşullarına tabidir. Verilerinizi dilediğiniz an Gizlilik sekmesinden dışa aktarabilir veya kalıcı olarak silebilirsiniz.
         </div>
         <div>
           <h3>2. Ağ Bağlantıları</h3>
@@ -867,6 +878,17 @@
     document.querySelectorAll(".nav-item").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
+    /** When one line is not enough, the menu moves down and the buttons stay beside the name. */
+    function fitHeader() {
+      const header = document.querySelector("header");
+      const logo = header.querySelector(".logo");
+      header.classList.remove("stacked");
+      header.classList.toggle("stacked", header.querySelector(".end").offsetTop >= logo.offsetTop + logo.offsetHeight);
+    }
+    const headerFit = new ResizeObserver(fitHeader);
+    headerFit.observe(document.body);
+    headerFit.observe(document.querySelector(".end"));
+
     window.addEventListener("resize", () => {
       moveNavMark(null);
       renderSandboxMirror();
@@ -1173,8 +1195,11 @@
     document.getElementById("btn-intro-read-legal").addEventListener("click", openLegalModal);
     btnStart.addEventListener("click", () => {
       welcomeModal.classList.remove("open");
-      patchSettings({ onboarding_dismissed: true }).catch(() => {});
-      coach(0);
+      patchSettings({ onboarding_dismissed: true }).then(() => coach(0)).catch(() => {
+        // Nothing is remembered without it, so it must not get lost unnoticed.
+        welcomeModal.classList.add("open");
+        toast("Onayın kaydedilemedi, tekrar dene");
+      });
     });
 
     // Offered on the Models page while there is no model, or on request.
@@ -2229,9 +2254,12 @@
       const btn = document.getElementById("btn-update");
       setDisplayIfChanged(btn, upd.latest_version ? "inline-flex" : "none");
       btn.disabled = !!upd.installing;
-      setTextIfChanged(btn, upd.installing
+      const full = upd.installing
         ? (upd.progress_pct < 95 ? "İndiriliyor, %" + upd.progress_pct : "Kuruluyor…")
-        : upd.can_install ? upd.latest_version + " sürümüne güncelle" : upd.latest_version + " sürümünü indir");
+        : upd.can_install ? upd.latest_version + " sürümüne güncelle" : upd.latest_version + " sürümünü indir";
+      setTextIfChanged(btn, upd.installing ? full.replace("İndiriliyor,", "İniyor") : upd.can_install ? "Güncelle" : "İndir");
+      btn.title = full;
+      btn.setAttribute("aria-label", full);
       if (upd.error && upd.error !== updateError) toast("Güncellenemedi: " + upd.error);
       updateError = upd.error;
     }

@@ -7,12 +7,14 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use core_types::tr_to_lowercase;
+use core_types::{is_sentence_mark, tr_to_lowercase};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::secure_file::{self, Stored};
-use style_profile::{is_sensitive_or_pii, is_valid_luhn_card, is_valid_tr_iban};
+use crate::secure_file::{self, ReadError, Stored};
+use style_profile::{
+    is_sensitive_chunk, is_sensitive_or_pii, is_valid_luhn_card, is_valid_tr_iban, names_a_password,
+};
 
 /// Maximum number of rolling auto-captured sentences kept in local RAG memory.
 pub const MAX_AUTO_CAPTURED_NOTES: usize = 500;
@@ -44,6 +46,18 @@ pub struct PersonalNotesStore {
     path: PathBuf,
     next_id: u64,
     notes: Vec<PersonalNote>,
+    disk: DiskState,
+}
+
+/// What [`PersonalNotesStore::open`] found on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskState {
+    /// The notes in memory are all there are.
+    Read,
+    /// Nothing was read: no file yet, or a damaged one that was moved aside.
+    Empty,
+    /// The file is there but could not be opened. Saving would destroy what it holds.
+    Blocked,
 }
 
 impl PersonalNotesStore {
@@ -63,10 +77,11 @@ impl PersonalNotesStore {
     pub fn open(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
         if let Some((payload, was_plain)) = load_payload(&path) {
-            let store = Self::from_payload(path, payload);
-            if was_plain {
+            let mut store = Self::from_payload(path, payload, DiskState::Read);
+            let purged = store.purge_sensitive_auto_captured();
+            if was_plain || purged > 0 {
                 if let Err(err) = store.save() {
-                    warn!(error = %err, "Could not encrypt existing notes file");
+                    warn!(error = %err, "Could not rewrite existing notes file");
                 }
             }
             return store;
@@ -75,7 +90,8 @@ impl PersonalNotesStore {
         let legacy = path.with_extension("json");
         if legacy != path && !path.exists() {
             if let Some((payload, _)) = load_payload(&legacy) {
-                let store = Self::from_payload(path, payload);
+                let mut store = Self::from_payload(path, payload, DiskState::Read);
+                store.purge_sensitive_auto_captured();
                 // Only drop the plaintext once the encrypted copy is proven readable.
                 let migrated = store.save().and_then(|()| match load_payload(&store.path) {
                     Some((p, false)) if p.notes == store.notes => secure_file::remove(&legacy),
@@ -87,10 +103,27 @@ impl PersonalNotesStore {
                 return store;
             }
         }
-        Self::from_payload(path, NotesFilePayload::default())
+        // A damaged file has been moved aside by now; one that is still there could not be opened.
+        let disk = if path.exists() { DiskState::Blocked } else { DiskState::Empty };
+        Self::from_payload(path, NotesFilePayload::default(), disk)
     }
 
-    fn from_payload(path: PathBuf, payload: NotesFilePayload) -> Self {
+    /// Drops the automatically captured sentences today's filter would not let in. Notes the user
+    /// wrote stay as they are. Returns how many were dropped.
+    fn purge_sensitive_auto_captured(&mut self) -> usize {
+        let before = self.notes.len();
+        self.notes
+            .retain(|n| !n.auto_captured || !old_capture_is_sensitive(&n.content));
+        before - self.notes.len()
+    }
+
+    /// The ids of all notes, or `None` when the file could not be read and there may be others.
+    #[must_use]
+    pub fn known_ids(&self) -> Option<Vec<u64>> {
+        (self.disk == DiskState::Read).then(|| self.notes.iter().map(|n| n.id).collect())
+    }
+
+    fn from_payload(path: PathBuf, payload: NotesFilePayload, disk: DiskState) -> Self {
         let min_next = payload
             .notes
             .iter()
@@ -101,6 +134,7 @@ impl PersonalNotesStore {
             path,
             next_id: payload.next_id.max(min_next),
             notes: payload.notes,
+            disk,
         }
     }
 
@@ -109,7 +143,11 @@ impl PersonalNotesStore {
         self.notes.clear();
         // Try all of them even if one fails. Unreadable files that were set aside may still hold
         // personal text.
-        secure_file::remove(&self.path)
+        let removed = secure_file::remove(&self.path);
+        if removed.is_ok() {
+            self.disk = DiskState::Read;
+        }
+        removed
             .and(secure_file::remove(&self.path.with_extension("json")))
             .and(secure_file::remove_set_aside(&self.path))
     }
@@ -169,7 +207,10 @@ impl PersonalNotesStore {
         };
         self.next_id = self.next_id.saturating_add(1);
         self.notes.push(note.clone());
-        self.save()?;
+        if let Err(err) = self.save() {
+            self.notes.pop();
+            return Err(err);
+        }
         Ok(note)
     }
 
@@ -194,23 +235,17 @@ impl PersonalNotesStore {
             return Ok(None);
         }
 
-        // Strict privacy gate: check every token with PII/secret filter, plus full-sentence
-        // spaced IBAN / credit card checks (avoiding false-positive entropy flags on normal sentences).
-        if is_valid_tr_iban(&cleaned)
-            || is_valid_luhn_card(&cleaned)
-            || words.iter().any(|w| {
-                let trimmed = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != ':' && c != '/');
-                !trimmed.is_empty() && is_sensitive_or_pii(trimmed)
-            })
-        {
+        if sentence_contains_pii(&cleaned) {
             return Ok(None);
         }
 
-        let norm_new = tr_to_lowercase(&cleaned);
+        // Sentences captured by 1.5.0 have no closing mark.
+        let plain = |text: &str| tr_to_lowercase(text.trim_end_matches(is_sentence_mark));
+        let norm_new = plain(&cleaned);
         if self
             .notes
             .iter()
-            .any(|n| tr_to_lowercase(&n.content) == norm_new)
+            .any(|n| plain(&n.content) == norm_new)
         {
             return Ok(None);
         }
@@ -235,25 +270,22 @@ impl PersonalNotesStore {
             auto_captured: true,
         };
         self.next_id = self.next_id.saturating_add(1);
+        let saved = self.notes.clone();
         self.notes.push(note.clone());
 
         // Enforce rolling cap on auto-captured notes without touching manual notes.
-        let mut auto_count = self.notes.iter().filter(|n| n.auto_captured).count();
-        if auto_count > MAX_AUTO_CAPTURED_NOTES {
-            let mut to_drop = auto_count - MAX_AUTO_CAPTURED_NOTES;
-            self.notes.retain(|n| {
-                if n.auto_captured && to_drop > 0 {
-                    to_drop -= 1;
-                    false
-                } else {
-                    true
-                }
-            });
-            auto_count = self.notes.iter().filter(|n| n.auto_captured).count();
-            let _ = auto_count;
-        }
+        let auto_count = self.auto_captured_count();
+        let mut to_drop = auto_count.saturating_sub(MAX_AUTO_CAPTURED_NOTES);
+        self.notes.retain(|n| {
+            let drop = n.auto_captured && to_drop > 0;
+            to_drop -= usize::from(drop);
+            !drop
+        });
 
-        self.save()?;
+        if let Err(err) = self.save() {
+            self.notes = saved;
+            return Err(err);
+        }
         Ok(Some(note))
     }
 
@@ -303,6 +335,9 @@ impl PersonalNotesStore {
     }
 
     fn save(&self) -> Result<(), String> {
+        if self.disk == DiskState::Blocked {
+            return Err("Not dosyası açılamadı, üzerine yazılmadı. TR Flow'u yeniden başlat.".to_string());
+        }
         #[derive(Serialize)]
         struct NotesFilePayloadRef<'a> {
             next_id: u64,
@@ -318,26 +353,39 @@ impl PersonalNotesStore {
     }
 }
 
-/// The last sentence in the typing buffer, unless its beginning is missing. After the caret has
-/// moved, the buffer starts with the space behind the first word it did not read.
+/// `true` if a sentence holds an ID, a card, a password, an address or the like.
 #[must_use]
-pub fn last_sentence(buffer: &str) -> Option<&str> {
-    let piece = buffer
-        .rsplit(['\n', '\r', '.', '!', '?'])
-        .find(|s| !s.trim().is_empty())?;
-    let cut_off = piece.as_ptr() == buffer.as_ptr() && piece.starts_with(char::is_whitespace);
-    (!cut_off).then(|| piece.trim())
+pub fn sentence_contains_pii(sentence: &str) -> bool {
+    is_valid_tr_iban(sentence)
+        || is_valid_luhn_card(sentence)
+        || names_a_password(sentence)
+        || sentence.split_whitespace().any(is_sensitive_chunk)
+}
+
+/// [`sentence_contains_pii`] for a stored sentence. 1.5.0 cut the closing mark off, so a last word
+/// that would be a password with it counts as one.
+fn old_capture_is_sensitive(content: &str) -> bool {
+    sentence_contains_pii(content)
+        || (!content.ends_with(is_sentence_mark)
+            && content
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|last| is_sensitive_or_pii(&format!("{last}!"))))
 }
 
 /// Loads a notes file; the flag is `true` when it was still plaintext. An unreadable file is
-/// moved aside instead of being overwritten by the next save.
+/// left alone; a damaged one is moved aside instead of being overwritten by the next save.
 fn load_payload(path: &Path) -> Option<(NotesFilePayload, bool)> {
     let parsed = match secure_file::read(path) {
         Ok(None) => return None,
         Ok(Some(Stored::Encrypted(b))) => serde_json::from_slice(&b).map(|p| (p, false)),
         Ok(Some(Stored::Plain(b))) => serde_json::from_slice(&b).map(|p| (p, true)),
-        Err(err) => {
+        Err(ReadError::Unreadable(err)) => {
             warn!(error = %err, "Notes file could not be read");
+            return None;
+        }
+        Err(ReadError::Damaged(err)) => {
+            warn!(error = %err, "Notes file could not be decrypted");
             let _ = secure_file::set_aside(path);
             return None;
         }
@@ -424,15 +472,6 @@ mod tests {
     }
 
     #[test]
-    fn a_sentence_without_its_beginning_is_not_captured() {
-        assert_eq!(last_sentence("Yarın gel"), Some("Yarın gel"));
-        assert_eq!(last_sentence("Olur. Yarın gel"), Some("Yarın gel"));
-        assert_eq!(last_sentence(" sabah gel"), None);
-        assert_eq!(last_sentence(" sabah gel. Sonra ara"), Some("Sonra ara"));
-        assert_eq!(last_sentence(""), None);
-    }
-
-    #[test]
     fn auto_capture_filters_pii_deduplicates_and_preserves_manual_notes() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = PersonalNotesStore::open(dir.path().join("notes.json"));
@@ -477,5 +516,136 @@ mod tests {
         assert_eq!(removed, 1);
         assert_eq!(store.len(), 1);
         assert_eq!(store.auto_captured_count(), 0);
+    }
+
+    fn auto_note(id: u64, content: &str) -> PersonalNote {
+        PersonalNote {
+            id,
+            title: "Otomatik · Sohbet".into(),
+            category: "Sohbet".into(),
+            content: content.into(),
+            created_at_unix: id,
+            auto_captured: true,
+        }
+    }
+
+    #[test]
+    fn sentences_with_secrets_in_any_spelling_are_not_captured() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PersonalNotesStore::open(dir.path().join("notes.dat"));
+        for bad in [
+            "Yeni sistem için girişim artık Zumrut2026!",
+            "Yeni sistem için girişim #Zumrut2026 olarak kaydedildi.",
+            "Yeni sistem için girişim \"Zumrut2026!\" olarak kaydedildi.",
+            "Yeni sisteme girmek için şifrem:Zumrut2026! yazman gerekiyor.",
+            "Yeni sistemin şifresi artık zumrut2026 olarak değişti.",
+            "Kimlik numarası 12345678901'in kaydı sisteme açıldı.",
+            "Kimlik numaram 123 456 789 01 olarak sisteme girildi.",
+            "Beni yarın (+905321234567) numarasından arayabilir misin?",
+            "Paranı TR33 0006 1005 1978 6457 8413 26 hesabına yolladım.",
+            "Yeni şirket alan adımız gizliportal.com olarak açıldı.",
+            "Belgelere gizliportal.com, sonra da postadan bakarsın.",
+        ] {
+            assert!(store.add_auto_sentence("Sohbet", bad).unwrap().is_none(), "{bad}");
+        }
+        for good in [
+            "Toplantı yarın saat 15.30'da 3.katta yapılacak.",
+            "Bütçe planı 2026'nın ilk çeyreğinde onaylandı.",
+            "Yeni sürüm Windows11 üzerinde sorunsuz çalışıyor.",
+            "Şifremi unuttum, bana yeniden gönderir misin?",
+        ] {
+            assert!(store.add_auto_sentence("E-posta", good).unwrap().is_some(), "{good}");
+        }
+    }
+
+    #[test]
+    fn a_sentence_captured_by_an_older_version_is_not_captured_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PersonalNotesStore::open(dir.path().join("notes.dat"));
+        store.notes.push(auto_note(1, "Yarın sabah ekip toplantısı yapılacak"));
+        let again = store.add_auto_sentence("Sohbet", "Yarın sabah ekip toplantısı yapılacak.");
+        assert_eq!(again.unwrap(), None);
+    }
+
+    #[test]
+    fn opening_drops_old_captures_with_secrets_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal_notes.dat");
+        let mut own = auto_note(1, "Referans 12345678901'in notu");
+        own.auto_captured = false;
+        let payload = NotesFilePayload {
+            next_id: 9,
+            notes: vec![
+                own,
+                auto_note(2, "Kimlik numarası 12345678901'in kaydı açıldı"),
+                auto_note(3, "Yeni sisteme girişim artık Zumrut2026"),
+                auto_note(4, "Yarın sabah saat onda ekip toplantısı yapılacak"),
+            ],
+        };
+        secure_file::write_encrypted(&path, &serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        for _ in 0..2 {
+            let store = PersonalNotesStore::open(&path);
+            assert_eq!(store.known_ids(), Some(vec![1, 4]));
+        }
+        let Some(Stored::Encrypted(raw)) = secure_file::read(&path).unwrap() else { panic!() };
+        let raw = String::from_utf8(raw).unwrap();
+        assert!(!raw.contains("Zumrut2026") && !raw.contains("Kimlik"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_notes_file_is_never_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal_notes.dat");
+        PersonalNotesStore::open(&path).add("Not", "", "elle yazdığım not").unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let mut store = PersonalNotesStore::open(&path);
+        assert_eq!(store.known_ids(), None);
+        drop(lock);
+        assert!(store.add("Yeni", "", "içerik").is_err());
+        assert!(store.is_empty(), "a note that was not saved must not look saved");
+        assert_eq!(PersonalNotesStore::open(&path).list()[0].content, "elle yazdığım not");
+    }
+
+    #[test]
+    fn a_damaged_file_gives_no_reason_to_drop_vectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal_notes.dat");
+        fs::write(&path, b"TRFLOW-DPAPI-1\nbozuk").unwrap();
+        assert_eq!(PersonalNotesStore::open(&path).known_ids(), None);
+    }
+
+    #[test]
+    fn a_sentence_that_was_not_saved_is_not_kept_in_memory_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal_notes.dat");
+        let mut store = PersonalNotesStore::open(&path);
+        for id in 0..MAX_AUTO_CAPTURED_NOTES as u64 {
+            store.notes.push(auto_note(id, &format!("Eski cümle {id}")));
+        }
+        // A folder in place of the file makes saving fail.
+        fs::create_dir(&path).unwrap();
+        let before = store.list();
+        let added = store.add_auto_sentence("Sohbet", "Yarın sabah ekip toplantısı yapılacak.");
+        assert!(added.is_err());
+        assert_eq!(store.list(), before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_damaged_file_is_moved_aside() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_DELETE: u32 = 4;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal_notes.dat");
+        PersonalNotesStore::open(&path).add("Not", "", "elle yazdığım not").unwrap();
+        // This lock forbids reading but would allow renaming.
+        let lock = fs::OpenOptions::new().read(true).share_mode(SHARE_DELETE).open(&path).unwrap();
+        assert!(PersonalNotesStore::open(&path).is_empty());
+        drop(lock);
+        assert_eq!(PersonalNotesStore::open(&path).list()[0].content, "elle yazdığım not");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

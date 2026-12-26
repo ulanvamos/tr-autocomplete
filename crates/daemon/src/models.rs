@@ -1373,7 +1373,7 @@ mod tests {
     #[test]
     fn only_the_first_model_is_chosen_by_itself() {
         let dir = tempfile::tempdir().unwrap();
-        let mgr = ModelManager::new(
+        let mgr = ModelManager::new_offline_for_test(
             dir.path().to_path_buf(),
             dir.path().join("llama-server.exe"),
             &dir.path().join("yok.gguf"),
