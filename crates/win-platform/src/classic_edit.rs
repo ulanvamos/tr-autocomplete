@@ -2,7 +2,9 @@
 //! messages. Many of them, such as those of older .NET programs, do not tell UI Automation.
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Controls::{EM_GETLINE, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX};
+use windows::Win32::UI::Controls::{
+    EM_GETLINE, EM_GETPASSWORDCHAR, EM_GETSEL, EM_LINEFROMCHAR, EM_LINEINDEX,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetWindowLongW, SendMessageTimeoutW, ES_PASSWORD, GWL_STYLE, SMTO_ABORTIFHUNG,
 };
@@ -21,6 +23,11 @@ pub(crate) fn read_around_caret(window: HWND, chars: usize) -> Option<(String, S
         unsafe { (GetClassNameW(window, &mut class), GetWindowLongW(window, GWL_STYLE)) };
     let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
     if !is_text_box(&class) || style & ES_PASSWORD != 0 {
+        return None;
+    }
+
+    // Not every password box has the style.
+    if ask(window, EM_GETPASSWORDCHAR, 0, 0)? != 0 {
         return None;
     }
 
@@ -91,9 +98,9 @@ mod tests {
     use windows::core::{w, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::LoadLibraryW;
-    use windows::Win32::UI::Controls::EM_SETSEL;
+    use windows::Win32::UI::Controls::{EM_SETPASSWORDCHAR, EM_SETSEL};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, SendMessageW, ES_MULTILINE, ES_PASSWORD,
+        CreateWindowExW, DestroyWindow, SendMessageW, SetWindowLongW, ES_MULTILINE,
         WINDOW_EX_STYLE, WINDOW_STYLE, WS_POPUP,
     };
 
@@ -169,6 +176,20 @@ mod tests {
     fn a_password_is_never_read() {
         let password = TextBox::new(w!("EDIT"), ES_PASSWORD, 600, "gizli");
         assert_eq!(password.around(3, 3, 3), None);
+        // Made one later. The style of these does not have to tell.
+        // SAFETY: Loads the system's rich text box, which registers its class.
+        unsafe { LoadLibraryW(w!("msftedit.dll")) }.unwrap();
+        for class in [w!("EDIT"), w!("RICHEDIT50W")] {
+            let later = TextBox::new(class, 0, 600, "gizli");
+            assert!(later.around(3, 3, 3).is_some());
+            // SAFETY: Hides the text of a window of this thread, and takes back what tells of it.
+            unsafe {
+                SendMessageW(later.0, EM_SETPASSWORDCHAR, WPARAM(usize::from(b'*')), LPARAM(0));
+                let style = GetWindowLongW(later.0, GWL_STYLE) & !ES_PASSWORD;
+                SetWindowLongW(later.0, GWL_STYLE, style);
+            }
+            assert_eq!(later.around(3, 3, 3), None);
+        }
         let label = TextBox::new(w!("STATIC"), 0, 600, "selam");
         assert_eq!(label.around(3, 3, 3), None);
     }
