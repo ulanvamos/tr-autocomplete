@@ -1302,12 +1302,12 @@ impl TurkishNlpEngine {
                         let style_boost = style
                             .map(|s| s.score_boost(app, &prev_lower, &full_word))
                             .unwrap_or(0.0);
-                        (
-                            (base + tech_bonus + 0.25 * style_boost * scale).max(0.0),
-                            None,
-                            1,
-                            false,
-                        )
+                        let combined = if is_v2 {
+                            apply_v2_style_boost(base + tech_bonus, style_boost, 0.25 * scale)
+                        } else {
+                            (base + tech_bonus + 0.25 * style_boost * scale).max(0.0)
+                        };
+                        (combined, None, 1, false)
                     };
 
                     upsert_mid_word(
@@ -1866,6 +1866,10 @@ impl TurkishNlpEngine {
 
             let mut best: Option<(f32, usize, String)> = None;
             for root in roots {
+                // Never resurrect a root that the user strongly rejected (2nd reject or same-context reject).
+                if style.is_some_and(|s| s.score_boost(app, &prev_lower, &root) < -0.30) {
+                    continue;
+                }
                 let mut fam_mass = 0.0f32;
                 let mut own_mass = 0.0f32;
                 let mut fam_count = 0usize;
@@ -2212,12 +2216,11 @@ impl TurkishNlpEngine {
                 .unwrap_or(0.0);
 
             let combined = if is_v2 {
-                (kn_score
+                let raw = kn_score
                     * lex_affinity
                     * (1.0 + 1.5 * recency_uni + 3.0 * recency_bi)
-                    + 0.08 * recency_bi
-                    + 0.50 * style_boost)
-                    .max(0.0)
+                    + 0.08 * recency_bi;
+                apply_v2_style_boost(raw, style_boost, 0.50)
             } else {
                 (kn_score * lex_affinity + recency_bi + 0.35 * recency_uni + 0.50 * style_boost)
                     .max(0.0)
@@ -2651,11 +2654,35 @@ impl TurkishNlpEngine {
 
         let final_score = if self.reader.ngram_version() >= 2 {
             let mult = 1.0 + 3.0 * recency_uni + 5.0 * recency_bi;
-            (base * mult + 0.0005 * recency_bi + 0.25 * style_boost).max(0.0)
+            apply_v2_style_boost(base * mult + 0.0005 * recency_bi, style_boost, 0.25)
         } else {
             (base + recency_bi + 0.35 * recency_uni + 0.25 * style_boost).max(0.0)
         };
         (final_score, source, eff_order)
+    }
+}
+
+/// Applies a [`StyleProfileStore::score_boost`] to a v2 probability-scale `base` score.
+///
+/// Positive boosts remain additive as before. Negative boosts (rejections) are applied
+/// multiplicatively instead of subtracting `pos_scale * |boost|` (~0.06), which previously wiped
+/// out virtually every probability-scale candidate after a single rejection:
+/// - Single unigram reject (`|boost| <= 0.30`): softens (`0.70x`) so stronger rivals win while
+///   unambiguous prefixes remain responsive.
+/// - Second reject (`|boost| ~ 0.385`) or same-context bigram/trigram reject (`|boost| >= 0.60`):
+///   strongly suppresses (`<= 0.08x`) so repeated/contextual rejections stay silent.
+#[inline]
+pub(crate) fn apply_v2_style_boost(base: f32, style_boost: f32, pos_scale: f32) -> f32 {
+    if style_boost >= 0.0 {
+        (base + pos_scale * style_boost).max(0.0)
+    } else {
+        let pen = -style_boost;
+        let damp = if pen <= 0.30 {
+            0.70
+        } else {
+            (0.08 / (1.0 + (pen - 0.30) * 4.0)).clamp(0.01, 0.08)
+        };
+        (base * damp).max(0.0)
     }
 }
 
@@ -3787,5 +3814,25 @@ mod tests {
             top_conf < 0.34,
             "ankara'da posterior ({top_conf:.2}) should stay below threshold when high-freq `ankara` mass is retained"
         );
+    }
+
+    #[test]
+    fn v2_single_rejection_softens_and_second_rejection_suppresses() {
+        let base = 0.002_f32;
+        // Single unigram rejection (~ -0.243) softens proportionally rather than zeroing out.
+        let after_one = apply_v2_style_boost(base, -0.243, 0.25);
+        assert!(
+            (after_one - base * 0.70).abs() < 1e-6,
+            "1st reject should soften to 0.70x, got {after_one}"
+        );
+        // Second rejection (~ -0.385) strongly suppresses (< 0.08x).
+        let after_two = apply_v2_style_boost(base, -0.385, 0.25);
+        assert!(
+            after_two < base * 0.08,
+            "2nd reject should strongly suppress (<0.08x), got {after_two}"
+        );
+        // Positive boosts stay additive.
+        let boosted = apply_v2_style_boost(base, 0.40, 0.25);
+        assert!((boosted - (base + 0.10)).abs() < 1e-6);
     }
 }
