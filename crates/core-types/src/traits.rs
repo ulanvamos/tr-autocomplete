@@ -59,6 +59,11 @@ pub trait SuggestionEngine: Send + Sync {
         deasciify_enabled: bool,
         limit: usize,
     ) -> Vec<Suggestion>;
+
+    /// Returns `true` if `word_lower` is a known complete word in the engine's dictionary.
+    fn contains_word(&self, _word_lower: &str) -> bool {
+        false
+    }
 }
 
 /// Persistent per-app user style & personalization profile contract.

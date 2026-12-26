@@ -191,13 +191,22 @@ fn eval_one(
                 match ans.diagnose_choose_from_ranked(&ranked, typed, &rules) {
                     Ok(c) => format!("-> {} ({:.2})", c.word, c.confidence),
                     Err(r) => {
-                        let top: String = ranked
-                            .iter()
-                            .take(3)
-                            .map(|c| format!("{}:{:.2}", c.word, c.confidence))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        format!("SUS [{}] ({top})", fmt_answer_reason(r))
+                        if let Some(root_c) = semantic_llm::LocalAnswer::common_root_fallback(
+                            &ranked,
+                            typed,
+                            &rules,
+                            |w| engine.reader().lookup_lexicon(w).is_some(),
+                        ) {
+                            format!("-> {} ({:.2}, kok)", root_c.word, root_c.confidence)
+                        } else {
+                            let top: String = ranked
+                                .iter()
+                                .take(3)
+                                .map(|c| format!("{}:{:.2}", c.word, c.confidence))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            format!("SUS [{}] ({top})", fmt_answer_reason(r))
+                        }
                     }
                 }
             }

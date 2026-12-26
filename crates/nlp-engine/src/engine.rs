@@ -1026,6 +1026,8 @@ impl TurkishNlpEngine {
         // artificially inflated to high posterior probabilities.
         let mut skipped_gain_mass = 0.0f32;
         let mut skipped_gain_words: Vec<String> = Vec::new();
+        let has_apostrophe_in_prefix = lower_prefix.contains('\'');
+        const UNCONTEXTUALIZED_APOS_DAMP: f32 = 0.55;
 
         let exact_meta = if !ends_with_apostrophe {
             self.reader.lookup_lexicon(&lower_prefix)
@@ -1133,6 +1135,15 @@ impl TurkishNlpEngine {
                     score *= 0.95;
                     source = SuggestionSource::Deasciifier;
                 }
+                // Without contextual N-gram support, prefer bare stems over ungrounded apostrophe
+                // case suffixes (`ankara` vs `ankara'da`, `türkiye` vs `türkiye'nin`).
+                if !has_apostrophe_in_prefix && matched_order == 1 {
+                    if let Some((stem, _)) = word.split_once('\'') {
+                        if !stem.is_empty() && self.reader.lookup_lexicon(stem).is_some() {
+                            score *= UNCONTEXTUALIZED_APOS_DAMP;
+                        }
+                    }
+                }
 
                 upsert_mid_word(
                     &mut pool,
@@ -1186,7 +1197,7 @@ impl TurkishNlpEngine {
                 continue;
             }
 
-            let (score, source, matched_order) = self.score_lexicon_candidate_kn(
+            let (mut score, source, matched_order) = self.score_lexicon_candidate_kn(
                 &word,
                 meta,
                 &ctx,
@@ -1208,6 +1219,13 @@ impl TurkishNlpEngine {
                     skipped_gain_mass += score;
                 }
                 continue;
+            }
+            if !has_apostrophe_in_prefix && matched_order == 1 {
+                if let Some((stem, _)) = word.split_once('\'') {
+                    if !stem.is_empty() && self.reader.lookup_lexicon(stem).is_some() {
+                        score *= UNCONTEXTUALIZED_APOS_DAMP;
+                    }
+                }
             }
 
             upsert_mid_word(
@@ -1748,29 +1766,125 @@ impl TurkishNlpEngine {
 
         // Required calibrated posterior confidence adapts to prefix length and N-gram context
         // support for a responsive everyday typing balance while suppressing flat/noisy guesses.
-        let mut ranked: Vec<(String, ScoredMidWordCandidate)> = items
-            .into_iter()
-            .filter(|(w, c)| {
+        // Filter by index so `items` is kept intact with zero cloning for common-root fallback.
+        let mut ranked_idx: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, (w, c))| {
                 if ends_with_apostrophe {
-                    if is_numeric_apostrophe {
-                        return c.matched_order >= 2 && c.confidence >= 0.65;
-                    }
-                    if is_known_tech_stem
+                    let ok = if is_numeric_apostrophe {
+                        c.matched_order >= 2 && c.confidence >= 0.65
+                    } else if is_known_tech_stem
                         && (matches!(app, AppCategory::Tech) || c.is_tech_synthetic)
                     {
-                        return c.confidence >= 0.05;
-                    }
-                    return (c.matched_order >= 2 && c.confidence >= 0.55) || c.confidence >= 0.70;
+                        c.confidence >= 0.05
+                    } else {
+                        (c.matched_order >= 2 && c.confidence >= 0.55) || c.confidence >= 0.70
+                    };
+                    return ok.then_some(idx);
                 }
                 let (min_req, exact_len_deasc) = min_req_for(w, c);
-                if !apply_gating && !exact_len_deasc {
-                    return true;
+                if (!apply_gating && !exact_len_deasc) || c.confidence >= min_req {
+                    Some(idx)
+                } else {
+                    None
                 }
-                c.confidence >= min_req
             })
             .collect();
 
-        if ranked.is_empty() {
+        let can_try_common_root = apply_gating
+            && !ends_with_apostrophe
+            && !has_apostrophe_in_prefix
+            && prefix_char_count >= 3;
+
+        let try_common_root = |all_items: &[(String, ScoredMidWordCandidate)]| -> Option<Suggestion> {
+            let min_root_chars = (prefix_char_count + required_append_gain).max(5);
+            let mut roots: Vec<String> = Vec::with_capacity(16);
+            for (w, c) in all_items {
+                if c.source == SuggestionSource::Deasciifier && !w.starts_with(lower_prefix.as_str()) {
+                    continue;
+                }
+                if !w.contains('\'')
+                    && w.chars().count() >= min_root_chars
+                    && self
+                        .reader
+                        .lookup_lexicon(w)
+                        .is_some_and(|m| m.general_ppm >= 200)
+                    && !roots.iter().any(|r| r == w)
+                {
+                    roots.push(w.clone());
+                }
+                let mut char_len = 0usize;
+                for (byte_idx, _) in w.char_indices() {
+                    if char_len >= min_root_chars {
+                        let cand_root = &w[..byte_idx];
+                        if !cand_root.contains('\'')
+                            && cand_root.starts_with(lower_prefix.as_str())
+                            && self
+                                .reader
+                                .lookup_lexicon(cand_root)
+                                .is_some_and(|m| m.general_ppm >= 200)
+                            && !roots.iter().any(|r| r == cand_root)
+                        {
+                            roots.push(cand_root.to_owned());
+                        }
+                    }
+                    char_len += 1;
+                }
+            }
+
+            let mut best: Option<(f32, usize, String)> = None;
+            for root in roots {
+                let mut fam_mass = 0.0f32;
+                let mut own_mass = 0.0f32;
+                let mut fam_count = 0usize;
+                let mut outside_max = 0.0f32;
+                for (w, c) in all_items {
+                    if w == &root {
+                        fam_mass += c.confidence;
+                        own_mass += c.confidence;
+                        fam_count += 1;
+                    } else if w.starts_with(root.as_str()) {
+                        fam_mass += c.confidence;
+                        fam_count += 1;
+                    } else if c.confidence > outside_max {
+                        outside_max = c.confidence;
+                    }
+                }
+                if fam_count < 2
+                    || fam_mass < 0.45
+                    || fam_mass < outside_max * 1.4
+                    || own_mass < 0.04
+                {
+                    continue;
+                }
+                let r_chars = root.chars().count();
+                let replace = match &best {
+                    None => true,
+                    Some((best_mass, best_len, _)) => {
+                        fam_mass > *best_mass + 0.03
+                            || ((fam_mass - *best_mass).abs() <= 0.03 && r_chars < *best_len)
+                    }
+                };
+                if replace {
+                    best = Some((fam_mass.min(0.95), r_chars, root));
+                }
+            }
+
+            let (conf, _, root) = best?;
+            let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &root);
+            build_suggestion_for_target(typed_raw, &cased, conf, SuggestionSource::Lexicon)
+        };
+
+        if ranked_idx.is_empty() {
+            if can_try_common_root {
+                if let Some(root_sug) = try_common_root(&items) {
+                    if let Some(d) = diag.as_deref_mut() {
+                        d.reason = SilenceReason::Shown;
+                    }
+                    return vec![root_sug];
+                }
+            }
             if let Some(d) = diag.as_deref_mut() {
                 let top_is_exact_deasc = d.candidates.first().is_some_and(|(w, _, src, _)| {
                     *src == SuggestionSource::Deasciifier
@@ -1785,7 +1899,9 @@ impl TurkishNlpEngine {
             return Vec::new();
         }
 
-        ranked.sort_by(|a, b| {
+        ranked_idx.sort_by(|&ai, &bi| {
+            let a = &items[ai];
+            let b = &items[bi];
             b.1.score
                 .total_cmp(&a.1.score)
                 .then_with(|| b.1.matched_order.cmp(&a.1.matched_order))
@@ -1794,12 +1910,14 @@ impl TurkishNlpEngine {
 
         // Ambiguity margin gate: if the top-2 mid-word candidates are near-ties (and not
         // trailing apostrophe), stay silent for 1 more character rather than guessing.
-        if apply_gating && !ends_with_apostrophe && ranked.len() >= 2 {
-            let top1_s = ranked[0].1.score;
-            let top2_s = ranked[1].1.score;
-            let min_ratio = if ranked[0].1.matched_order >= 3 {
+        if apply_gating && !ends_with_apostrophe && ranked_idx.len() >= 2 {
+            let top1 = &items[ranked_idx[0]].1;
+            let top2 = &items[ranked_idx[1]].1;
+            let top1_s = top1.score;
+            let top2_s = top2.score;
+            let min_ratio = if top1.matched_order >= 3 {
                 1.10
-            } else if ranked[0].1.matched_order == 2 {
+            } else if top1.matched_order == 2 {
                 1.15
             } else if prefix_char_count <= 3 {
                 1.35
@@ -1811,6 +1929,14 @@ impl TurkishNlpEngine {
                 d.required_margin = min_ratio;
             }
             if top1_s < top2_s * min_ratio {
+                if can_try_common_root {
+                    if let Some(root_sug) = try_common_root(&items) {
+                        if let Some(d) = diag.as_deref_mut() {
+                            d.reason = SilenceReason::Shown;
+                        }
+                        return vec![root_sug];
+                    }
+                }
                 if let Some(d) = diag.as_deref_mut() {
                     d.reason = SilenceReason::LowMargin;
                 }
@@ -1818,8 +1944,9 @@ impl TurkishNlpEngine {
             }
         }
 
-        let mut out = Vec::with_capacity(limit.min(ranked.len()));
-        for (_, cand) in ranked {
+        let mut out = Vec::with_capacity(limit.min(ranked_idx.len()));
+        for idx in ranked_idx {
+            let cand = &items[idx].1;
             if let Some(suggestion) = build_suggestion_for_target(
                 typed_raw,
                 &cand.cased_target,
@@ -2519,6 +2646,10 @@ impl SuggestionEngine for TurkishNlpEngine {
         limit: usize,
     ) -> Vec<Suggestion> {
         self.suggest_candidates_with_style(state, app, deasciify_enabled, None, limit)
+    }
+
+    fn contains_word(&self, word_lower: &str) -> bool {
+        self.reader.lookup_lexicon(word_lower).is_some()
     }
 }
 

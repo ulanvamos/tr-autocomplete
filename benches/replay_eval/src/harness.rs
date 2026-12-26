@@ -43,6 +43,10 @@ impl<E: SuggestionEngine> SuggestionEngine for EngineRef<'_, E> {
         self.0
             .suggest_candidates(state, app, deasciify_enabled, limit)
     }
+
+    fn contains_word(&self, word_lower: &str) -> bool {
+        self.0.contains_word(word_lower)
+    }
 }
 
 /// Lightweight mutable reference adapter allowing a `StyleProfileStore` to be passed into

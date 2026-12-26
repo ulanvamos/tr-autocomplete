@@ -1625,7 +1625,12 @@ where
         if matches!(tier1.first(), Some(Suggestion::ReplaceCurrentWord { .. })) {
             return None;
         }
-        let best = answer.choose(&self.whole_words(&tier1, typed), typed, &rules);
+        let best = answer.choose_with_roots(
+            &self.whole_words(&tier1, typed),
+            typed,
+            &rules,
+            |w| self.engine.contains_word(w),
+        );
         Some(best.and_then(|c| c.to_suggestion_for_prefix(typed).map(|s| (s, c.word))))
     }
 
@@ -3600,5 +3605,208 @@ mod tests {
         assert_eq!(builtin.memory_snapshot().promoted_count, 1);
         ctrl.reset_style_profile().unwrap();
         assert_eq!(builtin.memory_snapshot().promoted_count, 0);
+    }
+
+    struct RootChainEngine;
+
+    impl SuggestionEngine for RootChainEngine {
+        fn suggest(
+            &self,
+            state: &InputState,
+            app: AppCategory,
+            deasciify_enabled: bool,
+        ) -> Option<Suggestion> {
+            self.suggest_candidates(state, app, deasciify_enabled, 1)
+                .into_iter()
+                .next()
+        }
+
+        fn suggest_candidates(
+            &self,
+            state: &InputState,
+            _app: AppCategory,
+            _deasciify_enabled: bool,
+            _limit: usize,
+        ) -> Vec<Suggestion> {
+            if state.is_at_word_boundary() {
+                if state.buffer() == "öğrenci " {
+                    return vec![Suggestion::AppendSuffix {
+                        suffix: "geldi".into(),
+                        confidence: 0.72,
+                        source: SuggestionSource::Ngram,
+                    }];
+                }
+                if state.buffer() == "Ankara " {
+                    return vec![Suggestion::AppendSuffix {
+                        suffix: "çok".into(),
+                        confidence: 0.72,
+                        source: SuggestionSource::Ngram,
+                    }];
+                }
+                return Vec::new();
+            }
+            match state.current_word() {
+                "öğren" => vec![Suggestion::AppendSuffix {
+                    suffix: "ci".into(),
+                    confidence: 0.76,
+                    source: SuggestionSource::Lexicon,
+                }],
+                "öğrencin" => vec![Suggestion::AppendSuffix {
+                    suffix: "in".into(),
+                    confidence: 0.68,
+                    source: SuggestionSource::Lexicon,
+                }],
+                "Anka" => vec![Suggestion::AppendSuffix {
+                    suffix: "ra".into(),
+                    confidence: 0.80,
+                    source: SuggestionSource::Lexicon,
+                }],
+                "Ankara'" => vec![Suggestion::AppendSuffix {
+                    suffix: "da".into(),
+                    confidence: 0.78,
+                    source: SuggestionSource::Morphology,
+                }],
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn accepting_root_suggestion_lets_user_append_turkish_suffix_cleanly() {
+        let mut ctrl = DaemonController::new(
+            MockPlatform::new_verified(),
+            RootChainEngine,
+            MockStyleStore::default(),
+            MockRenderer::default(),
+            DaemonConfig {
+                chain_suggestions: true,
+                ..DaemonConfig::default()
+            },
+        );
+
+        let mut ts = 100u64;
+        for ch in "öğren".chars() {
+            ts += 40;
+            ctrl.handle_action(EditAction::InsertText {
+                text: ch.to_string(),
+                timestamp_ms: ts,
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            ctrl.active_suggestion().map(Suggestion::display_text),
+            Some("ci")
+        );
+
+        // User accepts root "öğrenci"; chain offers next word " geldi" with a virtual space,
+        // while the real buffer stays "öğrenci" without any trailing space.
+        ts += 200;
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: ts })
+            .unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "öğrenci");
+        assert!(ctrl.chain_state.is_some());
+        assert_eq!(
+            ctrl.active_suggestion().map(Suggestion::display_text),
+            Some(" geldi")
+        );
+
+        // User types Turkish suffix "nin" directly onto the accepted root instead of pressing Space.
+        ts += 50;
+        ctrl.handle_action(EditAction::InsertText {
+            text: "n".into(),
+            timestamp_ms: ts,
+        })
+        .unwrap();
+        assert!(ctrl.chain_state.is_none());
+        assert_eq!(ctrl.input_state().buffer(), "öğrencin");
+        assert_eq!(
+            ctrl.active_suggestion().map(Suggestion::display_text),
+            Some("in")
+        );
+
+        for ch in ['i', 'n'] {
+            ts += 50;
+            ctrl.handle_action(EditAction::InsertText {
+                text: ch.to_string(),
+                timestamp_ms: ts,
+            })
+            .unwrap();
+        }
+        assert_eq!(ctrl.input_state().buffer(), "öğrencinin");
+        assert!(
+            ctrl.platform()
+                .injections
+                .iter()
+                .all(|inj| !matches!(inj, InjectionCall::Append(s) if s.contains(' '))),
+            "no stray space may be injected when continuing a root with a suffix: {:?}",
+            ctrl.platform().injections
+        );
+    }
+
+    #[test]
+    fn accepting_root_suggestion_lets_user_type_apostrophe_suffix_cleanly() {
+        let mut ctrl = DaemonController::new(
+            MockPlatform::new_verified(),
+            RootChainEngine,
+            MockStyleStore::default(),
+            MockRenderer::default(),
+            DaemonConfig {
+                chain_suggestions: true,
+                ..DaemonConfig::default()
+            },
+        );
+
+        let mut ts = 100u64;
+        for ch in "Anka".chars() {
+            ts += 40;
+            ctrl.handle_action(EditAction::InsertText {
+                text: ch.to_string(),
+                timestamp_ms: ts,
+            })
+            .unwrap();
+        }
+        assert_eq!(
+            ctrl.active_suggestion().map(Suggestion::display_text),
+            Some("ra")
+        );
+
+        // Accept bare proper noun root "Ankara" -> chain suggests " çok".
+        ts += 200;
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: ts })
+            .unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "Ankara");
+        assert!(ctrl.chain_state.is_some());
+        assert_eq!(
+            ctrl.active_suggestion().map(Suggestion::display_text),
+            Some(" çok")
+        );
+
+        // Typing apostrophe cancels the chain, does NOT split the word, and triggers morphology.
+        ts += 50;
+        ctrl.handle_action(EditAction::InsertText {
+            text: "'".into(),
+            timestamp_ms: ts,
+        })
+        .unwrap();
+        assert!(ctrl.chain_state.is_none());
+        assert_eq!(ctrl.input_state().buffer(), "Ankara'");
+        assert_eq!(ctrl.input_state().current_word(), "Ankara'");
+        assert_eq!(
+            ctrl.active_suggestion().map(Suggestion::display_text),
+            Some("da")
+        );
+
+        // Accepting the apostrophe suffix completes "Ankara'da" with zero stray spaces.
+        ts += 200;
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: ts })
+            .unwrap();
+        assert_eq!(ctrl.input_state().buffer(), "Ankara'da");
+        assert_eq!(
+            ctrl.platform().injections,
+            vec![
+                InjectionCall::Append("ra".into()),
+                InjectionCall::Append("da".into()),
+            ]
+        );
     }
 }
