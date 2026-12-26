@@ -180,12 +180,17 @@ impl InputState {
     /// Everything whole up to the last space. An assumed one finishes a plain word, but not something
     /// with a mark in it: `kiraz.merhaba` may become an address or a password.
     pub fn finished_text(&self) -> &str {
-        let up_to_space =
-            |text: &str| text.rfind(char::is_whitespace).map_or(0, |at| at + 1);
+        let up_to_space = |text: &str| {
+            text.char_indices()
+                .rfind(|(_, c)| c.is_whitespace())
+                .map_or(0, |(at, c)| at + c.len_utf8())
+        };
         let text = self.whole_text();
         let end = up_to_space(text);
         if self.assumed_space {
-            let typed = &text[..end - 1];
+            let mut chars = text[..end].chars();
+            chars.next_back();
+            let typed = chars.as_str();
             let start = up_to_space(typed);
             if !typed[start..].chars().all(|c| c.is_alphanumeric() || is_apostrophe(c)) {
                 return &text[..start];
@@ -509,6 +514,22 @@ fn extract_last_n_words(slice: &str, n: usize, lowercase: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_space_of_several_bytes_does_not_break_the_finished_text() {
+        for space in ['\u{a0}', '\u{2009}'] {
+            let mut st = InputState::new();
+            st.push_text(&format!("merhaba{space}dün"));
+            assert_eq!(st.finished_text(), format!("merhaba{space}"));
+            st.push_assumed_space();
+            assert_eq!(st.finished_text(), format!("merhaba{space}dün "));
+            // With a mark in the last word, it stays unfinished.
+            let mut st = InputState::new();
+            st.push_text(&format!("merhaba{space}a.b"));
+            st.push_assumed_space();
+            assert_eq!(st.finished_text(), format!("merhaba{space}"));
+        }
+    }
 
     #[test]
     fn nfc_normalization_and_grapheme_safe_backspace() {
