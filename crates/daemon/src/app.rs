@@ -1642,6 +1642,8 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if let Some(ref rag) = rag_engine {
                             rag.sync_documents(collect_rag_docs(&notes_store));
                         }
+                        // The built-in model keeps a copy of its own.
+                        share_notes(&notes_store);
                         if let Err(e) = delete_vector_cache() {
                             errors.push(format!("Vektör önbelleği: {e}"));
                         }
