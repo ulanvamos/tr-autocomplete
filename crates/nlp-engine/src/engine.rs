@@ -1492,7 +1492,15 @@ impl TurkishNlpEngine {
         } else {
             tail_unigram_mass * tail_scale
         };
-        let has_ngram_match = items.iter().any(|(_, c)| c.matched_order >= 2);
+        // Only switch OOV mass to the higher static-ngram scale when an actual static 2/3/4-gram
+        // matched; session-recency (`recency_bi`) bumps `matched_order` to 2 on unigram-backoff
+        // scores (~1e-4), where jumping `oov_mass` ~160x to 0.0008 silences previously valid words.
+        let has_ngram_match = items.iter().any(|(_, c)| {
+            c.matched_order >= 2
+                && (c.source == SuggestionSource::Ngram
+                    || c.word_id
+                        .is_some_and(|wid| ctx.score_candidate(wid, app).is_some()))
+        });
         let is_numeric_apostrophe = ends_with_apostrophe
             && !lower_prefix
                 .trim_end_matches('\'')
@@ -2478,6 +2486,84 @@ mod tests {
 
     use super::*;
     use crate::deasciifier::{deasciify_word, rank_deasciify_candidates};
+
+    #[test]
+    fn typing_a_word_once_in_session_must_not_silence_it_via_oov_mass() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut w = ModelBundleWriter::new();
+        // Low-frequency words (ppm ~220..300 => decode_ppm_q10 ~1e-5) with NO static bigram after
+        // "günaydın", mirroring the real-world `"günaydın demokr"` -> `"demokratik"` bug.
+        let id_gunaydin = w
+            .add_word(VocabEntry {
+                word: "günaydın".into(),
+                general_ppm: 600,
+                chat_ppm: 600,
+                formal_ppm: 600,
+                tech_ppm: 600,
+                flags: 0,
+            })
+            .unwrap();
+        let id_arkadas = w
+            .add_word(VocabEntry {
+                word: "arkadaşlar".into(),
+                general_ppm: 600,
+                chat_ppm: 600,
+                formal_ppm: 600,
+                tech_ppm: 600,
+                flags: 0,
+            })
+            .unwrap();
+        for (word, ppm) in [
+            ("demokratik", 320),
+            ("demokrasi", 250),
+            ("demokrasinin", 200),
+        ] {
+            w.add_word(VocabEntry {
+                word: word.into(),
+                general_ppm: ppm,
+                chat_ppm: ppm,
+                formal_ppm: ppm,
+                tech_ppm: ppm,
+                flags: 0,
+            })
+            .unwrap();
+        }
+        // Give "günaydın" an unrelated static bigram so `has_context == true` and backoff applies.
+        w.add_bigram(BigramInput {
+            w1: id_gunaydin,
+            next_word: id_arkadas,
+            score_q16: model_format::encode_prob_q16(0.40),
+            domain_flags: DOMAIN_ALL,
+        });
+        w.write_to_dir(dir.path()).unwrap();
+
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+        let query = InputState::from_text("günaydın demokr");
+
+        let first = engine
+            .suggest(&query, AppCategory::General, true)
+            .expect("1st pass should suggest demokratik");
+        assert_eq!(first.display_text(), "atik");
+
+        // Typing "günaydın demokratik " once enters SessionRecencyCache (recency_bi > 0.05).
+        let _ = engine.suggest(
+            &InputState::from_text("günaydın demokratik "),
+            AppCategory::General,
+            true,
+        );
+
+        // 2nd pass MUST keep suggesting "demokratik" with >= confidence (never silenced by 160x OOV jump!).
+        let second = engine
+            .suggest(&query, AppCategory::General, true)
+            .expect("2nd pass after typing 'günaydın demokratik' must not go silent");
+        assert_eq!(second.display_text(), "atik");
+        assert!(
+            second.confidence() >= first.confidence(),
+            "2nd pass confidence ({:.3}) must not drop below 1st pass ({:.3})",
+            second.confidence(),
+            first.confidence()
+        );
+    }
 
     struct MockStyleProfile {
         boosted_word: String,
