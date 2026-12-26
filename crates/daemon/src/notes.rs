@@ -138,13 +138,14 @@ impl PersonalNotesStore {
         }
     }
 
-    /// Permanently deletes every note, including the file on disk.
+    /// Permanently deletes every note, including the file on disk. If that one cannot be deleted, the
+    /// notes stay visible: they would be back at the next start.
     pub fn clear_all(&mut self) -> Result<(), String> {
-        self.notes.clear();
         // Try all of them even if one fails. Unreadable files that were set aside may still hold
         // personal text.
         let removed = secure_file::remove(&self.path);
         if removed.is_ok() {
+            self.notes.clear();
             self.disk = DiskState::Read;
         }
         removed
@@ -456,6 +457,23 @@ mod tests {
         store.clear_all().unwrap();
         assert!(!path.exists());
         assert!(PersonalNotesStore::open(&path).is_empty());
+    }
+
+    #[test]
+    fn notes_that_could_not_be_deleted_stay_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("personal_notes.dat");
+        let mut store = PersonalNotesStore::open(&path);
+        store.add("Başlık", "Genel", "Bu not duruyor.").unwrap();
+        // A directory in place of the file makes the deletion fail.
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(store.clear_all().is_err());
+        assert_eq!(store.list()[0].content, "Bu not duruyor.");
+
+        fs::remove_dir(&path).unwrap();
+        store.clear_all().unwrap();
+        assert!(store.is_empty());
     }
 
     #[test]
