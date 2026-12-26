@@ -77,6 +77,11 @@ pub trait SuggestionEngine: Send + Sync {
 
     /// Forgets that `word` was typed just now: the user has deleted it at once.
     fn take_back_word(&self, _word: &str) {}
+
+    /// Returns `true` if `word_lower` is a known complete word in the engine's dictionary.
+    fn contains_word(&self, _word_lower: &str) -> bool {
+        false
+    }
 }
 
 /// Persistent per-app user style & personalization profile contract.

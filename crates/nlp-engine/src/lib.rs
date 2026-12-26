@@ -9,7 +9,10 @@ pub use deasciifier::{
     deasciify_word, deasciify_word_with_alpha, rank_deasciify_candidates,
     rank_deasciify_candidates_with_alpha, RankedDeasciifyCandidate,
 };
-pub use engine::{NlpConfig, NlpError, TurkishNlpEngine, DEFAULT_STUPID_BACKOFF_ALPHA};
+pub use engine::{
+    NlpConfig, NlpError, SilenceReason, SuggestDiagnostic, TurkishNlpEngine,
+    DEFAULT_STUPID_BACKOFF_ALPHA,
+};
 pub use morphology::{
     apostrophe_phonetic_profile, build_suggestion_for_target, ends_with_voiceless_consonant,
     ends_with_vowel, generate_apostrophe_suffixes, harmonize_2way, harmonize_4way,

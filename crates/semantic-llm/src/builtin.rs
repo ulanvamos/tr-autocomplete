@@ -74,6 +74,9 @@ struct Shared {
     learning_enabled: AtomicBool,
     rules: SemanticRules,
     slot: Mutex<Slot>,
+    /// Precomputed next-word distribution for the first word of a sentence (empty `context_key`),
+    /// computed once at load time with `"\n"` so keystroke 1 has zero extra forward-pass latency.
+    first_word_next: NextWords,
     /// Id of the newest request; older ones are dropped.
     requested: AtomicU64,
     answered: AtomicU64,
@@ -105,6 +108,10 @@ impl BuiltinProvider {
         let started = Instant::now();
         let model = Tier15Model::open(path, THREADS)
             .map_err(|e| CoreError::InvalidFormat(format!("{}: {e}", path.display())))?;
+        let first_word_next = {
+            let mut st = model.new_state();
+            model.next_words(&mut st, "\n", FOLLOWED)
+        };
         info!(ms = started.elapsed().as_millis(), "Built-in model loaded");
         let shared = Arc::new(Shared {
             notes: EmbeddedRagStore::new(Arc::clone(&model)),
@@ -114,6 +121,7 @@ impl BuiltinProvider {
             model,
             rules,
             slot: Mutex::default(),
+            first_word_next,
             requested: AtomicU64::new(0),
             answered: AtomicU64::new(0),
         });
@@ -414,10 +422,19 @@ impl Shared {
     }
 
     fn answer(&self, context: &PromptContext, app: AppCategory) -> Option<LocalAnswer> {
-        let slot = self.slot.lock().ok()?;
-        if slot.context_key != context.context_key {
-            return None;
-        }
+        let slot_guard;
+        let next_ref: &NextWords = if context.context_key.is_empty() {
+            if context.current_word.chars().count() < 2 {
+                return None;
+            }
+            &self.first_word_next
+        } else {
+            slot_guard = self.slot.lock().ok()?;
+            if slot_guard.context_key != context.context_key {
+                return None;
+            }
+            &slot_guard.next
+        };
         let typed = &context.current_word;
         let prev_word = context.context_key.split_whitespace().last();
         let mem = self
@@ -426,7 +443,7 @@ impl Shared {
             .then_some(self.memory.as_ref());
         let found = self
             .model
-            .pieces_with_memory(&slot.next, typed, LISTED, mem, app_tag(app), prev_word);
+            .pieces_with_memory(next_ref, typed, LISTED, mem, app_tag(app), prev_word);
         // Every word of the vocabulary has a probability, so the typed letters simply rule words out.
         let all = found.all + SHORTER_FITS * found.shorter;
         if all <= 0.0 {
