@@ -316,6 +316,7 @@
     .modal-intro h2 { font-size: 46px; line-height: 1.08; letter-spacing: -1.6px; }
     .modal-intro > p { font-size: 18px; }
     .consent-box { display: flex; flex-direction: column; gap: 14px; padding: 18px 20px; border-radius: 14px; background: var(--card); font-size: 15px; }
+    .consent-box .link { display: block; margin-top: 10px; text-align: left; }
     .consent-check { display: flex; align-items: center; gap: 12px; font-weight: 600; font-size: 16px; cursor: pointer; }
     .consent-check input { flex-shrink: 0; width: 22px; height: 22px; accent-color: var(--ink); }
     .hw-header, .modal-footer { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; }
@@ -1190,8 +1191,11 @@
     document.getElementById("btn-intro-read-legal").addEventListener("click", openLegalModal);
     btnStart.addEventListener("click", () => {
       welcomeModal.classList.remove("open");
-      patchSettings({ onboarding_dismissed: true }).catch(() => {});
-      coach(0);
+      patchSettings({ onboarding_dismissed: true }).then(() => coach(0)).catch(() => {
+        // Nothing is remembered without it, so it must not get lost unnoticed.
+        welcomeModal.classList.add("open");
+        toast("Onayın kaydedilemedi, tekrar dene");
+      });
     });
 
     // Offered on the Models page while there is no model, or on request.

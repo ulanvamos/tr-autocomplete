@@ -68,6 +68,9 @@ pub trait SuggestionEngine: Send + Sync {
         deasciify_enabled: bool,
         limit: usize,
     ) -> Vec<Suggestion>;
+
+    /// Whether typed words may be kept for later suggestions. Forgets the ones kept so far.
+    fn set_remembering(&self, _on: bool) {}
 }
 
 /// Persistent per-app user style & personalization profile contract.

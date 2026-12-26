@@ -167,6 +167,8 @@ struct SessionRecencyCache {
     /// Hash of the text observed last, which changes only with a space, not with every letter. The
     /// text itself is not kept, it may hold what the filter leaves out.
     last_finished: u64,
+    /// The user has not agreed to anything being remembered.
+    off: bool,
     recent_unigrams: HashMap<String, (u64, u32)>,
     /// Secondary sorted index of unigrams with `count >= SESSION_PATTERN_MIN_COUNT` for O(log K) prefix lookup.
     repeated_unigrams: BTreeMap<String, u32>,
@@ -185,6 +187,9 @@ const SESSION_PATTERN_MIN_COUNT: u32 = 2;
 
 impl SessionRecencyCache {
     fn observe_finished(&mut self, finished: &str) {
+        if self.off {
+            return;
+        }
         let mut hasher = std::hash::DefaultHasher::new();
         std::hash::Hash::hash(finished, &mut hasher);
         let hash = std::hash::Hasher::finish(&hasher);
@@ -2308,6 +2313,13 @@ impl SuggestionEngine for TurkishNlpEngine {
     ) -> Vec<Suggestion> {
         self.suggest_candidates_with_style(state, app, deasciify_enabled, None, limit)
     }
+
+    fn set_remembering(&self, on: bool) {
+        if let Ok(mut cache) = self.session_cache.lock() {
+            cache.clear();
+            cache.off = !on;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3383,6 +3395,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_session_keeps_no_word_while_remembering_is_off() {
+        let dir = TempDir::new().expect("tempdir");
+        ModelBundleWriter::new().write_to_dir(dir.path()).unwrap();
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+        let write_twice = || {
+            for text in ["dün zargonla ", "dün zargonla geldim ", "bak zargonla "] {
+                let _ = engine.suggest(&InputState::from_text(text), AppCategory::General, true);
+            }
+        };
+        let offered = || {
+            let state = InputState::from_text("sonra zarg");
+            engine.word_ends_top_k(&state, AppCategory::General, true, None, 5).len()
+        };
+        let remember = |on| SuggestionEngine::set_remembering(&engine, on);
+        remember(false);
+        write_twice();
+        assert_eq!(offered(), 0);
+        remember(true);
+        assert_eq!(offered(), 0, "nor does it come back later");
+        write_twice();
+        assert_eq!(offered(), 1);
+        remember(false);
+        assert_eq!(offered(), 0, "what was kept is gone");
     }
 
     #[test]

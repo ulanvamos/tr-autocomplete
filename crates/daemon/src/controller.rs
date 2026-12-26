@@ -368,6 +368,7 @@ where
     selected: Option<usize>,
     list_keys: Arc<AtomicU8>,
     snippets: SnippetMap,
+    remembering: bool,
 }
 
 impl<P, E, S, R> DaemonController<P, E, S, R>
@@ -412,6 +413,7 @@ where
             alternatives: None,
             selected: None,
             list_keys: Arc::new(AtomicU8::new(LIST_KEYS_OFF)),
+            remembering: true,
         }
     }
 
@@ -804,6 +806,20 @@ where
         Ok(())
     }
 
+    /// Whether anything that is typed may be remembered; suggestions go on either way. Off until the
+    /// user has agreed. What was typed before is not remembered later either.
+    pub fn set_remembering(&mut self, on: bool) -> Result<(), CoreError> {
+        if self.remembering == on {
+            return Ok(());
+        }
+        self.remembering = on;
+        self.engine.set_remembering(on);
+        self.forget_typing_context()?;
+        // As after a click: the rest of the word is not read, and the sentence lacks its beginning.
+        self.input_state.mark_desync();
+        Ok(())
+    }
+
     /// Forgets everything about recent typing held in memory and hides any suggestion.
     pub fn forget_typing_context(&mut self) -> Result<(), CoreError> {
         self.input_state.clear();
@@ -959,7 +975,8 @@ where
         let EditAction::WordBoundary { ch, .. } = action else {
             return None;
         };
-        if self.config.paused
+        if !self.remembering
+            || self.config.paused
             || self.config.is_process_disabled(&self.focus.process_name)
             || !self.focus.can_suggest()
         {
@@ -1039,7 +1056,7 @@ where
                     .active_suggestion
                     .as_ref()
                     .is_some_and(|s| s.source() == SuggestionSource::Snippet);
-                if let Some(target) = self.active_target_word.take().filter(|_| !is_snippet) {
+                if let Some(target) = self.active_target_word.take().filter(|_| !is_snippet && self.remembering) {
                     if self.refresh_focus_and_check_hard_gate()? && self.focus.can_suggest() {
                         let prev = chain.as_ref().unwrap_or(&self.input_state).previous_words(3);
                         self.style
@@ -1202,7 +1219,7 @@ where
         timestamp_ms: u64,
     ) -> Result<ActionOutcome, CoreError> {
         // Nothing is learned before a space: only then is it known what the letters belong to.
-        if ch.is_whitespace() && self.focus.can_suggest() {
+        if ch.is_whitespace() && self.remembering && self.focus.can_suggest() {
             for LearnableWord { prev, word } in learnable_words(self.input_state.buffer()) {
                 self.style.record_word(self.focus.app_category, &prev, &word);
             }
@@ -1990,7 +2007,7 @@ where
         // Read back from the buffer so phrases and chained words get the right context.
         let accepted_word = self.input_state.current_word().trim().to_string();
         let context = context_of_chunk(self.input_state.buffer());
-        if let Some(prev_words) = context.filter(|_| !accepted_word.is_empty()) {
+        if let Some(prev_words) = context.filter(|_| !accepted_word.is_empty() && self.remembering) {
             self.style
                 .record_accepted(self.focus.app_category, &prev_words, &accepted_word);
             self.last_accepted_meta = Some(AcceptedMeta {
@@ -3734,6 +3751,43 @@ mod tests {
         let (sentences, learned, offered) = write(false, "zumrutkale", " oldu.\n");
         assert_eq!(sentences[0], "zumrutkale oldu.");
         assert_eq!((learned, offered), (true, true));
+    }
+
+    #[test]
+    fn nothing_typed_before_the_user_agrees_is_remembered_then_or_later() {
+        let mut ctrl = make_controller();
+        ctrl.set_remembering(false).unwrap();
+        // Learned, accepted, taken back and turned down; suggestions are there all along.
+        assert_eq!(finished_while_typing(&mut ctrl, "Dün akşam eve geldim. Bugün gid"), [""; 0]);
+        assert!(ctrl.active_suggestion().is_some());
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
+        assert_eq!(ctrl.platform().injections.len(), 1);
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 950 }).unwrap();
+        finished_while_typing(&mut ctrl, " merh");
+        ctrl.handle_action(EditAction::DismissEscape { timestamp_ms: 960 }).unwrap();
+        finished_while_typing(&mut ctrl, " yarın merh");
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 1900 }).unwrap();
+        let kept = |ctrl: &TestController| {
+            let style = ctrl.style();
+            style.recorded_words.len() + style.accepted.len() + style.rejected.len()
+        };
+        assert_eq!(kept(&ctrl), 0);
+
+        // The word and the sentence begun before stay out, also when they end afterwards.
+        ctrl.set_remembering(true).unwrap();
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 1950 }).unwrap();
+        assert_eq!(finished_while_typing(&mut ctrl, "lar geldi bunu gördüm."), [""; 0]);
+        assert_eq!(finished_while_typing(&mut ctrl, " Yarın görüşürüz.\n"), ["Yarın görüşürüz."]);
+        assert!(ctrl.style().rejected.is_empty());
+        let learned: Vec<_> = ctrl.style().recorded_words.iter().map(|w| w.2.as_str()).collect();
+        assert_eq!(learned, ["bunu", "gördüm", "Yarın", "görüşürüz"]);
+        // Agreeing again changes nothing, and it can be switched off again.
+        ctrl.set_remembering(true).unwrap();
+        assert_eq!(finished_while_typing(&mut ctrl, "Tamam olur.\n"), ["Tamam olur."]);
+        ctrl.set_remembering(false).unwrap();
+        let before = kept(&ctrl);
+        assert_eq!(finished_while_typing(&mut ctrl, "Bunu unut.\n"), [""; 0]);
+        assert_eq!(kept(&ctrl), before);
     }
 
     #[test]

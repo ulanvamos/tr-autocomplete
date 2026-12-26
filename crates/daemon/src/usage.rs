@@ -61,6 +61,7 @@ pub struct UsageStore {
     dirty: bool,
     /// The existing file could neither be loaded nor moved aside, so it must not be replaced.
     read_only: bool,
+    on_hold: bool,
     last_save: Instant,
 }
 
@@ -92,7 +93,21 @@ impl UsageStore {
             absorbed: Counters::default(),
             dirty: false,
             read_only,
+            on_hold: false,
             last_save: Instant::now(),
+        }
+    }
+
+    /// Counts nothing until [`Self::resume`].
+    pub fn hold(&mut self) {
+        self.on_hold = true;
+    }
+
+    /// Counts from now on, leaving out what happened in `session` before.
+    pub fn resume(&mut self, session: &mut SessionMetrics) {
+        if std::mem::take(&mut self.on_hold) {
+            *session = SessionMetrics::default();
+            self.absorbed = Counters::default();
         }
     }
 
@@ -105,7 +120,7 @@ impl UsageStore {
             undone: m.undone_count,
             saved: m.keystrokes_saved,
         };
-        if now == self.absorbed {
+        if self.on_hold || now == self.absorbed {
             return;
         }
         let prev = self.absorbed;
@@ -270,6 +285,26 @@ mod tests {
         assert_eq!(fs::read_to_string(kept.path()).unwrap(), "{\"total\": 12");
         store.clear(&mut m).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn nothing_from_before_the_user_agreed_is_counted_or_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("u.json");
+        let mut store = UsageStore::open(&path);
+        let mut m = SessionMetrics::default();
+        store.hold();
+        m.record_accepted("merhaba", "Tier-1", "Genel", 5);
+        store.absorb(&m, 1);
+        store.flush();
+        assert!(!path.exists());
+        store.resume(&mut m);
+        store.absorb(&m, 1);
+        store.flush();
+        assert!(!path.exists());
+        m.record_accepted("selam", "Tier-1", "Genel", 3);
+        store.absorb(&m, 1);
+        assert_eq!((store.summary(1).total_saved, store.summary(1).total_accepted), (3, 1));
     }
 
     #[test]
