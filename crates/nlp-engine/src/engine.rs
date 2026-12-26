@@ -1020,6 +1020,12 @@ impl TurkishNlpEngine {
 
         // Deduplicated candidate map: candidate_lower -> ScoredMidWordCandidate
         let mut pool: HashMap<String, ScoredMidWordCandidate> = HashMap::with_capacity(64);
+        // Probability mass of valid lexicon words skipped solely for `< min_completion_gain`
+        // (e.g. `ankara` on `ankar`, `türkiye` on `türkiy`). Retaining their mass in the Bayes
+        // denominator prevents rarer inflections (`ankara'da`, `türkiye'nin`) from being
+        // artificially inflated to high posterior probabilities.
+        let mut skipped_gain_mass = 0.0f32;
+        let mut skipped_gain_words: Vec<String> = Vec::new();
 
         let exact_meta = if !ends_with_apostrophe {
             self.reader.lookup_lexicon(&lower_prefix)
@@ -1089,21 +1095,6 @@ impl TurkishNlpEngine {
                     continue;
                 }
 
-                let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, word);
-                let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
-                if backspaces == 0 && replacement.chars().count() < required_append_gain {
-                    min_gain_filtered = true;
-                    continue;
-                }
-                if ascii_match {
-                    let wlen = word.chars().count();
-                    if wlen < prefix_char_count + required_append_gain && wlen != prefix_char_count
-                    {
-                        min_gain_filtered = true;
-                        continue;
-                    }
-                }
-
                 let Some(meta) = self.reader.lookup_lexicon(word) else {
                     continue;
                 };
@@ -1119,6 +1110,25 @@ impl TurkishNlpEngine {
                     prev_bi_map,
                     style,
                 );
+
+                let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, word);
+                let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
+                if backspaces == 0 && replacement.chars().count() < required_append_gain {
+                    min_gain_filtered = true;
+                    if !skipped_gain_words.iter().any(|w| w == word) {
+                        skipped_gain_words.push(word.to_owned());
+                        skipped_gain_mass += score;
+                    }
+                    continue;
+                }
+                if ascii_match {
+                    let wlen = word.chars().count();
+                    if wlen < prefix_char_count + required_append_gain && wlen != prefix_char_count
+                    {
+                        min_gain_filtered = true;
+                        continue;
+                    }
+                }
                 if ascii_match {
                     score *= 0.95;
                     source = SuggestionSource::Deasciifier;
@@ -1176,13 +1186,6 @@ impl TurkishNlpEngine {
                 continue;
             }
 
-            let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &word);
-            let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
-            if backspaces == 0 && replacement.chars().count() < required_append_gain {
-                min_gain_filtered = true;
-                continue;
-            }
-
             let (score, source, matched_order) = self.score_lexicon_candidate_kn(
                 &word,
                 meta,
@@ -1195,6 +1198,17 @@ impl TurkishNlpEngine {
                 prev_bi_map,
                 style,
             );
+
+            let cased = preserve_turkish_case_apostrophe_aware(&typed_norm, &word);
+            let (backspaces, replacement) = minimal_diff_slices(typed_raw, &cased);
+            if backspaces == 0 && replacement.chars().count() < required_append_gain {
+                min_gain_filtered = true;
+                if !skipped_gain_words.iter().any(|w| w == &word) {
+                    skipped_gain_words.push(word);
+                    skipped_gain_mass += score;
+                }
+                continue;
+            }
 
             upsert_mid_word(
                 &mut pool,
@@ -1620,8 +1634,12 @@ impl TurkishNlpEngine {
         } else {
             0.0
         };
-        let total_subtree_mass =
-            (pool_mass + effective_exact_mass + effective_tail_mass + oov_mass).max(1e-7);
+        let total_subtree_mass = (pool_mass
+            + effective_exact_mass
+            + skipped_gain_mass
+            + effective_tail_mass
+            + oov_mass)
+            .max(1e-7);
 
         for (_, cand) in &mut items {
             let posterior = (cand.score / total_subtree_mass).clamp(0.0, 1.0);
@@ -3567,6 +3585,45 @@ mod tests {
                 Suggestion::AppendSuffix { suffix, .. } if suffix == "ı"
             )),
             "kitap must still block unsoftened AppendSuffix(\"ı\"): {cands:?}"
+        );
+    }
+
+    #[test]
+    fn skipped_min_gain_stem_retains_bayes_denominator_mass() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut w = ModelBundleWriter::new();
+        for (word, ppm) in [
+            ("ankara", 950),
+            ("ankara'da", 300),
+            ("ankara'ya", 200),
+            ("ankara'nın", 200),
+        ] {
+            w.add_word(VocabEntry {
+                word: word.into(),
+                general_ppm: ppm,
+                chat_ppm: ppm,
+                formal_ppm: ppm,
+                tech_ppm: ppm,
+                flags: 0,
+            })
+            .unwrap();
+        }
+        w.write_to_dir(dir.path()).unwrap();
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+
+        // `ankara` is skipped for `< min_completion_gain` on `ankar`, but retaining its mass in
+        // the Bayes denominator prevents ungrounded `ankara'da` from dominating artificially.
+        let (_, diag) = engine.diagnose_with_style(
+            &InputState::from_text("ankar"),
+            AppCategory::General,
+            true,
+            None,
+            3,
+        );
+        let top_conf = diag.candidates.first().map(|c| c.1).unwrap_or(0.0);
+        assert!(
+            top_conf < 0.34,
+            "ankara'da posterior ({top_conf:.2}) should stay below threshold when high-freq `ankara` mass is retained"
         );
     }
 }
