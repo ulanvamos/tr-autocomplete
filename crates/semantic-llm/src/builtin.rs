@@ -221,15 +221,6 @@ impl BuiltinProvider {
         self.observe_word_internal(context_key, prev_word, word, app, true);
     }
 
-    /// Unwinds a just-recorded word when the user immediately hits Backspace across a space to fix
-    /// a typo.
-    pub fn retract_recent_word(&self, word: &str, app: AppCategory) {
-        if !self.is_memory_enabled() || !self.shared.learning_enabled.load(Ordering::Acquire) {
-            return;
-        }
-        self.shared.memory.retract_recent_word(word, app_tag(app));
-    }
-
     /// Records a dismissed (`Esc`) or undone (`Backspace`) suggestion to damp future repeats.
     pub fn record_rejected(&self, word: &str, app: AppCategory) {
         if !self.is_memory_enabled() || word.trim().is_empty() || is_sensitive_or_pii(word) {

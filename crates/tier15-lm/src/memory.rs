@@ -626,42 +626,6 @@ impl WordMemory {
         self.dirty.store(true, Ordering::Release);
     }
 
-    /// Undoes the most recent single observation of `raw_word` when the user immediately backspaces
-    /// across a word boundary to fix a typo.
-    pub fn retract_recent_word(&self, raw_word: &str, app_tag: u8) {
-        let Some((_, lower)) = sanitize_memory_word(raw_word) else {
-            return;
-        };
-        let Ok(mut guard) = self.state.write() else {
-            return;
-        };
-        let key = (lower.clone(), app_tag);
-        let hash_key = keyed_hash(&guard.salt, app_tag, &lower);
-        if let Some(entry) = guard.staging.get_mut(&key) {
-            if entry.count <= 1 {
-                guard.staging.remove(&key);
-                if let Some(t) = guard.staging_hashes.get_mut(&hash_key) {
-                    if t.count <= 1 {
-                        guard.staging_hashes.remove(&hash_key);
-                    } else {
-                        t.count -= 1;
-                    }
-                }
-            } else {
-                entry.count -= 1;
-                if let Some(t) = guard.staging_hashes.get_mut(&hash_key) {
-                    t.count = t.count.saturating_sub(1);
-                }
-            }
-            self.dirty.store(true, Ordering::Release);
-        } else if let Some(entry) = guard.promoted.get_mut(&key) {
-            if !entry.pinned && entry.count > 1 {
-                entry.count -= 1;
-                self.dirty.store(true, Ordering::Release);
-            }
-        }
-    }
-
     /// Removes a word across all apps from promoted, staging, `prev_words`, hashes, and rejections.
     pub fn forget_word(&self, raw_word: &str) -> bool {
         let lower = tr_to_lowercase(&plain_word_cow(raw_word));

@@ -70,6 +70,16 @@ pub enum ActionOutcome {
     NoSuggestion,
 }
 
+/// A word finished by a space, not learned yet.
+#[derive(Debug)]
+struct FinishedWord {
+    app: AppCategory,
+    accepted: bool,
+    /// Finished by a space the user typed, not by one that came with the next suggestion.
+    typed: bool,
+    learnable: LearnableWord,
+}
+
 /// Metadata retained for the immediately preceding accepted suggestion so Atomic 1-Backspace Undo
 /// can record a rejection in `StyleProfileStore` and pace Electron/Chromium injection properly.
 #[derive(Debug, Clone)]
@@ -356,9 +366,8 @@ where
     active_target_word: Option<String>,
     suggestion_shown_at_ms: Option<u64>,
     last_accepted_meta: Option<AcceptedMeta>,
-    /// Most recent word recorded at a space boundary, retracted if the user immediately hits
-    /// Backspace across that space to fix a typo.
-    last_boundary_word: Option<(AppCategory, String)>,
+    /// The words the last key finished. They are learned with the next key, unless that deletes.
+    finished_words: Vec<FinishedWord>,
     /// Words accepted since the last space. They are learned with the rest of what is between the
     /// two spaces, once that is known to be harmless.
     accepted_words: Vec<String>,
@@ -411,7 +420,7 @@ where
             active_target_word: None,
             suggestion_shown_at_ms: None,
             last_accepted_meta: None,
-            last_boundary_word: None,
+            finished_words: Vec::new(),
             accepted_words: Vec::new(),
             chain_state: None,
             async_suggestion_shown: false,
@@ -658,7 +667,10 @@ where
     }
 
     /// Sets global pause state. Pausing immediately hides the overlay and disarms Tab swallow.
+    ///
+    /// The app also pauses before it ends, so the last word is learned here.
     pub fn set_paused(&mut self, paused: bool) -> Result<(), CoreError> {
+        self.learn_finished_words();
         self.config.paused = paused;
         self.share_reading_allowed();
         if paused {
@@ -817,6 +829,7 @@ where
     /// light engine remembers of this session.
     pub fn reset_style_profile(&mut self) -> Result<(), CoreError> {
         self.accepted_words.clear();
+        self.finished_words.clear();
         self.engine.clear_session_cache();
         if let Some(b) = self.builtin_provider() {
             b.reset_memory();
@@ -831,6 +844,7 @@ where
     /// and Tier-1.5 contextual word memory. The light engine forgets the whole session, because it
     /// also knows which words stood next to this one.
     pub fn forget_word(&mut self, word: &str) -> bool {
+        self.learn_finished_words();
         self.engine.clear_session_cache();
         let from_style = self.style.forget_word(word);
         let from_tier15 = self.builtin_provider().is_some_and(|b| b.forget_word(word));
@@ -895,6 +909,7 @@ where
 
     /// Advances the style profile and Tier-1.5 memory session counters (for the 3-session promotion gate).
     pub fn start_new_session(&mut self) {
+        self.learn_finished_words();
         self.style.start_new_session();
         if let Some(b) = self.builtin_provider() {
             b.start_new_memory_session();
@@ -1027,14 +1042,10 @@ where
         if !matches!(action, EditAction::AcceptTab { .. }) {
             self.close_list();
         }
-        // Only an immediate Backspace or Ctrl+Backspace right after a word boundary may retract that word.
-        let prev_boundary_word =
-            if matches!(action, EditAction::Backspace { .. } | EditAction::CtrlBackspace { .. }) {
-                self.last_boundary_word.take()
-            } else {
-                self.last_boundary_word = None;
-                None
-            };
+        // Only a deletion right after a word was finished can mean that it was wrong.
+        if !matches!(action, EditAction::Backspace { .. } | EditAction::CtrlBackspace { .. }) {
+            self.learn_finished_words();
+        }
         match action {
             EditAction::MoveSelection { .. } => unreachable!("handled above"),
 
@@ -1189,7 +1200,7 @@ where
             }
 
             EditAction::Backspace { timestamp_ms } => {
-                if let Some(blocked) = self.enforce_gates()? {
+                if let Some(blocked) = self.enforce_gates_for_deletion()? {
                     return Ok(blocked);
                 }
 
@@ -1215,6 +1226,7 @@ where
                     self.forget_if_cut_short(typed)?;
 
                     if let Some(meta) = meta {
+                        self.engine.take_back_word(&meta.accepted_word);
                         self.style.record_rejected(
                             meta.app,
                             &meta.prev_words,
@@ -1227,14 +1239,6 @@ where
                     return Ok(ActionOutcome::Undone(edit));
                 }
 
-                // If user immediately backspaced across the space after a freshly recorded word,
-                // retract it from Tier-1.5 memory so typos being corrected aren't learned.
-                if let Some((app, word)) = prev_boundary_word {
-                    if let Some(b) = self.builtin_provider() {
-                        b.retract_recent_word(&word, app);
-                    }
-                }
-
                 self.last_accepted_meta = None;
                 self.input_state.backspace();
                 self.last_typing_ms = Some(timestamp_ms);
@@ -1243,15 +1247,10 @@ where
             }
 
             EditAction::CtrlBackspace { .. } => {
-                if let Some(blocked) = self.enforce_gates()? {
+                if let Some(blocked) = self.enforce_gates_for_deletion()? {
                     return Ok(blocked);
                 }
 
-                if let Some((app, word)) = prev_boundary_word {
-                    if let Some(b) = self.builtin_provider() {
-                        b.retract_recent_word(&word, app);
-                    }
-                }
                 self.last_accepted_meta = None;
                 self.input_state.ctrl_backspace();
                 self.cancel_and_clear_semantic();
@@ -1269,10 +1268,7 @@ where
         // Nothing is learned before a space: only then is it known what the letters belong to.
         if ch.is_whitespace() {
             let typed = self.input_state.whole_text().to_string();
-            let last_word = self.learn_finished(&typed, false);
-            if ch == ' ' {
-                self.last_boundary_word = last_word.map(|w| (self.focus.app_category, w));
-            }
+            self.finish_words(&typed, false);
         }
 
         self.last_accepted_meta = None;
@@ -1300,36 +1296,62 @@ where
         }
     }
 
-    /// Learns the words of the stretch `text` ends with, if all of it is harmless, and returns the
-    /// last one. With `only_accepted`, words the user did not accept as a suggestion are left out.
-    fn learn_finished(&mut self, text: &str, only_accepted: bool) -> Option<String> {
+    /// Puts the words of the stretch `text` ends with aside to be learned, if all of it is
+    /// harmless. With `only_accepted`, words the user did not accept as a suggestion are left out.
+    fn finish_words(&mut self, text: &str, only_accepted: bool) {
         let accepted = std::mem::take(&mut self.accepted_words);
         if !self.focus.can_suggest()
             || self.config.paused
             || self.config.is_process_disabled(&self.focus.process_name)
         {
-            return None;
+            return;
         }
         let app = self.focus.app_category;
-        let mut last = None;
-        for LearnableWord { prev, word } in learnable_words(text) {
+        self.finished_words.extend(learnable_words(text).into_iter().map(|learnable| {
+            let accepted = accepted.contains(&learnable.word);
+            FinishedWord { app, accepted, typed: !only_accepted, learnable }
+        }));
+    }
+
+    /// Learns the words put aside; nothing can take them back any more.
+    fn learn_finished_words(&mut self) {
+        for FinishedWord { app, accepted, typed, learnable } in
+            std::mem::take(&mut self.finished_words)
+        {
+            let LearnableWord { prev, word } = learnable;
             let before = prev.last().map(String::as_str);
-            let was_accepted = accepted.contains(&word);
-            if was_accepted {
+            if accepted {
                 self.style.record_accepted(app, &prev, &word);
                 if let Some(b) = self.builtin_provider() {
                     b.record_accepted("", before, &word, app);
                 }
             }
-            if !only_accepted {
+            if typed {
                 self.style.record_word(app, &prev, &word);
                 if let Some(b) = self.builtin_provider() {
                     b.record_word("", before, &word, app);
                 }
             }
-            last = Some(word);
         }
-        last
+    }
+
+    /// [`Self::enforce_gates`] for a key that deletes. If it does so in the field where words were
+    /// finished a moment ago, those are not learned: they were wrong or go on.
+    fn enforce_gates_for_deletion(&mut self) -> Result<Option<ActionOutcome>, CoreError> {
+        let window = self.focus.hwnd;
+        let blocked = self.enforce_gates()?;
+        if blocked.is_some() || self.focus.hwnd != window {
+            self.learn_finished_words();
+            return Ok(blocked);
+        }
+        let taken_back = std::mem::take(&mut self.finished_words);
+        if let Some(last) = taken_back.last() {
+            self.engine.take_back_word(&last.learnable.word);
+        }
+        // An accepted word is accepted still, if only the space behind it goes.
+        self.accepted_words
+            .extend(taken_back.into_iter().filter(|w| w.accepted).map(|w| w.learnable.word));
+        Ok(None)
     }
 
     #[inline]
@@ -2115,7 +2137,7 @@ where
             .map(|(at, _)| at)
             .collect();
         for at in finished.into_iter().rev() {
-            self.learn_finished(&typed[..at], true);
+            self.finish_words(&typed[..at], true);
         }
         let context = learnable_context(&self.input_state);
         if let Some(prev_words) = context.filter(|_| !accepted_word.is_empty()) {
@@ -2836,11 +2858,13 @@ mod tests {
         ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 500 })
             .unwrap();
         assert_eq!(ctrl.input_state().buffer(), "teşekkür ler");
-        // The chained word brought the space that finishes the first one.
-        assert_eq!(ctrl.style().accepted, [(AppCategory::General, vec![], "teşekkür".to_string())]);
         ctrl.handle_action(EditAction::Backspace { timestamp_ms: 600 })
             .unwrap();
         assert_eq!(ctrl.input_state().buffer(), "teşekkür");
+        // The space went as well; the first word is finished by the next one, still as accepted.
+        assert!(ctrl.style().accepted.is_empty());
+        type_text(&mut ctrl, " a", 700);
+        assert_eq!(ctrl.style().accepted, [(AppCategory::General, vec![], "teşekkür".to_string())]);
     }
 
     #[test]
@@ -2869,6 +2893,8 @@ mod tests {
             found.extend(ctrl.finished_sentence(&action).map(|(_, s)| s));
             ctrl.handle_action(action).unwrap();
         }
+        // The next key would do this.
+        ctrl.learn_finished_words();
         found
     }
 
@@ -3047,7 +3073,7 @@ mod tests {
 
         ctrl.handle_action(EditAction::CtrlBackspace { timestamp_ms: 410 }).unwrap();
         take_the_second_row(&mut ctrl);
-        type_text(&mut ctrl, " ", 500);
+        type_text(&mut ctrl, " a", 500);
         assert_eq!(ctrl.style().accepted[0].2, "gidelim");
     }
 
@@ -3792,7 +3818,7 @@ mod tests {
     }
 
     #[test]
-    fn tier15_memory_respects_privacy_gates_retraction_forget_and_reset() {
+    fn tier15_memory_respects_privacy_gates_forget_and_reset() {
         let builtin = tiny_model();
         let mut ctrl = make_controller().with_builtin_model(Arc::clone(&builtin));
 
@@ -3807,6 +3833,7 @@ mod tests {
                 timestamp_ms: t + 20,
             })
             .unwrap();
+            c.learn_finished_words();
         };
 
         // 1. Password field: nothing learned
@@ -3839,35 +3866,13 @@ mod tests {
             .unwrap();
         ctrl.platform_mut().focus.hwnd = 0x2000;
 
-        // 5. Immediate Backspace across space retracts typo from Tier-1.5 memory
-        type_word(&mut ctrl, "YanlisYzm", 500);
-        assert_eq!(builtin.memory_snapshot().session_count, 1);
-        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 530 }).unwrap();
-        assert_eq!(
-            builtin.memory_snapshot().session_count,
-            0,
-            "immediately backspaced word must be retracted"
-        );
-        // Clear the retracted word before typing the next word.
-        ctrl.handle_action(EditAction::CtrlBackspace { timestamp_ms: 550 }).unwrap();
-
-        // 5b. Immediate Ctrl+Backspace across space also retracts typo from Tier-1.5 memory
-        type_word(&mut ctrl, "BaskaHata", 560);
-        assert_eq!(builtin.memory_snapshot().session_count, 1);
-        ctrl.handle_action(EditAction::CtrlBackspace { timestamp_ms: 585 }).unwrap();
-        assert_eq!(
-            builtin.memory_snapshot().session_count,
-            0,
-            "immediately Ctrl+Backspaced word must be retracted"
-        );
-
-        // 6. Normal word enters memory; forget_word clears it
+        // 5. Normal word enters memory; forget_word clears it
         type_word(&mut ctrl, "PoyrazAPI", 600);
         assert_eq!(builtin.memory_snapshot().session_count, 1);
         assert!(ctrl.forget_word("PoyrazAPI"));
         assert_eq!(builtin.memory_snapshot().session_count, 0);
 
-        // 7. reset_style_profile clears Tier-1.5 memory as well
+        // 6. reset_style_profile clears Tier-1.5 memory as well
         builtin.pin_word("VadiDB", AppCategory::Tech).unwrap();
         assert_eq!(builtin.memory_snapshot().promoted_count, 1);
         ctrl.reset_style_profile().unwrap();
@@ -3897,8 +3902,14 @@ mod tests {
         (ctrl, model)
     }
 
-    /// Sends the keys of `text`, the way the keyboard hook splits them.
+    /// Types `text` and goes on with something else, so that its last word is learned as well.
     fn press(ctrl: &mut LearningController, text: &str) {
+        press_keys(ctrl, text);
+        ctrl.learn_finished_words();
+    }
+
+    /// Sends the keys of `text`, the way the keyboard hook splits them.
+    fn press_keys(ctrl: &mut LearningController, text: &str) {
         for ch in text.chars() {
             let action = if ch.is_alphanumeric() || core_types::is_apostrophe(ch) {
                 EditAction::InsertText { text: ch.into(), timestamp_ms: 10 }
@@ -4138,5 +4149,96 @@ mod tests {
             ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
             assert_eq!(ctrl.chain_state.as_ref().unwrap().finished_text(), finished);
         }
+    }
+
+    /// Like [`press_keys`], with signs for the other keys: `⌫`, `⌦` for Ctrl+Backspace, `⇥` to accept,
+    /// `☝` for a click and `⇄` for another window.
+    fn play(ctrl: &mut LearningController, keys: &str) {
+        for key in keys.chars() {
+            let action = match key {
+                '⌫' => EditAction::Backspace { timestamp_ms: 900 },
+                '⌦' => EditAction::CtrlBackspace { timestamp_ms: 900 },
+                '⇥' => EditAction::AcceptTab { timestamp_ms: 900 },
+                '☝' => EditAction::NavigationOrMouseDesync { timestamp_ms: 900 },
+                '⇄' => {
+                    ctrl.platform_mut().focus.hwnd += 1;
+                    let hwnd = ctrl.platform().focus.hwnd;
+                    EditAction::FocusChanged { hwnd, timestamp_ms: 900 }
+                }
+                _ => {
+                    press_keys(ctrl, key.encode_utf8(&mut [0; 4]));
+                    continue;
+                }
+            };
+            ctrl.handle_action(action).unwrap();
+        }
+    }
+
+    /// Which words both stores hold in any form after `keys` was played in three sessions.
+    fn left_after(keys: &str, words: &[&str]) -> Vec<String> {
+        let (mut ctrl, model) = learning_controller();
+        for _ in 0..3 {
+            play(&mut ctrl, keys);
+            play(&mut ctrl, "⇄");
+            ctrl.start_new_session();
+        }
+        let memory = model.memory_snapshot();
+        let mut left = Vec::new();
+        for word in words {
+            let app = AppCategory::General;
+            if ctrl.style().is_persisted_word(app, word) || ctrl.style().is_staged_word(app, word) {
+                left.push(format!("stil:{word}"));
+            }
+            if memory.promoted.iter().chain(&memory.session).any(|w| w.lower == *word) {
+                left.push(format!("hafıza:{word}"));
+            }
+        }
+        left
+    }
+
+    #[test]
+    fn what_is_taken_back_at_once_is_not_learned() {
+        let cases = [
+            ("merh⇥⌫⌦", "merhaba"),
+            ("teş⇥⇥⌫⌫", "ler"),
+            ("hatlı ⌫⌦", "hatlı"),
+            ("hatlı. ⌫⌫⌦", "hatlı"),
+            ("(hatlı) ⌫⌦⌦⌦", "hatlı"),
+            ("hatlı ⌦", "hatlı"),
+            ("yine/hatlı ⌫⌦", "hatlı"),
+            ("ayseyilmaz ⌫@gmail.com ", "ayseyilmaz"),
+            ("dün ayseyilmaz ⌫@gmail.com ", "ayseyilmaz"),
+        ];
+        let kept: Vec<_> = cases
+            .iter()
+            .map(|(keys, word)| (keys, left_after(keys, &[word])))
+            .filter(|(_, left)| !left.is_empty())
+            .collect();
+        assert!(kept.is_empty(), "{kept:#?}");
+    }
+
+    #[test]
+    fn only_a_deletion_right_after_the_word_takes_it_back() {
+        // After a click, in another window, or once writing has gone on, it deletes something else.
+        for keys in ["zorbukale ☝⌫", "zorbukale ⇄⌫", "zorbukale v⌫", "zorbukale \n", "zorbukale ⌫ "] {
+            let left = left_after(keys, &["zorbukale"]);
+            assert_eq!(left, ["stil:zorbukale", "hafıza:zorbukale"], "{keys}");
+        }
+        // Written once, then twice deleted at once: one session, not three.
+        let (mut ctrl, model) = learning_controller();
+        for keys in ["zorbukale ⇄", "zorbukale ⌫⌦⇄", "zorbukale ⌫⌦⇄"] {
+            play(&mut ctrl, keys);
+            ctrl.start_new_session();
+        }
+        assert!(!ctrl.style().is_persisted_word(AppCategory::General, "zorbukale"));
+        let seen = model.memory_snapshot();
+        assert_eq!((seen.promoted_count, seen.session[0].sessions_seen), (0, 1));
+
+        // Pausing, as at the end of the app, loses nothing.
+        let (mut ctrl, model) = learning_controller();
+        play(&mut ctrl, "zorbukale ");
+        ctrl.set_paused(true).unwrap();
+        assert!(ctrl.style().is_staged_word(AppCategory::General, "zorbukale"));
+        assert_eq!(model.memory_snapshot().session_count, 1);
     }
 }

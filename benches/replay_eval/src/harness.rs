@@ -46,6 +46,10 @@ impl<E: SuggestionEngine> SuggestionEngine for EngineRef<'_, E> {
     fn clear_session_cache(&self) {
         self.0.clear_session_cache();
     }
+
+    fn take_back_word(&self, word: &str) {
+        self.0.take_back_word(word);
+    }
 }
 
 /// Lightweight mutable reference adapter allowing a `StyleProfileStore` to be passed into

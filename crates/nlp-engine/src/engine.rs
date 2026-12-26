@@ -164,6 +164,8 @@ fn finished_words_lower(finished: &str) -> Vec<String> {
 struct SessionRecencyCache {
     step: u64,
     last_observed_tail: (String, String),
+    /// The word in front of the two in `last_observed_tail`.
+    before_observed_tail: String,
     /// Hash of the text observed last, which changes only with a space, not with every letter. The
     /// text itself is not kept, it may hold what the filter leaves out.
     last_finished: u64,
@@ -216,6 +218,8 @@ impl SessionRecencyCache {
         self.last_observed_tail.0.push_str(prev2_str);
         self.last_observed_tail.1.clear();
         self.last_observed_tail.1.push_str(last);
+        self.before_observed_tail.clear();
+        self.before_observed_tail.push_str(prev3_str);
         self.step = self.step.saturating_add(1);
         let cur_step = self.step;
 
@@ -320,6 +324,45 @@ impl SessionRecencyCache {
         }
     }
 
+    /// Takes back the last observation if it was of `word`, and stands where it stood before it.
+    fn take_back(&mut self, word: &str) {
+        fn one_less(map: &mut HashMap<String, (u64, u32)>, word: &str) -> u32 {
+            let Some((_, count)) = map.get_mut(word) else {
+                return 0;
+            };
+            *count -= 1;
+            let left = *count;
+            if left == 0 {
+                map.remove(word);
+            }
+            left
+        }
+        if word.is_empty() || self.last_observed_tail.1 != word {
+            return;
+        }
+        let (prev2, _) = std::mem::take(&mut self.last_observed_tail);
+        let prev3 = std::mem::take(&mut self.before_observed_tail);
+        let left = one_less(&mut self.recent_unigrams, word);
+        if left < SESSION_PATTERN_MIN_COUNT {
+            self.repeated_unigrams.remove(word);
+        } else {
+            self.repeated_unigrams.insert(word.to_owned(), left);
+        }
+        if let Some(after) = self.recent_bigrams.get_mut(&prev2) {
+            let known = after.len();
+            one_less(after, word);
+            self.bigram_count -= known - after.len();
+        }
+        let pair = (prev3, prev2);
+        if let Some(after) = self.recent_trigrams.get_mut(&pair) {
+            let known = after.len();
+            one_less(after, word);
+            self.trigram_count -= known - after.len();
+        }
+        self.last_observed_tail = pair;
+        self.last_finished = 0;
+    }
+
     #[inline]
     fn unigram_boost(&self, word: &str) -> f32 {
         if self.recent_unigrams.is_empty() || word.len() < 3 || word.chars().count() < 3 {
@@ -408,6 +451,7 @@ impl SessionRecencyCache {
         self.recent_trigrams.clear();
         self.trigram_count = 0;
         self.last_observed_tail = (String::new(), String::new());
+        self.before_observed_tail.clear();
         self.last_finished = 0;
         self.recent_unigrams.clear();
         self.repeated_unigrams.clear();
@@ -2261,6 +2305,12 @@ impl SuggestionEngine for TurkishNlpEngine {
         }
     }
 
+    fn take_back_word(&self, word: &str) {
+        if let Ok(mut guard) = self.session_cache.lock() {
+            guard.take_back(&tr_to_lowercase(word));
+        }
+    }
+
     fn suggest(
         &self,
         state: &InputState,
@@ -3153,6 +3203,35 @@ mod tests {
             " kirazli77 ",
         ] {
             assert!(!seen(text).contains(&"kirazli77".to_string()), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_word_taken_back_leaves_no_trace_in_the_session() {
+        let observe = |cache: &mut SessionRecencyCache, text: &str| cache.observe_finished(text);
+        let state = |c: &SessionRecencyCache| {
+            let sorted = |m: &HashMap<String, (u64, u32)>| -> BTreeMap<String, u32> {
+                m.iter().map(|(w, (_, n))| (w.clone(), *n)).collect()
+            };
+            let pairs: BTreeMap<_, _> =
+                c.recent_bigrams.iter().filter(|(_, m)| !m.is_empty()).map(|(k, m)| (k.clone(), sorted(m))).collect();
+            let triples: BTreeMap<_, _> =
+                c.recent_trigrams.iter().filter(|(_, m)| !m.is_empty()).map(|(k, m)| (k.clone(), sorted(m))).collect();
+            (sorted(&c.recent_unigrams), c.repeated_unigrams.clone(), pairs, triples, c.bigram_count, c.trigram_count)
+        };
+        let mut cache = SessionRecencyCache::default();
+        for text in ["dün ", "dün hatli ", "dün hatli kale ", "bu ", "bu dün ", "bu dün hatli "] {
+            observe(&mut cache, text);
+        }
+        let before = state(&cache);
+        for word in ["kale", "yeni"] {
+            observe(&mut cache, &format!("bu dün hatli {word} "));
+            cache.take_back("baska");
+            cache.take_back(word);
+            assert_eq!(state(&cache), before, "{word}");
+            // The word in front of it is still there and does not count again.
+            observe(&mut cache, "bu dün hatli ");
+            assert_eq!(state(&cache), before, "{word}");
         }
     }
 
