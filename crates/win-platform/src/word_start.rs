@@ -114,7 +114,12 @@ impl AfterClick {
             if more_keys {
                 continue;
             }
-            match place_of(&text) {
+            let place = place_of(&text);
+            // Whatever is offered now appears only after the answer.
+            if let EditAction::InsertText { timestamp_ms, .. } = &mut actions[at] {
+                *timestamp_ms = now();
+            }
+            match place {
                 // A browser may take long for its first answer only.
                 Some(Place::NotYetTyped) | None => self.not_yet(),
                 Some(Place::InsideWord) => {
@@ -131,7 +136,7 @@ impl AfterClick {
                     // click. The next letter tells.
                     self.resumed = true;
                     self.asked = 0;
-                    let timestamp_ms = now();
+                    let timestamp_ms = actions[at].timestamp_ms();
                     let behind_text = place == Place::WordStart;
                     actions[at] = EditAction::InsertText { text, timestamp_ms };
                     actions.insert(at, EditAction::CaretAtWordStart { behind_text, timestamp_ms });
@@ -292,6 +297,12 @@ mod tests {
         let mut actions = VecDeque::from([letter("e")]);
         word.resume(&mut actions, 0, false, |_| Some(Place::WordStart), || 250);
         assert_eq!(actions.iter().map(EditAction::timestamp_ms).collect::<Vec<_>>(), [250, 250]);
+        // The letter that confirms the word can bring another suggestion.
+        for (answer, now) in [(None, 400), (Some(Place::WordStart), 600)] {
+            let mut actions = VecDeque::from([letter("r")]);
+            word.resume(&mut actions, 0, false, |_| answer, || now);
+            assert_eq!(actions.iter().map(EditAction::timestamp_ms).collect::<Vec<_>>(), [now]);
+        }
     }
 
     #[test]
