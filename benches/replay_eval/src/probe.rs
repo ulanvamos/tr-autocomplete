@@ -419,3 +419,235 @@ pub fn run_probe(engine: &TurkishNlpEngine, backend: Option<&Arc<SemanticBackend
     println!("  Duzeltilen bozuk ASCII ({}): {}", restored.len(), restored.join(", "));
     println!("  Bozulan gecerli kelime ({}): {}", corrupted.len(), corrupted.join(", "));
 }
+
+/// Measures the exact 1st-pass vs 2nd-pass effect of typing the same sentence twice in one session:
+/// first diagnoses `"günaydın demokr"` directly, then replays every sentence in `scenarios` twice
+/// back-to-back on the same engine and counts lost vs gained suggestions & acceptances.
+pub fn run_repeat_pass(
+    engine: &TurkishNlpEngine,
+    scenarios: &[crate::scenarios::ReplayScenario],
+    options: &crate::harness::ReplayOptions,
+) {
+    use std::collections::HashMap;
+    use crate::harness::{run_scenario_with_hooks, EngineHooks};
+    use crate::scenarios::ReplayScenario;
+
+    println!("\n======================================================================");
+    println!("TEKRAR YAZIM TANI: 'günaydın demokr' 1. kez vs 2. kez (bos profil)");
+    println!("======================================================================");
+    engine.clear_session_cache();
+    let st_q = InputState::from_text("günaydın demokr");
+    let (s1, d1) = engine.diagnose_with_style(&st_q, AppCategory::General, true, None, 3);
+    println!(
+        "  1. kez: {} | sebep={} | oov_mass={:.3} | adaylar={:?}",
+        s1.first()
+            .map(|s| format!("{} ({:.2})", full_word_from_suggestion("demokr", s), s.confidence()))
+            .unwrap_or_else(|| "NONE".into()),
+        fmt_t1_reason(&d1),
+        d1.oov_mass,
+        d1.candidates.iter().take(3).collect::<Vec<_>>()
+    );
+    // Simulate typing "günaydın demokratik " once into session cache
+    let _ = engine.suggest_with_style(
+        &InputState::from_text("günaydın demokratik "),
+        AppCategory::General,
+        true,
+        None,
+    );
+    let (s2, d2) = engine.diagnose_with_style(&st_q, AppCategory::General, true, None, 3);
+    println!(
+        "  2. kez: {} | sebep={} | oov_mass={:.3} | adaylar={:?}",
+        s2.first()
+            .map(|s| format!("{} ({:.2})", full_word_from_suggestion("demokr", s), s.confidence()))
+            .unwrap_or_else(|| "NONE".into()),
+        fmt_t1_reason(&d2),
+        d2.oov_mass,
+        d2.candidates.iter().take(3).collect::<Vec<_>>()
+    );
+
+    // Measure 2-pass across all sentences in `scenarios`
+    engine.clear_session_cache();
+    let mut p1_shown = 0usize;
+    let mut p1_acc = 0usize;
+    let mut p1_opp = 0usize;
+    let mut p1_base_ks = 0usize;
+    let mut p1_act_ks = 0usize;
+    let mut p2_shown = 0usize;
+    let mut p2_acc = 0usize;
+    let mut p2_opp = 0usize;
+    let mut p2_base_ks = 0usize;
+    let mut p2_act_ks = 0usize;
+
+    let mut lost_shown = 0usize;
+    let mut gained_shown = 0usize;
+    let mut lost_accepted_word = 0usize;
+    let mut gained_accepted_word = 0usize;
+    let mut same_key_compared = 0usize;
+    let mut lost_examples: Vec<String> = Vec::new();
+
+    let hooks = EngineHooks {
+        suggest: Some(|eng: &EngineRef<'_, TurkishNlpEngine>, st, app, d, style, lim| {
+            eng.0.suggest_candidates_with_style(st, app, d, Some(style), lim)
+        }),
+        next_words: Some(|eng: &EngineRef<'_, TurkishNlpEngine>, st, app, style, lim| {
+            eng.0.predict_next_word_top_k(st, app, Some(style), lim)
+        }),
+        word_ends: Some(|eng: &EngineRef<'_, TurkishNlpEngine>, st, app, d, style, lim| {
+            eng.0.word_ends_top_k(st, app, d, Some(style), lim)
+        }),
+        diagnose: None,
+    };
+
+    // Per-sentence keystroke comparison (Tier-1 decision path directly, isolating SessionRecencyCache!)
+    for sc in scenarios {
+        for case in &sc.cases {
+            engine.clear_session_cache();
+            let words: Vec<&str> = case.typed_input.split_whitespace().collect();
+            let mut pass_key_shown: [HashMap<(usize, usize), Option<String>>; 2] =
+                [HashMap::new(), HashMap::new()];
+            let mut pass_word_acc: [HashMap<usize, bool>; 2] = [HashMap::new(), HashMap::new()];
+
+            for pass in 0..2 {
+                let mut buf = String::new();
+                for (wi, &w) in words.iter().enumerate() {
+                    let target_low = tr_to_lowercase(w);
+                    let chars: Vec<char> = w.chars().collect();
+                    let mut accepted_this_word = false;
+                    for (ci, &ch) in chars.iter().enumerate() {
+                        buf.push(ch);
+                        let st = InputState::from_text(&buf);
+                        let sug = engine.suggest_with_style(&st, sc.app_category, sc.deasciify_enabled, None);
+                        let disp = sug.as_ref().map(|s| full_word_from_suggestion(&w[..w.char_indices().nth(ci + 1).map(|(b, _)| b).unwrap_or(w.len())], s));
+                        let is_hit = disp.as_deref().is_some_and(|d| tr_to_lowercase(d) == target_low)
+                            && (ci + 1 < chars.len());
+                        if is_hit {
+                            accepted_this_word = true;
+                        }
+                        pass_key_shown[pass].insert((wi, ci), disp);
+                    }
+                    pass_word_acc[pass].insert(wi, accepted_this_word);
+                    buf.push(' ');
+                    // Trigger session cache observation at word boundary (just like real typing!)
+                    let _ = engine.suggest_with_style(
+                        &InputState::from_text(&buf),
+                        sc.app_category,
+                        sc.deasciify_enabled,
+                        None,
+                    );
+                }
+            }
+
+            for (wi, &w) in words.iter().enumerate() {
+                let a1 = *pass_word_acc[0].get(&wi).unwrap_or(&false);
+                let a2 = *pass_word_acc[1].get(&wi).unwrap_or(&false);
+                if a1 && !a2 {
+                    lost_accepted_word += 1;
+                } else if !a1 && a2 {
+                    gained_accepted_word += 1;
+                }
+                let chars: Vec<char> = w.chars().collect();
+                for ci in 0..chars.len() {
+                    same_key_compared += 1;
+                    let s1 = pass_key_shown[0].get(&(wi, ci)).and_then(|o| o.as_ref());
+                    let s2 = pass_key_shown[1].get(&(wi, ci)).and_then(|o| o.as_ref());
+                    match (s1, s2) {
+                        (Some(w1), None) => {
+                            lost_shown += 1;
+                            if lost_examples.len() < 8 && wi > 0 {
+                                let pref: String = chars[..=ci].iter().collect();
+                                lost_examples.push(format!(
+                                    "'{} {}' (hedef={}) -> 1.kez={}, 2.kez=NONE",
+                                    words[wi - 1],
+                                    pref,
+                                    w,
+                                    w1
+                                ));
+                            }
+                        }
+                        (None, Some(_)) => {
+                            gained_shown += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Also measure full end-to-end replay Pass 1 vs Pass 2 (with real DaemonController + style + optional 30M)
+        engine.clear_session_cache();
+        let mut style = LocalStyleProfile::in_memory().expect("style");
+        let single_pass = ReplayScenario {
+            id: sc.id,
+            name: sc.name,
+            app_category: sc.app_category,
+            process_name: sc.process_name,
+            deasciify_enabled: sc.deasciify_enabled,
+            cases: sc.cases.clone(),
+        };
+        let (m1, _) = run_scenario_with_hooks(
+            &single_pass,
+            engine,
+            &mut style,
+            3.0,
+            EngineHooks {
+                suggest: hooks.suggest,
+                next_words: hooks.next_words,
+                word_ends: hooks.word_ends,
+                diagnose: None,
+            },
+            options,
+        )
+        .expect("pass 1");
+        let (m2, _) = run_scenario_with_hooks(
+            &single_pass,
+            engine,
+            &mut style,
+            3.0,
+            EngineHooks {
+                suggest: hooks.suggest,
+                next_words: hooks.next_words,
+                word_ends: hooks.word_ends,
+                diagnose: None,
+            },
+            options,
+        )
+        .expect("pass 2");
+        p1_shown += m1.suggestions_shown;
+        p1_acc += m1.suggestions_accepted;
+        p1_opp += m1.keystroke_opportunities;
+        p1_base_ks += m1.baseline_keystrokes;
+        p1_act_ks += m1.actual_keystrokes;
+        p2_shown += m2.suggestions_shown;
+        p2_acc += m2.suggestions_accepted;
+        p2_opp += m2.keystroke_opportunities;
+        p2_base_ks += m2.baseline_keystrokes;
+        p2_act_ks += m2.actual_keystrokes;
+    }
+
+    let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { a as f64 / b as f64 * 100.0 };
+    println!("\n=== IKI GECISLI OLCUM (SessionRecencyCache, her cumle 2 kez arka arkaya) ===");
+    println!(
+        "  Karsilastirilan tus={same_key_compared} | 2. geciste KAYBOLAN oneri={lost_shown} ({:.2}%) | KAZANILAN oneri={gained_shown} ({:.2}%)",
+        pct(lost_shown, same_key_compared),
+        pct(gained_shown, same_key_compared),
+    );
+    println!(
+        "  Kelime bazinda: 1. geciste dogru tamamlanip 2. geciste KAYBOLAN={lost_accepted_word} | KAZANILAN={gained_accepted_word}"
+    );
+    for ex in &lost_examples {
+        println!("    Ornek kayip: {ex}");
+    }
+    println!("\n=== TAM REPLAY 1. GECIS vs 2. GECIS (DaemonController) ===");
+    let ksr1 = pct(p1_base_ks.saturating_sub(p1_act_ks), p1_base_ks);
+    let ksr2 = pct(p2_base_ks.saturating_sub(p2_act_ks), p2_base_ks);
+    println!(
+        "  1. gecis: KSR={ksr1:.2}%, Acc={:.2}% ({p1_acc}/{p1_shown}), Show={:.2}% ({p1_shown}/{p1_opp})",
+        pct(p1_acc, p1_shown),
+        pct(p1_shown, p1_opp),
+    );
+    println!(
+        "  2. gecis: KSR={ksr2:.2}%, Acc={:.2}% ({p2_acc}/{p2_shown}), Show={:.2}% ({p2_shown}/{p2_opp})",
+        pct(p2_acc, p2_shown),
+        pct(p2_shown, p2_opp),
+    );
+}

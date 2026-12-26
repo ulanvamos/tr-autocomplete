@@ -153,6 +153,10 @@ struct CliArgs {
     /// Run the 66-word diagnostic probe (standalone + in-sentence, Tier-1 / Tier-1+30M / 30M) and exit.
     #[arg(long, default_value_t = false)]
     probe: bool,
+
+    /// Type every `--heldout` sentence twice on the same engine to measure 2nd-pass lost/gained suggestions.
+    #[arg(long, default_value_t = false)]
+    repeat_pass: bool,
 }
 
 /// Reads `name=value` pairs into [`SemanticRules`], for trying out other limits.
@@ -293,6 +297,26 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
 
     if args.probe {
         probe::run_probe(&engine, options.llm.as_ref());
+        return Ok(true);
+    }
+
+    if args.repeat_pass {
+        let heldout_dir = args
+            .heldout
+            .as_ref()
+            .ok_or_else(|| "--repeat-pass requires --heldout <dir>".to_string())?;
+        let split = match args.dev_split.as_str() {
+            "all" => DevSplit::All,
+            "first" => DevSplit::First,
+            "second" => DevSplit::Second,
+            other => {
+                return Err(format!(
+                    "Unknown --dev-split '{other}' (expected all|first|second)"
+                ))
+            }
+        };
+        let scenarios = load_heldout_scenarios_split(heldout_dir, args.heldout_limit, split)?;
+        probe::run_repeat_pass(&engine, &scenarios, &options);
         return Ok(true);
     }
 
