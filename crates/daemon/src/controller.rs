@@ -4376,6 +4376,22 @@ mod tests {
     }
 
     #[test]
+    fn a_password_named_before_a_click_or_in_another_window_is_not_learned() {
+        let secret = ["zorbukale"];
+        // Behind its name, behind a click after it, in the next window, and back in the first one.
+        for keys in ["şifrem zorbukale77 ", "şifrem: ☝ zorbukale ", "şifrem: ⇄zorbukale "] {
+            assert_eq!(left_after(keys, &secret), [""; 0], "{keys}");
+        }
+        // The application says that a word starts behind text nobody has read.
+        let (mut ctrl, model) = learning_controller();
+        for behind_text in [true, false] {
+            ctrl.handle_action(EditAction::CaretAtWordStart { behind_text, timestamp_ms: 10 }).unwrap();
+            play(&mut ctrl, "zorbukale oldu ☝");
+            assert_eq!(stored(&ctrl, &model).contains("zorbukale"), !behind_text);
+        }
+    }
+
+    #[test]
     fn a_part_with_a_mark_is_not_finished_by_accepting_a_word_in_it() {
         for (typed, finished) in [("dün teş", "dün teşekkür "), ("dün kiraz.teş", "dün ")] {
             let mut ctrl = make_controller();

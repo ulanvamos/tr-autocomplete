@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use core_types::{AppCategory, CoreError, InputState, SemanticFuture, SemanticProvider, Suggestion};
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use style_profile::is_sensitive_or_pii;
+use style_profile::{is_sensitive_chunk, is_sensitive_or_pii};
 use tier15_lm::{
     EmbeddedRagStore, MemoryConfig, NextWords, Tier15Model, WordMemory, WordMemorySnapshot,
 };
@@ -231,7 +231,7 @@ impl BuiltinProvider {
 
     /// Records a dismissed (`Esc`) or undone (`Backspace`) suggestion to damp future repeats.
     pub fn record_rejected(&self, word: &str, app: AppCategory) {
-        if !self.is_memory_enabled() || word.trim().is_empty() || is_sensitive_or_pii(word) {
+        if !self.is_memory_enabled() || word.trim().is_empty() || is_secret(word) {
             return;
         }
         self.shared.memory.record_rejected(word, app_tag(app));
@@ -240,7 +240,7 @@ impl BuiltinProvider {
     /// Explicitly adds and pins a word from the Dashboard UI.
     pub fn pin_word(&self, word: &str, app: AppCategory) -> Result<String, String> {
         let trimmed = word.trim();
-        if trimmed.is_empty() || is_sensitive_or_pii(trimmed) {
+        if trimmed.is_empty() || is_secret(trimmed) {
             return Err("Bu kelime hassas bilgi içerdiği için kaydedilemez.".to_string());
         }
         self.shared.memory.pin_word(trimmed, app_tag(app))
@@ -263,10 +263,10 @@ impl BuiltinProvider {
             return;
         }
         let trimmed = word.trim();
-        if trimmed.is_empty() || is_sensitive_or_pii(trimmed) {
+        if trimmed.is_empty() || is_secret(trimmed) {
             return;
         }
-        let clean_prev = prev_word.filter(|p| !p.trim().is_empty() && !is_sensitive_or_pii(p));
+        let clean_prev = prev_word.filter(|p| !p.trim().is_empty() && !is_secret(p));
         let _ = self
             .shared
             .memory
@@ -416,6 +416,11 @@ impl SemanticProvider for BuiltinProvider {
     }
 }
 
+/// What the word memory never keeps, however a word gets there.
+fn is_secret(word: &str) -> bool {
+    is_sensitive_or_pii(word) || is_sensitive_chunk(word)
+}
+
 impl Shared {
     fn is_newest(&self, id: u64) -> bool {
         id == self.requested.load(Ordering::Acquire)
@@ -527,6 +532,19 @@ mod tests {
     fn provider(test: &str) -> Option<BuiltinProvider> {
         let path = test_support::real_model(env!("CARGO_MANIFEST_DIR"), test)?;
         Some(BuiltinProvider::open(&path, BUILTIN_RULES).expect("the model loads"))
+    }
+
+    #[test]
+    fn a_word_the_filter_stops_in_a_text_is_not_added_by_hand_either() {
+        let p = BuiltinProvider::open(&test_support::tiny_model(), BUILTIN_RULES).unwrap();
+        for secret in ["şifre2026", "parolaKiraz", "kod:4821'i", "12345678901"] {
+            assert!(p.pin_word(secret, AppCategory::General).is_err(), "{secret}");
+            p.record_word("", None, secret, AppCategory::General);
+            p.record_word("", Some(secret), "geldi", AppCategory::General);
+            let kept = format!("{:?}", p.memory_snapshot());
+            assert!(!kept.contains(secret), "{kept}");
+        }
+        assert_eq!(p.pin_word("VadiDB", AppCategory::General).unwrap(), "VadiDB");
     }
 
     #[test]
