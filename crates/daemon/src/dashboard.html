@@ -68,7 +68,7 @@
     #paint i { position: absolute; left: 0; width: 100%; }
 
     /* ---------- Header ---------- */
-    header { display: flex; align-items: center; gap: 34px; flex-shrink: 0; padding: 24px 52px 0; user-select: none; }
+    header { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 34px; flex-shrink: 0; padding: 24px 52px 0; user-select: none; }
     .logo { font: 700 20px/1 var(--display); letter-spacing: -0.4px; white-space: nowrap; }
     .nav { position: relative; display: flex; gap: 4px; }
     .nav-item { position: relative; padding: 7px 13px; color: var(--soft); font-weight: 600; font-size: 17px; white-space: nowrap; transition: color 0.2s; }
@@ -79,6 +79,7 @@
     @keyframes pulse { to { opacity: 0.25; } }
     .end { display: flex; align-items: center; gap: 14px; min-width: 0; margin-left: auto; }
     #engine-name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+    header.stacked .nav { order: 3; width: 100%; }
 
     /* TR Flow's own window has no title bar; the page provides the buttons and is dragged by its top. */
     #window-buttons { position: fixed; top: 24px; right: 16px; z-index: 115; display: none; gap: 2px; }
@@ -340,21 +341,26 @@
       header { gap: 14px; padding: 20px 28px 0; }
       #window-buttons { top: 20px; right: 10px; }
       .nav-item { padding: 7px 9px; font-size: 16px; }
-      #engine-name { max-width: 130px; }
       .view { padding: 30px 28px 26px; }
       h1 { font-size: 46px; letter-spacing: -1.5px; }
       .sandbox { font-size: 66px; letter-spacing: -2.3px; }
       #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .family { gap: 4px 36px; }
       #tab-style { grid-template-columns: minmax(0, 1fr) 300px; }
     }
+    @media (min-width: 1081px) and (max-width: 1280px) {
+      header { column-gap: 14px; }
+      .nav-item { padding: 7px 9px; }
+    }
     @media (max-width: 860px) {
-      header { flex-wrap: wrap; }
       .nav { order: 3; width: 100%; overflow-x: auto; scrollbar-width: none; }
       .view { overflow-y: auto; }
       #tab-notes, #tab-snippets, #tab-privacy, #tab-style, .choices, .family, .foot { grid-template-columns: minmax(0, 1fr); gap: 20px; }
       #tab-notes > .col { min-height: 420px; }
       .see { display: none; }
       .models-top { flex-direction: column; align-items: flex-start; }
+    }
+    @media (max-width: 760px) {
+      .end { gap: 8px; }
     }
     @media (max-height: 660px) {
       .view { padding-top: 26px; padding-bottom: 22px; }
@@ -867,6 +873,17 @@
     document.querySelectorAll(".nav-item").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
+    /** When one line is not enough, the menu moves down and the buttons stay beside the name. */
+    function fitHeader() {
+      const header = document.querySelector("header");
+      const logo = header.querySelector(".logo");
+      header.classList.remove("stacked");
+      header.classList.toggle("stacked", header.querySelector(".end").offsetTop >= logo.offsetTop + logo.offsetHeight);
+    }
+    const headerFit = new ResizeObserver(fitHeader);
+    headerFit.observe(document.body);
+    headerFit.observe(document.querySelector(".end"));
+
     window.addEventListener("resize", () => {
       moveNavMark(null);
       renderSandboxMirror();
@@ -2229,9 +2246,12 @@
       const btn = document.getElementById("btn-update");
       setDisplayIfChanged(btn, upd.latest_version ? "inline-flex" : "none");
       btn.disabled = !!upd.installing;
-      setTextIfChanged(btn, upd.installing
+      const full = upd.installing
         ? (upd.progress_pct < 95 ? "İndiriliyor, %" + upd.progress_pct : "Kuruluyor…")
-        : upd.can_install ? upd.latest_version + " sürümüne güncelle" : upd.latest_version + " sürümünü indir");
+        : upd.can_install ? upd.latest_version + " sürümüne güncelle" : upd.latest_version + " sürümünü indir";
+      setTextIfChanged(btn, upd.installing ? full.replace("İndiriliyor,", "İniyor") : upd.can_install ? "Güncelle" : "İndir");
+      btn.title = full;
+      btn.setAttribute("aria-label", full);
       if (upd.error && upd.error !== updateError) toast("Güncellenemedi: " + upd.error);
       updateError = upd.error;
     }
