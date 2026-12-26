@@ -16,9 +16,9 @@ const ASK_TIMES: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
-    /// An empty box or a new line.
+    /// An empty box, or its very beginning.
     TextStart,
-    /// Behind a space or a mark, with text in front of it.
+    /// Behind a space, a mark or a line break, with text in front of it that nobody has read.
     WordStart,
     /// The word began before the click, or goes on behind the caret.
     InsideWord,
@@ -39,7 +39,7 @@ fn judge(before: &str, after: &str, typed: &str) -> Place {
         return Place::InsideWord;
     }
     match in_front.chars().next_back() {
-        None | Some('\n' | '\r') => Place::TextStart,
+        None => Place::TextStart,
         Some(ch) if in_word(ch) => Place::InsideWord,
         Some(_) => Place::WordStart,
     }
@@ -174,10 +174,9 @@ mod tests {
 
     #[test]
     fn a_word_starts_in_an_empty_box_after_a_space_or_on_a_new_line() {
-        for before in ["me", "\nme", "\rme"] {
-            assert_eq!(judge(before, "", "me"), Place::TextStart, "{before:?}");
-        }
-        for before in [" me", "(me", "\u{fffc}me"] {
+        assert_eq!(judge("me", "", "me"), Place::TextStart);
+        // The line above may end with "şifrem:", so a new line is behind text as well.
+        for before in ["\nme", "\rme", " me", "(me", "\u{fffc}me"] {
             assert_eq!(judge(before, "", "me"), Place::WordStart, "{before:?}");
         }
         for after in [" ", "\r", "\n", ".", "\u{fffc}"] {

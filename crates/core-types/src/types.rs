@@ -138,7 +138,7 @@ pub enum EditAction {
     NavigationOrMouseDesync { timestamp_ms: u64 },
     FocusChanged { hwnd: isize, timestamp_ms: u64 },
     /// The caret turned out to be where a word can start; what is typed next is that word.
-    /// `behind_text` if there is something in front of it in its line.
+    /// `behind_text` if there is something in front of it, on its line or above.
     CaretAtWordStart { behind_text: bool, timestamp_ms: u64 },
 }
 
