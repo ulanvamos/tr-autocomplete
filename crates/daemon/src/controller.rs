@@ -1790,9 +1790,16 @@ where
             &self.whole_words(&tier1, typed),
             typed,
             &rules,
-            |w| self.engine.contains_word(w),
+            |w| self.may_offer_root(state, app, w),
         );
         Some(best.and_then(|c| c.to_suggestion_for_prefix(typed).map(|s| (s, c.word))))
+    }
+
+    /// Whether a common root may be offered here: a word of the dictionary that the user has not
+    /// turned down firmly, the same floor the Tier-1 engine has.
+    fn may_offer_root(&self, state: &InputState, app: AppCategory, word: &str) -> bool {
+        let prev = state.previous_words_in_sentence_lower(3);
+        self.engine.contains_word(word) && self.style.score_boost(app, &prev, word) >= -0.30
     }
 
     /// What the Tier-1 engine considers here, whether or not it is good enough to offer.
@@ -2534,6 +2541,10 @@ mod tests {
     struct StubEngine;
 
     impl SuggestionEngine for StubEngine {
+        fn contains_word(&self, word_lower: &str) -> bool {
+            word_lower == "öğretmen"
+        }
+
         fn suggest(
             &self,
             state: &InputState,
@@ -4305,6 +4316,19 @@ mod tests {
         let (sentences, learned, offered) = write(false, "zumrutkale", " oldu.\n");
         assert_eq!(sentences[0], "zumrutkale oldu.");
         assert_eq!((learned, offered), (true, true));
+    }
+
+    #[test]
+    fn a_turned_down_root_is_not_offered_again_from_its_inflections() {
+        let (mut ctrl, _) = learning_controller();
+        let state = InputState::from_text("yeni öğretm");
+        let app = AppCategory::General;
+        assert!(ctrl.may_offer_root(&state, app, "öğretmen"));
+
+        let prev = state.previous_words_in_sentence_lower(3);
+        ctrl.style.record_rejected(app, &prev, "öğretmen");
+        ctrl.style.record_rejected(app, &prev, "öğretmen");
+        assert!(!ctrl.may_offer_root(&state, app, "öğretmen"));
     }
 
     #[test]
