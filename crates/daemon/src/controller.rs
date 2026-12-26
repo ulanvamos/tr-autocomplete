@@ -1259,6 +1259,13 @@ where
                     self.forget_if_cut_short(typed)?;
 
                     if let Some(meta) = meta {
+                        // Typed by hand afterwards, it must not count as accepted: that would
+                        // undo the rejection recorded here.
+                        if let Some(at) =
+                            self.accepted_words.iter().rposition(|w| *w == meta.accepted_word)
+                        {
+                            self.accepted_words.remove(at);
+                        }
                         self.engine.take_back_word(&meta.accepted_word);
                         self.style.record_rejected(
                             meta.app,
@@ -3411,6 +3418,20 @@ mod tests {
         assert_eq!(ctrl.input_state().buffer(), "merh");
         let last = ctrl.platform().injections.last();
         assert!(matches!(last, Some(InjectionCall::Replace { backspaces: 2, .. })), "{last:?}");
+    }
+
+    #[test]
+    fn a_word_taken_back_and_then_typed_by_hand_does_not_count_as_accepted() {
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "merh");
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 300 }).unwrap();
+        ctrl.handle_action(EditAction::Backspace { timestamp_ms: 350 }).unwrap();
+        finished_while_typing(&mut ctrl, "aba ");
+        ctrl.learn_finished_words();
+
+        assert_eq!(ctrl.style().rejected.len(), 1);
+        assert!(ctrl.style().accepted.is_empty(), "{:?}", ctrl.style().accepted);
+        assert!(ctrl.style().recorded_words.iter().any(|w| w.2 == "merhaba"));
     }
 
     #[test]
