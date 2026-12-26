@@ -601,6 +601,12 @@ fn selection_ready(selected: &str) -> bool {
     raw.is_empty() || Path::new(raw).is_file() || resolve_llm_dir().join(raw).is_file()
 }
 
+/// Whether the window opens at the start. Also when Windows starts TR Flow minimized, as long as the
+/// user has not `agreed`: the window asks for it, and a notification alone may never be seen.
+fn opens_at_start(gui_mode: bool, args: &CliArgs, agreed: bool) -> bool {
+    (gui_mode && (!args.minimized || !agreed)) || args.open_dashboard
+}
+
 fn show_error_dialog_if_gui(gui_mode: bool, msg: &str) {
     if !gui_mode {
         return;
@@ -1022,7 +1028,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
 
-    let should_open_dashboard = (gui_mode && !args.minimized) || args.open_dashboard;
+    let should_open_dashboard = opens_at_start(gui_mode, &args, user_settings.onboarding_dismissed);
 
     let (dashboard_server, dashboard_rx) = match DashboardServer::start_with_models(
         build_dashboard_snapshot(
@@ -1058,7 +1064,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
 
-    if !user_settings.onboarding_dismissed && !should_open_dashboard {
+    if !user_settings.onboarding_dismissed && (args.minimized || !should_open_dashboard) {
         // Someone who used TR Flow without ever agreeing must not find out by chance.
         tray.show_note(
             "TR Flow onayını bekliyor",
@@ -1875,6 +1881,18 @@ mod tests {
         assert!(choice(CUSTOM_SERVICE_ID, "https://ornek.com/v1", Some("k")).is_ready());
         assert!(!choice("openai", "", None).is_ready());
         assert!(choice("openai", "", Some("k")).is_ready());
+    }
+
+    #[test]
+    fn the_window_opens_minimized_only_for_those_who_agreed() {
+        let args = |list: &[&str]| CliArgs::try_parse_from(["TRFlow"].iter().chain(list)).unwrap();
+        let (plain, minimized) = (args(&[]), args(&["--minimized"]));
+        assert!(!opens_at_start(true, &minimized, true));
+        assert!(opens_at_start(true, &minimized, false), "the question would go unseen");
+        assert!(opens_at_start(true, &plain, true) && opens_at_start(true, &plain, false));
+        // The command line program has no window of its own accord.
+        assert!(!opens_at_start(false, &plain, false));
+        assert!(opens_at_start(false, &args(&["--open-dashboard"]), true));
     }
 
     #[test]

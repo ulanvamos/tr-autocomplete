@@ -310,6 +310,10 @@
     .modal-backdrop.open { display: flex; }
     #legal-modal { z-index: 110; }
     .modal-shell { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 1040px; max-height: 100%; padding: 32px 38px 26px; border-radius: 20px; background: var(--page); overflow-y: auto; animation: rise 0.36s var(--out); }
+    /* Starts below the window buttons, which lie on top of it in a small window. */
+    .modal-shell::-webkit-scrollbar { width: 12px; }
+    .modal-shell::-webkit-scrollbar-track { margin: 44px 0 18px; }
+    .modal-shell::-webkit-scrollbar-thumb { border: 3px solid transparent; border-radius: 6px; background: var(--soft) content-box; }
     @keyframes rise { from { opacity: 0; transform: translateY(26px) scale(0.98); } }
     .modal-shell.narrow { max-width: 760px; }
     .modal-intro { display: flex; flex-direction: column; gap: 16px; max-width: 700px; margin: 0 auto; padding: 6px 0; }
