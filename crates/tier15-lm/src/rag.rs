@@ -160,6 +160,111 @@ impl EmbeddedRagStore {
         }
         (!out.is_empty()).then_some(out)
     }
+
+    /// Read-only evaluation helper mirroring [`Self::retrieve_context`] (`shared > 0.0` gate +
+    /// `0.55 * cos + 0.45 * shared`), returning ranked `(note_id, score)` pairs without modifying
+    /// production behavior.
+    pub fn rank_current(&self, query: &str, top_k: usize, apply_threshold: bool) -> Vec<(u64, f32)> {
+        let trimmed = query.trim();
+        if trimmed.chars().count() < 4 || top_k == 0 {
+            return Vec::new();
+        }
+        let mut q_tokens = tokenize_turkish(trimmed);
+        q_tokens.retain(|t| !is_common_word(t));
+        if q_tokens.is_empty() {
+            return Vec::new();
+        }
+
+        let related: Vec<(f32, EmbeddedRagNote)> = {
+            let Ok(guard) = self.notes.lock() else {
+                return Vec::new();
+            };
+            if guard.is_empty() {
+                return Vec::new();
+            }
+            guard
+                .iter()
+                .filter_map(|note| {
+                    let shared = lexical_overlap(&q_tokens, &note.tokens);
+                    (shared > 0.0).then(|| (shared, note.clone()))
+                })
+                .collect()
+        };
+        if related.is_empty() {
+            return Vec::new();
+        }
+
+        let q_vec = self.model.embed_text(trimmed);
+        let mut scored: Vec<(u64, f32)> = related
+            .iter()
+            .map(|(shared, note)| {
+                let cos = cosine_similarity(&q_vec, &note.embedding).max(0.0);
+                (note.id, 0.55 * cos + 0.45 * shared)
+            })
+            .filter(|(_, score)| !apply_threshold || *score >= 0.30)
+            .collect();
+
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(top_k);
+        scored
+    }
+
+    /// Read-only evaluation helper running 30M `closs` (`embed_text`) across ALL notes with the
+    /// `shared > 0.0` lexical gate disabled. When `hybrid_with_lexical` is `false`, ranks strictly
+    /// by cosine similarity; when `true`, ranks by `0.55 * cos + 0.45 * shared`.
+    pub fn rank_unfiltered_closs(
+        &self,
+        query: &str,
+        top_k: usize,
+        hybrid_with_lexical: bool,
+    ) -> Vec<(u64, f32)> {
+        let trimmed = query.trim();
+        if trimmed.chars().count() < 4 || top_k == 0 {
+            return Vec::new();
+        }
+        let mut q_tokens = tokenize_turkish(trimmed);
+        q_tokens.retain(|t| !is_common_word(t));
+
+        let snapshot: Vec<EmbeddedRagNote> = {
+            let Ok(guard) = self.notes.lock() else {
+                return Vec::new();
+            };
+            if guard.is_empty() {
+                return Vec::new();
+            }
+            guard.clone()
+        };
+
+        let q_vec = self.model.embed_text(trimmed);
+        let mut scored: Vec<(u64, f32)> = snapshot
+            .iter()
+            .map(|note| {
+                let cos = cosine_similarity(&q_vec, &note.embedding).max(0.0);
+                let score = if hybrid_with_lexical {
+                    let shared = lexical_overlap(&q_tokens, &note.tokens);
+                    0.55 * cos + 0.45 * shared
+                } else {
+                    cos
+                };
+                (note.id, score)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        scored.truncate(top_k);
+        scored
+    }
+}
+
+/// Computes the exact lexical overlap ratio used by [`EmbeddedRagStore::retrieve_context`]'s
+/// `shared > 0.0` gate (useful for validating zero-overlap paraphrase benchmark queries).
+#[must_use]
+pub fn rag_lexical_overlap(query: &str, title: &str, body: &str) -> f32 {
+    let mut q_tokens = tokenize_turkish(query.trim());
+    q_tokens.retain(|t| !is_common_word(t));
+    let combined = format!("{title}: {body}");
+    let d_tokens = tokenize_turkish(&combined);
+    lexical_overlap(&q_tokens, &d_tokens)
 }
 
 fn tokenize_turkish(text: &str) -> Vec<String> {

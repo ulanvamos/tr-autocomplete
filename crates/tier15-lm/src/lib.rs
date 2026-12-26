@@ -13,6 +13,7 @@ pub mod memory;
 pub mod model;
 mod pool;
 pub mod rag;
+pub mod rag_lexical;
 pub mod tokenizer;
 
 pub use gguf::{GgmlDtype, GgufError, GgufFile};
@@ -21,5 +22,6 @@ pub use memory::{
     WordMemorySnapshot, WordMemorySummaryItem, MEMORY_MIN_SESSIONS_FOR_PROMOTION,
 };
 pub use model::{Fitting, InferenceState, LlamaConfig, NextWords, Piece, Tier15Model};
-pub use rag::{cosine_similarity, EmbeddedRagNote, EmbeddedRagStore};
+pub use rag::{cosine_similarity, rag_lexical_overlap, EmbeddedRagNote, EmbeddedRagStore};
+pub use rag_lexical::Bm25CharNgramStore;
 pub use tokenizer::{pretokenize_llama3, BpeTokenizer, TokenMeta};
