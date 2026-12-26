@@ -16,6 +16,8 @@ pub struct InputState {
     buffer: String,
     desynced: bool,
     last_accepted: Option<AcceptedEdit>,
+    /// The space at the end has not been typed, see [`Self::push_assumed_space`].
+    assumed_space: bool,
 }
 
 impl InputState {
@@ -86,6 +88,7 @@ impl InputState {
             return;
         }
         self.last_accepted = None;
+        self.assumed_space = false;
 
         // Ultra-fast ASCII path (zero NFC pass, zero full-buffer reallocation!)
         if !self.desynced && text.is_ascii() {
@@ -137,6 +140,29 @@ impl InputState {
         if !self.buffer.is_empty() {
             self.trim_to_capacity();
         }
+    }
+
+    /// Adds a space to a copy of the state, to ask what could follow the word at its end. The word
+    /// itself may still go on.
+    pub fn push_assumed_space(&mut self) {
+        self.push_char(' ');
+        self.assumed_space = true;
+    }
+
+    /// Everything up to the last space. An assumed one finishes a plain word, but not something
+    /// with a mark in it: `kiraz.merhaba` may become an address or a password.
+    pub fn finished_text(&self) -> &str {
+        let up_to_space =
+            |text: &str| text.rfind(char::is_whitespace).map_or(0, |at| at + 1);
+        let end = up_to_space(&self.buffer);
+        if self.assumed_space {
+            let typed = &self.buffer[..end - 1];
+            let start = up_to_space(typed);
+            if !typed[start..].chars().all(|c| c.is_alphanumeric() || is_apostrophe(c)) {
+                return &self.buffer[..start];
+            }
+        }
+        &self.buffer[..end]
     }
 
     /// Appends a single character to the shadow buffer.
@@ -366,6 +392,12 @@ impl InputState {
             }
         }
     }
+}
+
+/// All words of `text` in order, split like [`InputState::previous_words`] does.
+#[must_use]
+pub fn words_of(text: &str) -> Vec<String> {
+    extract_last_n_words(text, usize::MAX, false)
 }
 
 /// Reverse-scans `slice` (assumed already NFC, matching `InputState::buffer()`) and extracts at most

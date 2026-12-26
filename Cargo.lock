@@ -303,6 +303,7 @@ dependencies = [
  "fst",
  "model-format",
  "serde",
+ "style-profile",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

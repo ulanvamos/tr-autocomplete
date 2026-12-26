@@ -142,11 +142,31 @@ pub(crate) fn resolve_context_word_id(reader: &ModelBundleReader, word_lower: &s
     None
 }
 
+/// The last words of the current sentence that may be remembered for this session. Parts of an
+/// address or a password are not among them, see [`style_profile::learnable`].
+fn finished_words_lower(finished: &str) -> Vec<String> {
+    let start = finished
+        .char_indices()
+        .rev()
+        .find(|&(at, c)| {
+            matches!(c, '\n' | '\r')
+                || (c.is_whitespace() && finished[..at].ends_with(['.', '!', '?']))
+        })
+        .map_or(0, |(at, c)| at + c.len_utf8());
+    // Judged with the sentence before, which may have named a password.
+    let words = style_profile::context_of_chunk(finished).unwrap_or_default();
+    let of_sentence = core_types::words_of(&finished[start..]).len();
+    words[words.len().saturating_sub(of_sentence)..].iter().map(|w| tr_to_lowercase(w)).collect()
+}
+
 /// Session recency cache tracking words and bigrams recently typed by the user.
 #[derive(Debug, Default)]
 struct SessionRecencyCache {
     step: u64,
     last_observed_tail: (String, String),
+    /// Hash of the text observed last, which changes only with a space, not with every letter. The
+    /// text itself is not kept, it may hold what the filter leaves out.
+    last_finished: u64,
     recent_unigrams: HashMap<String, (u64, u32)>,
     /// Secondary sorted index of unigrams with `count >= SESSION_PATTERN_MIN_COUNT` for O(log K) prefix lookup.
     repeated_unigrams: BTreeMap<String, u32>,
@@ -164,6 +184,16 @@ const MAX_SESSION_TRIGRAMS: usize = 1024;
 const SESSION_PATTERN_MIN_COUNT: u32 = 2;
 
 impl SessionRecencyCache {
+    fn observe_finished(&mut self, finished: &str) {
+        let mut hasher = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(finished, &mut hasher);
+        let hash = std::hash::Hasher::finish(&hasher);
+        if self.last_finished != hash {
+            self.last_finished = hash;
+            self.observe_context(&finished_words_lower(finished));
+        }
+    }
+
     fn observe_context(&mut self, prev_lower: &[String]) {
         let Some(last) = prev_lower.last() else {
             return;
@@ -378,6 +408,7 @@ impl SessionRecencyCache {
         self.recent_trigrams.clear();
         self.trigram_count = 0;
         self.last_observed_tail = (String::new(), String::new());
+        self.last_finished = 0;
         self.recent_unigrams.clear();
         self.repeated_unigrams.clear();
         self.recent_bigrams.clear();
@@ -878,7 +909,7 @@ impl TurkishNlpEngine {
         let prev_lower = state.previous_words_in_sentence_lower(3);
         let mut cache_guard = self.session_cache.lock().ok();
         if let Some(cache) = cache_guard.as_deref_mut() {
-            cache.observe_context(&prev_lower);
+            cache.observe_finished(state.finished_text());
         }
         let cache_ref = cache_guard.as_deref();
         let last_word_str = prev_lower.last().map(String::as_str).unwrap_or("");
@@ -1675,7 +1706,7 @@ impl TurkishNlpEngine {
         }
         let mut cache_guard = self.session_cache.lock().ok();
         if let Some(cache) = cache_guard.as_deref_mut() {
-            cache.observe_context(&prev_lower);
+            cache.observe_finished(state.finished_text());
         }
         let cache_ref = cache_guard.as_deref();
 
@@ -3107,6 +3138,80 @@ mod tests {
         assert_eq!(word_end("sonra mitr").as_deref(), Some("asko"));
         engine.clear_session_cache();
         assert_eq!(next("zargon velibor "), None);
+    }
+
+    #[test]
+    fn a_password_typed_in_this_session_is_not_offered_again() {
+        let dir = TempDir::new().expect("tempdir");
+        ModelBundleWriter::new().write_to_dir(dir.path()).unwrap();
+        let engine = TurkishNlpEngine::open(dir.path()).unwrap();
+        // Asked after every letter and space, as while typing.
+        let write = |text: &str| {
+            let mut state = InputState::new();
+            for ch in text.chars() {
+                state.push_char(ch);
+                if ch.is_alphanumeric() || ch == ' ' {
+                    let _ = engine.suggest(&state, AppCategory::General, true);
+                }
+            }
+        };
+        let offered = |text: &str| -> Vec<String> {
+            let state = InputState::from_text(text);
+            let app = AppCategory::General;
+            let mut all = engine.word_ends_top_k(&state, app, true, None, 5);
+            all.extend(engine.predict_next_word_top_k(&state, app, None, 5));
+            all.iter().map(|s| s.display_text().trim().to_string()).collect()
+        };
+
+        for text in [
+            "yeni şifrem kirazli77 oldu ",
+            "Yeni şifrem değişti! kirazli77 oldu ",
+            "WhatsApp şifrem kirazli77 oldu ",
+            "bana kirazli77@ornek.com yaz ",
+            "yarın kirazli77#Agac. gel ",
+            // A click behind "şifrem:", which was not read.
+            " kirazli77 oldu ",
+        ] {
+            engine.clear_session_cache();
+            for _ in 0..3 {
+                write(text);
+            }
+            // Its first letters bring it back, and so do the words that stood in front of it.
+            let before = text.split("kirazli77").next().unwrap();
+            for asked in ["sonra kiraz", before] {
+                let found = offered(asked);
+                assert!(!found.iter().any(|w| w.contains("li77")), "{text}: {asked} -> {found:?}");
+            }
+        }
+
+        // What stands before an accepted word may still become an address: the space behind it is
+        // only assumed, to ask for the next word.
+        engine.clear_session_cache();
+        let accept = |text: &str| {
+            let mut chained = InputState::from_text(text);
+            chained.push_assumed_space();
+            let _ = engine.suggest(&chained, AppCategory::General, true);
+        };
+        for _ in 0..3 {
+            accept("yarın kirazli77.merhaba");
+            write("yarın kirazli77.merhaba@ornek.com ");
+        }
+        assert_eq!(offered("yarın kirazli77 "), [""; 0]);
+
+        // Everyday words are offered as before, also next to marks and in front of an address.
+        for text in ["dün zargonla geldim, ", "(dün) zargonla ayse@ornek.com ", " bak dün zargonla "] {
+            engine.clear_session_cache();
+            for _ in 0..2 {
+                write(text);
+            }
+            assert_eq!(offered("sonra zarg"), ["onla"], "{text}");
+        }
+        engine.clear_session_cache();
+        for _ in 0..2 {
+            accept("dün zargonla");
+            write("bak ");
+        }
+        assert_eq!(offered("sonra zarg"), ["onla"], "accepted, then Enter");
     }
 
     #[test]

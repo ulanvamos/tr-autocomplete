@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
 use core_types::{
-    EditAction, OverlayRenderer, PlatformAdapter, StyleProfileStore, Suggestion, SuggestionEngine,
+    OverlayRenderer, PlatformAdapter, StyleProfileStore, Suggestion, SuggestionEngine,
     SuggestionSource,
 };
 use nlp_engine::TurkishNlpEngine;
@@ -19,7 +19,7 @@ use overlay_ui::{
 use semantic_llm::{
     BuiltinProvider, BUILTIN_RULES,
     cloud_service, CloudService, CLOUD_SERVICES, CUSTOM_SERVICE_ID,
-    delete_vector_cache, resolve_default_embedding_model_path, resolve_default_kumru_model_path, EmbeddingServerConfig,
+    delete_vector_cache, prune_vector_cache, resolve_default_embedding_model_path, resolve_default_kumru_model_path, EmbeddingServerConfig,
     CloudConfig, CloudSemanticProvider, KumruConfig, KumruSemanticProvider, LlamaServerConfig,
     RagDocument, SemanticMode, TurkishRagEngine, DEFAULT_BATTERY_HARD_TIMEOUT_MS,
     DEFAULT_BILGE_MINI_5B_IQ4_MODEL_PATH, DEFAULT_GEMINI_MIN_REQUEST_INTERVAL_MS,
@@ -820,6 +820,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let notes_store = Arc::new(Mutex::new(PersonalNotesStore::open(
         PersonalNotesStore::default_path(),
     )));
+    if let Some(ids) = notes_store.lock().ok().and_then(|s| s.known_ids()) {
+        prune_vector_cache(&EmbeddingServerConfig::default().vector_cache_path, &ids);
+    }
     let mut metrics = SessionMetrics::default();
 
     // Start local Turkish Embedding RAG engine if model & server exist.
@@ -1509,38 +1512,28 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         };
         if let Some(action) = controller.platform_mut().recv_event_timeout(poll_timeout) {
             last_activity_at = Instant::now();
-            if auto_rag_enabled
-                && !controller.is_paused()
-                && !controller
-                    .config()
-                    .is_process_disabled(&controller.focus_state().process_name)
-                && controller.focus_state().can_suggest()
-            {
-                if let EditAction::WordBoundary { ch, .. } = &action {
-                    if matches!(ch, '.' | '!' | '?' | '\n' | '\r') {
-                        let sentence = crate::notes::last_sentence(controller.input_state().buffer());
-                        if let Some(last_sentence) = sentence {
-                            let cat = app_category_short_tr(controller.focus_state().app_category);
-                            let added = notes_store
-                                .lock()
-                                .ok()
-                                .and_then(|mut s| s.add_auto_sentence(cat, last_sentence).ok())
-                                .flatten()
-                                .is_some();
-                            if added {
-                                if let Some(ref rag) = rag_engine {
-                                    rag.sync_documents(collect_rag_docs(&notes_store));
-                                }
-                                share_notes(&notes_store);
-                                ui_dirty = true;
-                            }
-                        }
-                    }
-                }
-            }
+            // Read before the key is handled: Enter may move the focus and empty the buffer.
+            let sentence = auto_rag_enabled
+                .then(|| controller.finished_sentence(&action))
+                .flatten();
 
             let started = Instant::now();
             let handled = controller.handle_action(action);
+            if let Some((app, sentence)) = sentence {
+                let added = notes_store
+                    .lock()
+                    .ok()
+                    .and_then(|mut s| s.add_auto_sentence(app_category_short_tr(app), &sentence).ok())
+                    .flatten()
+                    .is_some();
+                if added {
+                    if let Some(ref rag) = rag_engine {
+                        rag.sync_documents(collect_rag_docs(&notes_store));
+                    }
+                    share_notes(&notes_store);
+                    ui_dirty = true;
+                }
+            }
             if recent_apps.note(&controller.focus_state().process_name) {
                 show_last_app(&tray, &recent_apps, &user_settings);
             }

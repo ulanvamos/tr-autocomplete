@@ -30,7 +30,8 @@ pub use client::{
 pub use builtin::{BuiltinProvider, BUILTIN_RULES};
 pub use gguf::space_style;
 pub use embedding::{
-    cosine_similarity, delete_vector_cache, l2_normalize, parse_embedding_response, resolve_default_embedding_model_path,
+    cosine_similarity, delete_vector_cache, l2_normalize, parse_embedding_response,
+    prune_vector_cache, resolve_default_embedding_model_path,
     EmbeddingServerConfig, LlamaEmbeddingClient, RagDocument, RagMatch, RagStatusSnapshot,
     TurkishRagEngine, DEFAULT_BILGE_MINI_IQ4_MODEL_PATH, DEFAULT_BILGE_MINI_Q4_MODEL_PATH,
     DEFAULT_EMBEDDING_MODEL_PATH, DEFAULT_RAG_MIN_SIMILARITY, DEFAULT_RAG_QUERY_TIMEOUT_MS,

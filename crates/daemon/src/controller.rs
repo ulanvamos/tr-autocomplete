@@ -26,6 +26,7 @@ use semantic_llm::{
     SemanticCandidate, SemanticMode, SemanticPredictionResult, SystemPowerProbe,
     DEFAULT_PROMPT_WINDOW_WORDS,
 };
+use style_profile::{context_of_chunk, learnable_words, LearnableWord};
 use tracing::{debug, info, warn};
 
 use crate::config::DaemonConfig;
@@ -948,6 +949,23 @@ where
         self.sync_tab_swallow_flag(now_ms);
     }
 
+    /// The sentence `action` is about to complete, for automatic remembering. Call it before
+    /// [`Self::handle_action`]: the buffer and the focus still belong to the field it was typed in.
+    #[must_use]
+    pub fn finished_sentence(&self, action: &EditAction) -> Option<(AppCategory, String)> {
+        let EditAction::WordBoundary { ch, .. } = action else {
+            return None;
+        };
+        if self.config.paused
+            || self.config.is_process_disabled(&self.focus.process_name)
+            || !self.focus.can_suggest()
+        {
+            return None;
+        }
+        core_types::finished_sentence(self.input_state.buffer(), *ch)
+            .map(|s| (self.focus.app_category, s.to_string()))
+    }
+
     /// Polls one pending event from `PlatformAdapter` and processes it, if available.
     pub fn poll_and_handle(&mut self) -> Result<Option<ActionOutcome>, CoreError> {
         let Some(action) = self.platform.poll_event() else {
@@ -1166,18 +1184,17 @@ where
         ch: char,
         timestamp_ms: u64,
     ) -> Result<ActionOutcome, CoreError> {
-        let completed_word = self.input_state.current_word().to_string();
-        let prev_words = self.input_state.previous_words(3);
+        // Nothing is learned before a space: only then is it known what the letters belong to.
+        if ch.is_whitespace() && self.focus.can_suggest() {
+            for LearnableWord { prev, word } in learnable_words(self.input_state.buffer()) {
+                self.style.record_word(self.focus.app_category, &prev, &word);
+            }
+        }
 
         self.last_accepted_meta = None;
         self.input_state.push_char(ch);
         self.last_typing_ms = Some(timestamp_ms);
         self.pending_semantic_pause = false;
-
-        if !completed_word.is_empty() && self.focus.can_suggest() {
-            self.style
-                .record_word(self.focus.app_category, &prev_words, &completed_word);
-        }
 
         if ch == ' ' {
             // Instant Tier-1 path first (<3 ms).
@@ -1939,8 +1956,8 @@ where
 
         // Read back from the buffer so phrases and chained words get the right context.
         let accepted_word = self.input_state.current_word().trim().to_string();
-        let prev_words = self.input_state.previous_words(3);
-        if !accepted_word.is_empty() {
+        let context = context_of_chunk(self.input_state.buffer());
+        if let Some(prev_words) = context.filter(|_| !accepted_word.is_empty()) {
             self.style
                 .record_accepted(self.focus.app_category, &prev_words, &accepted_word);
             self.last_accepted_meta = Some(AcceptedMeta {
@@ -1967,7 +1984,7 @@ where
             return Ok(());
         }
         let mut spaced = self.input_state.clone();
-        spaced.push_char(' ');
+        spaced.push_assumed_space();
 
         let real = std::mem::replace(&mut self.input_state, spaced);
         let best = self.select_best_suggestion();
@@ -2642,6 +2659,42 @@ mod tests {
         assert!(ctrl.style().recorded_words.is_empty(), "\"erhaba\" must not be learned");
         type_text(&mut ctrl, "merh", 40);
         assert_eq!(ctrl.active_suggestion().unwrap().display_text(), "aba");
+    }
+
+    /// Types `text` key by key and returns the sentences the main loop would remember.
+    fn finished_while_typing(ctrl: &mut TestController, text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for ch in text.chars() {
+            let action = if ch.is_alphanumeric() || core_types::is_apostrophe(ch) {
+                EditAction::InsertText { text: ch.into(), timestamp_ms: 10 }
+            } else {
+                EditAction::WordBoundary { ch, timestamp_ms: 10 }
+            };
+            found.extend(ctrl.finished_sentence(&action).map(|(_, s)| s));
+            ctrl.handle_action(action).unwrap();
+        }
+        found
+    }
+
+    #[test]
+    fn sentences_are_remembered_whole_and_only_from_the_field_they_were_typed_in() {
+        let mut ctrl = make_controller();
+        assert_eq!(
+            finished_while_typing(&mut ctrl, "Şifrem Zumrut2026! Adres gizliportal.com oldu.\nTamam\n"),
+            ["Şifrem Zumrut2026!", "Adres gizliportal.com oldu.", "Tamam"]
+        );
+
+        // Enter sends the form and a password field has the focus before the key is handled.
+        assert!(finished_while_typing(&mut ctrl, "Yarın gelirim").is_empty());
+        ctrl.platform_mut().focus.hwnd = 2002;
+        ctrl.platform_mut().focus.is_password = true;
+        assert_eq!(finished_while_typing(&mut ctrl, "\n"), ["Yarın gelirim"]);
+        assert!(finished_while_typing(&mut ctrl, "gizli parola. \n").is_empty());
+
+        ctrl.platform_mut().focus.is_password = false;
+        assert_eq!(finished_while_typing(&mut ctrl, "x Geldim.\n"), ["Geldim."; 0]);
+        ctrl.set_paused(true).unwrap();
+        assert!(finished_while_typing(&mut ctrl, "Gizli kalsın. ").is_empty());
     }
 
     #[test]
@@ -3427,5 +3480,62 @@ mod tests {
                 source: SuggestionSource::Semantic,
             })
         );
+    }
+
+    #[test]
+    fn no_part_of_a_password_or_an_address_reaches_the_style_profile() {
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "Zumrut2026! ayse.yilmaz@ornek.com zumrut#2026\n");
+        finished_while_typing(&mut ctrl, "şifrem:ZumrutKale ");
+        assert_eq!(ctrl.style().recorded_words, []);
+
+        // Nor as the word before another one, typed or accepted.
+        finished_while_typing(&mut ctrl, "bana ayse@ornek.com yaz merh");
+        ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
+        let words = |list: &[(AppCategory, Vec<String>, String)]| -> Vec<(String, String)> {
+            list.iter().map(|(_, prev, word)| (prev.join(" "), word.clone())).collect()
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(words(&ctrl.style().recorded_words), [pair("", "bana"), pair("", "yaz")]);
+        assert_eq!(words(&ctrl.style().accepted), [pair("yaz", "merhaba")]);
+
+        // Everyday marks do not stop learning.
+        let mut ctrl = make_controller();
+        finished_while_typing(&mut ctrl, "dün geldim, (yarın) evet/hayır ");
+        let learned: Vec<_> = ctrl.style().recorded_words.iter().map(|w| w.2.as_str()).collect();
+        assert_eq!(learned, ["dün", "geldim", "yarın", "evet", "hayır"]);
+    }
+
+    #[test]
+    fn a_password_typed_behind_unread_text_is_not_learned() {
+        let click = EditAction::NavigationOrMouseDesync { timestamp_ms: 10 };
+        let learned = |ctrl: &TestController| -> Vec<String> {
+            ctrl.style().recorded_words.iter().map(|w| w.2.clone()).collect()
+        };
+        // "şifrem" stands in the box and is not seen; the click is right behind it.
+        let mut ctrl = make_controller();
+        ctrl.handle_action(click.clone()).unwrap();
+        finished_while_typing(&mut ctrl, " zumrut2026 oldu bugün ");
+        assert_eq!(learned(&ctrl), ["oldu", "bugün"]);
+
+        // A long text that no longer fits the buffer, and an empty box, lose nothing.
+        let mut ctrl = make_controller();
+        let long = "dün akşam eve geldim ".repeat(60);
+        finished_while_typing(&mut ctrl, &long);
+        assert_eq!(learned(&ctrl).len(), 240);
+        assert!(ctrl.style().recorded_words[3..].iter().all(|(_, prev, _)| prev.len() == 3));
+        ctrl.handle_action(EditAction::FocusChanged { hwnd: 1001, timestamp_ms: 20 }).unwrap();
+        finished_while_typing(&mut ctrl, "win32 ");
+        assert_eq!(learned(&ctrl).len(), 241);
+    }
+
+    #[test]
+    fn a_part_with_a_mark_is_not_finished_by_accepting_a_word_in_it() {
+        for (typed, finished) in [("dün teş", "dün teşekkür "), ("dün kiraz.teş", "dün ")] {
+            let mut ctrl = make_controller();
+            finished_while_typing(&mut ctrl, typed);
+            ctrl.handle_action(EditAction::AcceptTab { timestamp_ms: 900 }).unwrap();
+            assert_eq!(ctrl.chain_state.as_ref().unwrap().finished_text(), finished);
+        }
     }
 }
