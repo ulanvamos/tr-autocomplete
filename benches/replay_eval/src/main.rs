@@ -13,6 +13,7 @@ mod config;
 #[path = "../../../crates/daemon/src/controller.rs"]
 mod controller;
 
+mod bootstrap;
 mod harness;
 mod metrics;
 mod probe;
@@ -35,7 +36,14 @@ use semantic_llm::{
     DEFAULT_LLAMA_SERVER_PATH, GPU_N_PREDICT,
 };
 
-use crate::harness::{run_scenario_with_hooks, EngineHooks, EngineRef, ReplayOptions};
+use crate::bootstrap::{
+    bootstrap_summary, format_bootstrap_block, BootstrapSummary, SentenceCounts, SentenceRecord,
+    BOOTSTRAP_SEED,
+};
+use crate::harness::{
+    run_scenario_with_hooks, run_scenario_with_hooks_detailed, EngineHooks, EngineRef,
+    ReplayOptions, ScenarioRun,
+};
 use crate::metrics::{build_report, format_report_table};
 use crate::scenarios::{
     build_scenarios, load_heldout_scenarios_split, DevSplit, ReplayCase, ReplayScenario,
@@ -157,6 +165,51 @@ struct CliArgs {
     /// Type every `--heldout` sentence twice on the same engine to measure 2nd-pass lost/gained suggestions.
     #[arg(long, default_value_t = false)]
     repeat_pass: bool,
+
+    /// Sentence-level bootstrap replicates for `--heldout` 95% confidence intervals (0 = off).
+    #[arg(long, default_value_t = 0)]
+    bootstrap: usize,
+
+    /// Write per-sentence numerator/denominator counts for `--heldout` to a JSONL file.
+    #[arg(long)]
+    per_sentence_out: Option<PathBuf>,
+}
+
+#[derive(serde::Serialize)]
+struct ScenarioBootstrap {
+    scenario_id: String,
+    name: String,
+    summary: BootstrapSummary,
+}
+
+#[derive(serde::Serialize)]
+struct HeldoutBootstrap {
+    replicates: usize,
+    seed: u64,
+    overall: BootstrapSummary,
+    scenarios: Vec<ScenarioBootstrap>,
+}
+
+fn write_sentence_records(
+    path: &std::path::Path,
+    records: &[SentenceRecord],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("Failed to create directory '{}': {e}", parent.display())
+            })?;
+        }
+    }
+    let mut out = String::new();
+    for record in records {
+        let line = serde_json::to_string(record)
+            .map_err(|e| format!("Failed to serialize sentence record: {e}"))?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    std::fs::write(path, out)
+        .map_err(|e| format!("Failed to write per-sentence output '{}': {e}", path.display()))
 }
 
 /// Reads `name=value` pairs into [`SemanticRules`], for trying out other limits.
@@ -272,6 +325,14 @@ fn start_llm(args: &CliArgs) -> Result<Option<Arc<SemanticBackend>>, String> {
 }
 
 fn execute_eval(args: &CliArgs) -> Result<bool, String> {
+    if (args.bootstrap > 0 || args.per_sentence_out.is_some())
+        && (args.heldout.is_none() || args.probe || args.repeat_pass)
+    {
+        return Err(
+            "--bootstrap and --per-sentence-out require the regular --heldout report mode"
+                .to_string(),
+        );
+    }
     info!(
         model_dir = %args.model_dir.display(),
         max_p95_ms = args.max_p95_ms,
@@ -403,9 +464,12 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
         let mut heldout_results = Vec::with_capacity(heldout_scenarios.len());
         let mut heldout_style = LocalStyleProfile::in_memory()
             .map_err(|e| format!("Failed to initialize heldout LocalStyleProfile: {e}"))?;
+        let mut sentence_records: Vec<SentenceRecord> = Vec::new();
+        let mut scenario_count_lists: Vec<(String, String, Vec<SentenceCounts>)> =
+            Vec::with_capacity(heldout_scenarios.len());
 
         for scenario in &heldout_scenarios {
-            let result = run_scenario_with_hooks(
+            let run = run_scenario_with_hooks_detailed(
                 scenario,
                 &engine,
                 &mut heldout_style,
@@ -414,20 +478,94 @@ fn execute_eval(args: &CliArgs) -> Result<bool, String> {
                 &options,
             )
             .map_err(|e| format!("Held-out scenario '{}' failed: {e}", scenario.id))?;
-            heldout_results.push(result);
+            let ScenarioRun {
+                metrics,
+                latencies_ms,
+                sentence_counts,
+            } = run;
+            let mut counts_for_scenario = Vec::with_capacity(sentence_counts.len());
+            for (idx, (case, counts)) in
+                scenario.cases.iter().zip(sentence_counts.iter()).enumerate()
+            {
+                sentence_records.push(SentenceRecord {
+                    id: format!("{}#{}", scenario.id, idx),
+                    scenario_id: scenario.id.to_string(),
+                    index: idx,
+                    text: case.expected_target.to_string(),
+                    counts: *counts,
+                });
+                counts_for_scenario.push(*counts);
+            }
+            scenario_count_lists.push((
+                scenario.id.to_string(),
+                scenario.name.to_string(),
+                counts_for_scenario,
+            ));
+            heldout_results.push((metrics, latencies_ms));
         }
+
+        if let Some(out_path) = &args.per_sentence_out {
+            write_sentence_records(out_path, &sentence_records)?;
+        }
+
+        let bootstrap_report = if args.bootstrap > 0 {
+            let overall_counts: Vec<SentenceCounts> =
+                sentence_records.iter().map(|r| r.counts).collect();
+            let overall = bootstrap_summary(&overall_counts, args.bootstrap, BOOTSTRAP_SEED);
+            let scenarios = scenario_count_lists
+                .iter()
+                .map(|(scenario_id, name, counts)| ScenarioBootstrap {
+                    scenario_id: scenario_id.clone(),
+                    name: name.clone(),
+                    summary: bootstrap_summary(counts, args.bootstrap, BOOTSTRAP_SEED),
+                })
+                .collect::<Vec<_>>();
+            Some(HeldoutBootstrap {
+                replicates: args.bootstrap,
+                seed: BOOTSTRAP_SEED,
+                overall,
+                scenarios,
+            })
+        } else {
+            None
+        };
 
         let heldout_report = build_report(args.max_p95_ms, heldout_results);
         println!();
         print!("{}", format_report_table(&heldout_report));
+        if let Some(bs) = &bootstrap_report {
+            println!();
+            println!(
+                "=== Cumle Bazli Bootstrap %95 Guven Araligi (B={}, tohum={}) ===",
+                bs.replicates, bs.seed
+            );
+            print!(
+                "{}",
+                format_bootstrap_block("Genel Toplam (Overall)", &bs.overall)
+            );
+            for sc in &bs.scenarios {
+                print!(
+                    "{}",
+                    format_bootstrap_block(
+                        &format!("{} ({})", sc.name, sc.scenario_id),
+                        &sc.summary
+                    )
+                );
+            }
+        }
         all_passed = all_passed && heldout_report.all_scenarios_passed;
 
         if args.json {
-            let json = serde_json::to_string_pretty(&serde_json::json!({
+            let mut payload = serde_json::json!({
                 "scenarios_report": report_opt,
                 "heldout_report": heldout_report,
-            }))
-            .map_err(|e| format!("Failed to serialize JSON report: {e}"))?;
+            });
+            if let Some(bs) = &bootstrap_report {
+                payload["heldout_bootstrap"] = serde_json::to_value(bs)
+                    .map_err(|e| format!("Failed to serialize bootstrap report: {e}"))?;
+            }
+            let json = serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("Failed to serialize JSON report: {e}"))?;
             println!("\n{json}");
             return Ok(all_passed);
         }

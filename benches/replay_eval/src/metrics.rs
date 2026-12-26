@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use nlp_engine::SilenceReason;
 use serde::Serialize;
 
+use crate::bootstrap::SentenceCounts;
+
 /// Per-prefix-length bucket counters for `--diagnose`.
 /// Index mapping: `0` = post-space (next word), `1` = 1 char, `2` = 2 chars,
 /// `3` = 3 chars, `4` = 4 chars, `5` = 5+ chars.
@@ -191,6 +193,30 @@ pub struct MetricsAccumulator {
 impl MetricsAccumulator {
     pub fn record_latency(&mut self, ms: f64) {
         self.latencies_ms.push(ms);
+    }
+
+    /// Snapshots the additive raw counters used by the ratio metrics.
+    pub fn raw_counts(&self) -> SentenceCounts {
+        SentenceCounts {
+            baseline_keystrokes: self.baseline_keystrokes as u64,
+            actual_keystrokes: self.actual_keystrokes as u64,
+            keystroke_opportunities: self.keystroke_opportunities as u64,
+            suggestions_shown: self.suggestions_shown as u64,
+            suggestions_accepted: self.suggestions_accepted as u64,
+            suggestions_mismatched: self.suggestions_mismatched as u64,
+            suggestions_prefix_hit: self.suggestions_prefix_hit as u64,
+            next_word_opportunities: self.next_word_opportunities as u64,
+            next_word_top1_hits: self.next_word_top1_hits as u64,
+            next_word_top3_hits: self.next_word_top3_hits as u64,
+            mid_word_opportunities: self.mid_word_opportunities as u64,
+            mid_word_completed_words: self.mid_word_completed_words as u64,
+            llm_next_word_answers: self.llm_next_word.answers as u64,
+            llm_next_word_top1: self.llm_next_word.top1 as u64,
+            llm_next_word_top3: self.llm_next_word.top3 as u64,
+            blended_next_word_answers: self.blended_next_word.answers as u64,
+            blended_next_word_top1: self.blended_next_word.top1 as u64,
+            blended_next_word_top3: self.blended_next_word.top3 as u64,
+        }
     }
 
     pub fn finalize(&self, id: &str, name: &str, max_p95_ms: f64) -> ScenarioMetrics {
@@ -600,5 +626,65 @@ mod tests {
         assert!((metrics.top3_next_word_acc_percent - 70.0).abs() < 1e-6);
         assert!((metrics.mid_word_acc_percent - 60.0).abs() < 1e-6);
         assert!(metrics.passed_p95);
+    }
+
+    #[test]
+    fn finalized_ratio_metrics_match_raw_count_formulas() {
+        use crate::bootstrap::RatioMetric;
+
+        let mut acc = MetricsAccumulator {
+            latencies_ms: vec![0.5, 1.0],
+            sentences_evaluated: 2,
+            baseline_keystrokes: 120,
+            actual_keystrokes: 90,
+            keystroke_opportunities: 80,
+            suggestions_shown: 25,
+            suggestions_accepted: 15,
+            suggestions_mismatched: 4,
+            suggestions_prefix_hit: 3,
+            next_word_opportunities: 12,
+            next_word_top1_hits: 5,
+            next_word_top3_hits: 8,
+            llm_next_word: NextWordHits {
+                answers: 9,
+                top1: 4,
+                top3: 6,
+            },
+            blended_next_word: NextWordHits {
+                answers: 9,
+                top1: 5,
+                top3: 7,
+            },
+            mid_word_opportunities: 14,
+            mid_word_completed_words: 7,
+            diagnostics: DiagnosticStats::default(),
+        };
+        acc.record_latency(0.7);
+        let m = acc.finalize("sample", "Sample", 3.0);
+        let raw = acc.raw_counts();
+
+        let expected = [
+            (m.ksr_percent, RatioMetric::KsrPercent),
+            (m.top1_next_word_acc_percent, RatioMetric::Top1NextWordAccPercent),
+            (m.top3_next_word_acc_percent, RatioMetric::Top3NextWordAccPercent),
+            (m.mid_word_acc_percent, RatioMetric::MidWordAccPercent),
+            (m.acceptance_rate_percent, RatioMetric::AcceptanceRatePercent),
+            (m.prefix_hit_rate_percent, RatioMetric::PrefixHitRatePercent),
+            (m.show_rate_percent, RatioMetric::ShowRatePercent),
+            (m.wrong_per_saved_keystroke, RatioMetric::WrongPerSavedKeystroke),
+            (m.false_accept_risk_percent, RatioMetric::FalseAcceptRiskPercent),
+        ];
+        for (actual, metric) in expected {
+            let from_raw = metric.value(&raw);
+            assert!(
+                (actual - from_raw).abs() < 1e-9,
+                "{}: finalize={actual}, raw={from_raw}",
+                metric.name()
+            );
+        }
+        let llm_top1 = RatioMetric::LlmNextWordTop1.value(&raw);
+        assert!((m.llm_next_word.top1 as f64 / m.llm_next_word.answers as f64 * 100.0 - llm_top1).abs() < 1e-9);
+        let blend_top3 = RatioMetric::BlendedNextWordTop3.value(&raw);
+        assert!((m.blended_next_word.top3 as f64 / m.blended_next_word.answers as f64 * 100.0 - blend_top3).abs() < 1e-9);
     }
 }

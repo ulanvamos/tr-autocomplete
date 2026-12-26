@@ -14,6 +14,7 @@ use core_types::{
 use nlp_engine::{SilenceReason, SuggestDiagnostic};
 use semantic_llm::{AnswerSilenceReason, SemanticBackend, SemanticCandidate};
 
+use crate::bootstrap::SentenceCounts;
 use crate::config::DaemonConfig;
 use crate::controller::DaemonController;
 use crate::metrics::{DiagnosticStats, MetricsAccumulator, ScenarioMetrics};
@@ -349,6 +350,14 @@ pub struct EngineHooks<E> {
     pub diagnose: Option<DiagnoseFn<E>>,
 }
 
+/// Result of one replay scenario run, including the additive raw counters of every sentence.
+#[derive(Debug, Clone)]
+pub struct ScenarioRun {
+    pub metrics: ScenarioMetrics,
+    pub latencies_ms: Vec<f64>,
+    pub sentence_counts: Vec<SentenceCounts>,
+}
+
 /// Same as [`run_scenario_with_suggester`] with an optional ungated Top-K next-word evaluator hook.
 pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
     scenario: &ReplayScenario,
@@ -358,6 +367,20 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
     hooks: EngineHooks<EngineRef<'a, E>>,
     options: &ReplayOptions,
 ) -> Result<(ScenarioMetrics, Vec<f64>), CoreError> {
+    let run = run_scenario_with_hooks_detailed(scenario, engine, style, max_p95_ms, hooks, options)?;
+    Ok((run.metrics, run.latencies_ms))
+}
+
+/// Like [`run_scenario_with_hooks`], but also returns per-sentence raw numerator/denominator
+/// counters for bootstrap confidence intervals and `--per-sentence-out`.
+pub fn run_scenario_with_hooks_detailed<'a, E: SuggestionEngine, S: StyleProfileStore>(
+    scenario: &ReplayScenario,
+    engine: &'a E,
+    style: &mut S,
+    max_p95_ms: f64,
+    hooks: EngineHooks<EngineRef<'a, E>>,
+    options: &ReplayOptions,
+) -> Result<ScenarioRun, CoreError> {
     let EngineHooks {
         suggest: style_suggester,
         next_words: next_word_top_k,
@@ -397,10 +420,12 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
 
     let mut acc = MetricsAccumulator::default();
     acc.diagnostics.enabled = options.diagnose;
+    let mut sentence_counts = Vec::with_capacity(scenario.cases.len());
     let mut ts_ms: u64 = 1_000;
 
     for case in &scenario.cases {
         acc.sentences_evaluated += 1;
+        let sentence_before = acc.raw_counts();
         // Fresh focus cycle per sentence case.
         controller.platform_mut().reset_document();
         controller.handle_action(EditAction::FocusChanged {
@@ -690,10 +715,15 @@ pub fn run_scenario_with_hooks<'a, E: SuggestionEngine, S: StyleProfileStore>(
                 type_space(&mut controller, &mut acc, &mut ts_ms)?;
             }
         }
+        sentence_counts.push(acc.raw_counts().since(&sentence_before));
     }
 
     let metrics = acc.finalize(scenario.id, scenario.name, max_p95_ms);
-    Ok((metrics, acc.latencies_ms))
+    Ok(ScenarioRun {
+        metrics,
+        latencies_ms: acc.latencies_ms,
+        sentence_counts,
+    })
 }
 
 fn type_space<E: SuggestionEngine, S: StyleProfileStore>(
@@ -963,6 +993,38 @@ mod tests {
             assert!(metrics.events_timed > 0);
             assert!(metrics.passed_p95);
         }
+
+        // Also verify per-sentence raw counts sum exactly to the scenario totals.
+        let detailed = run_scenario_with_hooks_detailed(
+            &scenarios[0],
+            &engine,
+            &mut style,
+            3.0,
+            EngineHooks {
+                suggest: None,
+                next_words: None,
+                word_ends: None,
+                diagnose: None,
+            },
+            &ReplayOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(detailed.sentence_counts.len(), scenarios[0].cases.len());
+        let summed = crate::bootstrap::totals_of(&detailed.sentence_counts);
+        assert_eq!(summed.baseline_keystrokes as usize, detailed.metrics.baseline_keystrokes);
+        assert_eq!(summed.actual_keystrokes as usize, detailed.metrics.actual_keystrokes);
+        assert_eq!(summed.keystroke_opportunities as usize, detailed.metrics.keystroke_opportunities);
+        assert_eq!(summed.suggestions_shown as usize, detailed.metrics.suggestions_shown);
+        assert_eq!(summed.suggestions_accepted as usize, detailed.metrics.suggestions_accepted);
+        assert_eq!(summed.suggestions_mismatched as usize, detailed.metrics.suggestions_mismatched);
+        assert_eq!(summed.suggestions_prefix_hit as usize, detailed.metrics.suggestions_prefix_hit);
+        assert_eq!(summed.next_word_opportunities as usize, detailed.metrics.next_word_opportunities);
+        assert_eq!(summed.next_word_top1_hits as usize, detailed.metrics.next_word_top1_hits);
+        assert_eq!(summed.next_word_top3_hits as usize, detailed.metrics.next_word_top3_hits);
+        assert_eq!(summed.mid_word_opportunities as usize, detailed.metrics.mid_word_opportunities);
+        assert_eq!(summed.mid_word_completed_words as usize, detailed.metrics.mid_word_completed_words);
+        assert_eq!(summed.llm_next_word_answers, detailed.metrics.llm_next_word.answers as u64);
+        assert_eq!(summed.blended_next_word_answers, detailed.metrics.blended_next_word.answers as u64);
 
         // Also verify mock platform document + headless renderer counters directly.
         let mut plat = MockPlatformAdapter::new(AppCategory::Chat, "whatsapp.exe");
