@@ -576,27 +576,36 @@ pub fn is_sensitive_chunk(chunk: &str) -> bool {
 /// `true` if `text` talks about a password and holds something that may be one: a digit, a mark or
 /// a capital inside a word. A password of small letters alone looks like any other word.
 pub fn names_a_password(text: &str) -> bool {
-    let names_one = |word: &str| {
-        // Folded, because SIFREM typed without Turkish letters has a dotless i when lowercased.
-        let plain = ascii_fold_tr(&tr_to_lowercase(word));
-        ["sifre", "parola", "password"].iter().any(|w| plain.contains(w))
-    };
-    if !names_one(text) {
+    if word_for_password(text).is_none() {
         return false;
     }
     // In a text of capitals alone they say nothing.
     let shouted = !text.chars().any(char::is_lowercase);
     let mut starts_sentence = true;
-    text.split(|c: char| c.is_whitespace() || matches!(c, ':' | '='))
-        .filter(|word| !word.is_empty())
+    password_text_words(text)
         .any(|word| {
             let first = std::mem::replace(
                 &mut starts_sentence,
                 word.ends_with(['.', '!', '?', '\u{2026}']),
             );
             looks_like_a_password(word)
-                || (!first && !shouted && !names_one(word) && is_oddly_capitalised(word))
+                || (!first && !shouted && word_for_password(word).is_none() && is_oddly_capitalised(word))
         })
+}
+
+/// The word in `text` that means password, with whatever ending it has.
+pub(crate) fn word_for_password(text: &str) -> Option<&str> {
+    password_text_words(text).find(|word| {
+        // Folded, because SIFREM typed without Turkish letters has a dotless i when lowercased.
+        let plain = ascii_fold_tr(&tr_to_lowercase(word));
+        ["sifre", "parola", "password"].iter().any(|w| plain.contains(w))
+    })
+}
+
+/// Words the way they stand in `şifrem:Zumrut` and `parola = Zumrut`.
+fn password_text_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, ':' | '='))
+        .filter(|word| !word.is_empty())
 }
 
 /// A digit, a mark or a capital inside the word.

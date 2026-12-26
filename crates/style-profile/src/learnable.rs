@@ -6,7 +6,7 @@
 
 use core_types::words_of;
 
-use crate::pii::{is_sensitive_chunk, names_a_password};
+use crate::pii::{is_sensitive_chunk, names_a_password, word_for_password};
 
 /// How many words before a word are kept with it.
 const CONTEXT_WORDS: usize = 3;
@@ -43,27 +43,47 @@ pub fn learnable_words(text: &str) -> Vec<LearnableWord> {
 
 /// The words in front of the stretch `text` ends with; that one may still be unfinished. `None`
 /// if it is already sensitive. Words behind something sensitive do not reach across it.
+///
+/// A space at the front of `text` stands for something that was not read, such as after a click
+/// into the middle. The word behind it is left out, for it may be the password after "şifrem:".
 #[must_use]
 pub fn context_of_chunk(text: &str) -> Option<Vec<String>> {
     let chunk = last_chunk(text);
-    let before = text[..text.len() - chunk.len()].split_whitespace().rev();
-    let mut earlier: Vec<&str> = before.take(CONTEXT_CHUNKS).collect();
+    let mut before = text[..text.len() - chunk.len()].split_whitespace().rev();
+    let mut earlier: Vec<&str> = before.by_ref().take(CONTEXT_CHUNKS).collect();
     earlier.reverse();
+    let behind_unread = text.starts_with(char::is_whitespace) && before.next().is_none();
+    if behind_unread && earlier.is_empty() {
+        return None;
+    }
     // In reading order, because a password may be known only by the word in front of it.
     let mut context: Vec<String> = Vec::new();
-    for part in earlier {
-        if is_sensitive_behind(&context, part) {
+    // The last word for a password and how many words came after it. Kept apart from the context,
+    // which starts over at a rejected word: in "şifrem GitHub için …" the password is yet to come.
+    let mut named: Option<(&str, usize)> = behind_unread.then_some(("şifre", 0));
+    for (i, part) in earlier.into_iter().enumerate() {
+        let rejected = (behind_unread && i == 0) || is_sensitive_behind(named, &context, part);
+        let words = words_of(part);
+        named = match word_for_password(part) {
+            Some(word) => Some((word, 0)),
+            None => named
+                .map(|(word, after)| (word, after + words.len()))
+                .filter(|&(_, after)| after < CONTEXT_WORDS),
+        };
+        if rejected {
             context.clear();
             continue;
         }
-        context.extend(words_of(part));
+        context.extend(words);
         context.drain(..context.len().saturating_sub(CONTEXT_WORDS));
     }
-    (!is_sensitive_behind(&context, chunk)).then_some(context)
+    (!is_sensitive_behind(named, &context, chunk)).then_some(context)
 }
 
-fn is_sensitive_behind(context: &[String], chunk: &str) -> bool {
-    is_sensitive_chunk(chunk) || names_a_password(&format!("{} {chunk}", context.join(" ")))
+fn is_sensitive_behind(named: Option<(&str, usize)>, context: &[String], chunk: &str) -> bool {
+    is_sensitive_chunk(chunk)
+        || names_a_password(&format!("{} {chunk}", context.join(" ")))
+        || named.is_some_and(|(word, _)| names_a_password(&format!("{word} {chunk}")))
 }
 
 fn last_chunk(text: &str) -> &str {
@@ -128,5 +148,46 @@ mod tests {
         assert_eq!(learned("parolam kiraz_agaci oldu bugün"), pairs(&[("oldu", "bugün")]));
         assert_eq!(learned("yeni şifrem Kiraz!Agac# oldu"), pairs(&[("", "oldu")]));
         assert_eq!(context_of_chunk("parolam kiraz_agaci ol"), Some(vec![]));
+    }
+
+    #[test]
+    fn a_rejected_word_does_not_hide_that_a_password_was_named() {
+        for (text, secret) in [
+            ("WhatsApp şifrem kirazli77", "kirazli77"),
+            ("yeni iPhone parolam mavikapi1987", "mavikapi1987"),
+            ("PS5 şifrem kirazli77", "kirazli77"),
+            ("bizim NETFLIX şifresi kirazli77", "kirazli77"),
+            ("yeni şifrem GitHub için kirazli77", "kirazli77"),
+            ("parolam YouTube tarafında mavikapi1987", "mavikapi1987"),
+        ] {
+            assert_eq!(learned(text), [], "{text}");
+            assert!(names_a_password(text), "the sentence is not remembered: {text}");
+            // Nor is it the word in front of the next one.
+            let next = learned(&format!("{text} oldu"));
+            assert!(next.iter().all(|(prev, _)| !prev.contains(secret)), "{next:?}");
+        }
+        // Three words later it is over, and everyday words are learned all along.
+        assert_eq!(
+            learned("şifrem GitHub için dün değişti win32"),
+            pairs(&[("için dün değişti", "win32")])
+        );
+        assert_eq!(learned("NETFLIX şifresi değişti"), pairs(&[("NETFLIX şifresi", "değişti")]));
+        assert_eq!(learned("ŞİFREMİ UNUTTUM YARDIM"), pairs(&[("ŞİFREMİ UNUTTUM", "YARDIM")]));
+    }
+
+    #[test]
+    fn behind_unread_text_the_first_word_is_neither_learned_nor_context() {
+        // A space at the front says that something stands there, maybe "şifrem:".
+        for text in [" zumrut2026", " zumrutkale", " benim zumrut2026", " benim yeni zumrut2026"] {
+            assert_eq!(learned(text), [], "{text}");
+        }
+        assert_eq!(learned(" zumrutkale oldu"), pairs(&[("", "oldu")]));
+        assert_eq!(learned(" zumrut2026 oldu bugün"), pairs(&[("oldu", "bugün")]));
+        assert_eq!(context_of_chunk(" zumrutkale ol"), Some(vec![]));
+        assert_eq!(context_of_chunk(" zumrut"), None);
+        // Everyday words go on right after it, and names with digits three words later.
+        assert_eq!(learned(" dün akşam eve win32"), pairs(&[("akşam eve", "win32")]));
+        // An empty box has no space at the front; nothing is missing there.
+        assert_eq!(learned("win32"), pairs(&[("", "win32")]));
     }
 }
