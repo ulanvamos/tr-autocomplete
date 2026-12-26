@@ -48,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::hook::monotonic_now_ms;
+use crate::asking::{end_worker, is_settled, AskAgain};
 use crate::classic_edit;
 use crate::policy::{
     classify_app_category, is_chromium_or_electron, is_fullscreen_game, is_process_denylisted,
@@ -57,14 +58,6 @@ use crate::policy::{
 /// How long the first key after a focus change waits to learn whether it may be read. Without it
 /// that letter would be lost, and what follows would look like a word of its own.
 const VERIFY_WAIT: Duration = Duration::from_millis(150);
-
-/// Longest wait for the worker when TR Flow ends.
-const END_WAIT: Duration = Duration::from_secs(2);
-
-/// How long the first answer counts that nothing can be written in the window in front.
-const ASK_AGAIN_MS: u64 = 300;
-/// How often that time doubles.
-const ASK_AGAIN_DOUBLINGS: u32 = 4;
 
 /// Standard Win32 `ES_PASSWORD` Edit control window style bit (`0x0020`).
 pub const ES_PASSWORD_STYLE: i32 = 0x0020;
@@ -169,31 +162,14 @@ struct CachedFocus {
     state: FocusState,
     stage1: Option<Arc<Stage1Info>>,
     dark_theme: Option<bool>,
-    /// When the answer came or was last asked for again.
-    asked_at_ms: u64,
-    /// How often it was asked for again since the focus changed.
-    asked_again: u32,
+    again: AskAgain,
 }
 
 impl CachedFocus {
     fn store(&mut self, answer: CachedFocus) {
         let same_focus = (self.hwnd, self.generation) == (answer.hwnd, answer.generation);
-        let asked_again = if same_focus { self.asked_again } else { 0 };
-        *self = CachedFocus { asked_again, ..answer };
-    }
-
-    /// Whether to ask again now that a key was typed where nothing seems to be written. A browser
-    /// that was still loading, or an answer that failed, would otherwise silence a field until the
-    /// focus changes. Asked ever less often, since most such places really are none.
-    fn ask_again(&mut self, now_ms: u64) -> bool {
-        let settled = self.state.focus_verified || self.state.is_password || self.state.is_denylisted;
-        let pause = ASK_AGAIN_MS << self.asked_again.min(ASK_AGAIN_DOUBLINGS);
-        if settled || now_ms.saturating_sub(self.asked_at_ms) < pause {
-            return false;
-        }
-        self.asked_at_ms = now_ms;
-        self.asked_again += 1;
-        true
+        let again = if same_focus { self.again.answered(answer.again) } else { answer.again };
+        *self = CachedFocus { again, ..answer };
     }
 }
 
@@ -309,7 +285,7 @@ impl UiaWorker {
 
         if let Some(state) = self.cached_focus(fg_hwnd, cur_gen, menu_open) {
             let again = |mut cache: std::sync::MutexGuard<'_, CachedFocus>| {
-                cache.ask_again(monotonic_now_ms())
+                !is_settled(&cache.state) && cache.again.is_due(monotonic_now_ms())
             };
             if self.cache.0.lock().is_ok_and(again) {
                 // Nobody waits for it: this key stays unread, a later one finds the new answer.
@@ -465,23 +441,6 @@ impl Drop for UiaWorker {
     }
 }
 
-/// Ends the thread behind `tx`. One that waits for a program that hangs is left behind: it ends with
-/// the process, which would otherwise stay and keep TR Flow from being started again.
-fn end_worker<T>(stop: &AtomicBool, tx: &Sender<T>, shutdown: T, handle: JoinHandle<()>) {
-    stop.store(true, Ordering::Release);
-    // Wakes it if it waits for a request; with a full queue it is awake anyway.
-    let _ = tx.try_send(shutdown);
-    let deadline = Instant::now() + END_WAIT;
-    while !handle.is_finished() {
-        if Instant::now() >= deadline {
-            warn!("the UIA worker did not end in time");
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    let _ = handle.join();
-}
-
 /// Lock-free handle used by the WinEvent callback to fail-closed immediately on focus change
 /// and schedule async Stage-2 UIA verification.
 #[derive(Clone)]
@@ -626,8 +585,7 @@ fn uia_worker_loop(
                             state,
                             stage1: Some(stage1),
                             dark_theme,
-                            asked_at_ms: monotonic_now_ms(),
-                            asked_again: 0,
+                            again: AskAgain::since(monotonic_now_ms()),
                         });
                         cv.notify_all();
                     }
@@ -1334,96 +1292,6 @@ mod tests {
                 is_editable_control: true,
                 is_read_only: false,
             }),
-        }
-    }
-
-    /// Whether a worker that takes `each` for a request ends within three seconds, with its queue full.
-    fn ends_in_time(each: Duration) -> bool {
-        let (tx, rx) = bounded::<u32>(4);
-        let stop = Arc::new(AtomicBool::new(false));
-        let seen = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            // Busy already while the queue fills up.
-            thread::sleep(each);
-            while let Ok(request) = rx.recv() {
-                if seen.load(Ordering::Acquire) || request == 0 {
-                    break;
-                }
-                thread::sleep(each);
-            }
-        });
-        while tx.try_send(1).is_ok() {}
-        let (done, wait) = bounded(1);
-        thread::spawn(move || {
-            end_worker(&stop, &tx, 0, handle);
-            let _ = done.send(());
-        });
-        wait.recv_timeout(Duration::from_secs(3)).is_ok()
-    }
-
-    #[test]
-    fn ending_does_not_wait_for_a_full_queue_or_a_program_that_hangs() {
-        assert!(ends_in_time(Duration::from_millis(50)), "full queue");
-        assert!(ends_in_time(Duration::from_secs(60)), "program that hangs");
-    }
-
-    /// Types for `ms` with a key every 30 ms and returns when it was asked again. `answer` is what the
-    /// application says then.
-    fn asked_while_typing(cache: &mut CachedFocus, ms: u64, answer: &UiaFocusProbe) -> Vec<u64> {
-        let mut asked = Vec::new();
-        for now in (0..ms).step_by(30) {
-            if cache.ask_again(now) {
-                asked.push(now);
-                cache.store(answer_at(now, answer));
-            }
-        }
-        asked
-    }
-
-    fn answer_at(now: u64, probe: &UiaFocusProbe) -> CachedFocus {
-        CachedFocus {
-            hwnd: 1,
-            generation: 7,
-            state: evaluate_focus_gate(probe),
-            asked_at_ms: now,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn a_field_taken_for_something_else_at_first_is_recognised_later() {
-        let ready = valid_probe();
-        let silent = UiaFocusProbe { uia_verified: None, ..valid_probe() };
-        let mut page = valid_probe();
-        page.uia_verified.as_mut().unwrap().is_editable_control = false;
-        for first in [silent, page] {
-            let mut cache = answer_at(0, &first);
-            assert!(!cache.state.can_suggest());
-            let asked = asked_while_typing(&mut cache, 2_000, &ready);
-            assert_eq!(asked, [300], "once, not with every key");
-            assert!(cache.state.can_suggest());
-        }
-    }
-
-    #[test]
-    fn where_nothing_can_be_written_it_is_asked_ever_less_often() {
-        let silent = UiaFocusProbe { uia_verified: None, ..valid_probe() };
-        let asked = asked_while_typing(&mut answer_at(0, &silent), 60_000, &silent);
-        assert!((5..=20).contains(&asked.len()), "{asked:?}");
-        assert!(asked.windows(2).last().unwrap().iter().max().unwrap() - asked[asked.len() - 2] >= 4_000);
-        // Another window starts from the beginning.
-        let mut cache = answer_at(60_000, &silent);
-        assert!(cache.ask_again(60_300));
-    }
-
-    #[test]
-    fn passwords_and_forbidden_programs_are_not_asked_about_again() {
-        let mut password = valid_probe();
-        password.uia_verified.as_mut().unwrap().is_password_property = true;
-        let title = UiaFocusProbe { window_title: "Şifre".into(), ..valid_probe() };
-        let editor = UiaFocusProbe { process_name: "code.exe".into(), ..valid_probe() };
-        for probe in [password, title, editor, valid_probe()] {
-            assert_eq!(asked_while_typing(&mut answer_at(0, &probe), 60_000, &probe), []);
         }
     }
 
