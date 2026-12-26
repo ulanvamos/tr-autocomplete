@@ -58,6 +58,9 @@ use crate::policy::{
 /// that letter would be lost, and what follows would look like a word of its own.
 const VERIFY_WAIT: Duration = Duration::from_millis(150);
 
+/// Longest wait for the worker when TR Flow ends.
+const END_WAIT: Duration = Duration::from_secs(2);
+
 /// How long the first answer counts that nothing can be written in the window in front.
 const ASK_AGAIN_MS: u64 = 300;
 /// How often that time doubles.
@@ -243,6 +246,7 @@ pub struct UiaWorker {
     cache: Arc<(Mutex<CachedFocus>, Condvar)>,
     /// Generation already waited for, so that a slow window costs the wait only once.
     waited_for: AtomicU64,
+    stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -253,6 +257,8 @@ impl UiaWorker {
         let generation = Arc::new(AtomicU64::new(1));
         let cache = Arc::new((Mutex::new(CachedFocus::default()), Condvar::new()));
 
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
         let worker_gen = Arc::clone(&generation);
         let worker_menu = Arc::clone(&is_menu_open);
         let worker_cache = Arc::clone(&cache);
@@ -260,7 +266,7 @@ impl UiaWorker {
         let handle = thread::Builder::new()
             .name("win-platform-uia".into())
             .spawn(move || {
-                uia_worker_loop(rx, worker_gen, worker_menu, worker_cache);
+                uia_worker_loop(rx, worker_stop, worker_gen, worker_menu, worker_cache);
             })
             .map_err(|e| CoreError::Platform(format!("failed to spawn UIA MTA worker: {e}")))?;
 
@@ -270,6 +276,7 @@ impl UiaWorker {
             is_menu_open,
             cache,
             waited_for: AtomicU64::new(0),
+            stop,
             handle: Some(handle),
         })
     }
@@ -452,11 +459,27 @@ impl UiaWorker {
 
 impl Drop for UiaWorker {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(UiaRequest::Shutdown);
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            end_worker(&self.stop, &self.tx, UiaRequest::Shutdown, handle);
         }
     }
+}
+
+/// Ends the thread behind `tx`. One that waits for a program that hangs is left behind: it ends with
+/// the process, which would otherwise stay and keep TR Flow from being started again.
+fn end_worker<T>(stop: &AtomicBool, tx: &Sender<T>, shutdown: T, handle: JoinHandle<()>) {
+    stop.store(true, Ordering::Release);
+    // Wakes it if it waits for a request; with a full queue it is awake anyway.
+    let _ = tx.try_send(shutdown);
+    let deadline = Instant::now() + END_WAIT;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            warn!("the UIA worker did not end in time");
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
 }
 
 /// Lock-free handle used by the WinEvent callback to fail-closed immediately on focus change
@@ -510,6 +533,7 @@ impl Drop for ComMtaGuard {
 
 fn uia_worker_loop(
     rx: crossbeam_channel::Receiver<UiaRequest>,
+    stop: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     is_menu_open: Arc<AtomicBool>,
     cache: Arc<(Mutex<CachedFocus>, Condvar)>,
@@ -524,6 +548,10 @@ fn uia_worker_loop(
     }
 
     while let Ok(req) = rx.recv() {
+        // What still waits no longer matters, and the request to end may not have found room.
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         match req {
             UiaRequest::Shutdown => break,
             UiaRequest::VerifyFocus {
@@ -1307,6 +1335,36 @@ mod tests {
                 is_read_only: false,
             }),
         }
+    }
+
+    /// Whether a worker that takes `each` for a request ends within three seconds, with its queue full.
+    fn ends_in_time(each: Duration) -> bool {
+        let (tx, rx) = bounded::<u32>(4);
+        let stop = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            // Busy already while the queue fills up.
+            thread::sleep(each);
+            while let Ok(request) = rx.recv() {
+                if seen.load(Ordering::Acquire) || request == 0 {
+                    break;
+                }
+                thread::sleep(each);
+            }
+        });
+        while tx.try_send(1).is_ok() {}
+        let (done, wait) = bounded(1);
+        thread::spawn(move || {
+            end_worker(&stop, &tx, 0, handle);
+            let _ = done.send(());
+        });
+        wait.recv_timeout(Duration::from_secs(3)).is_ok()
+    }
+
+    #[test]
+    fn ending_does_not_wait_for_a_full_queue_or_a_program_that_hangs() {
+        assert!(ends_in_time(Duration::from_millis(50)), "full queue");
+        assert!(ends_in_time(Duration::from_secs(60)), "program that hangs");
     }
 
     /// Types for `ms` with a key every 30 ms and returns when it was asked again. `answer` is what the
