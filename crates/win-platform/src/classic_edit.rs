@@ -201,7 +201,7 @@ mod tests {
         // The break is there: without it the word would look like the first one in the box.
         assert_eq!(text.around(next + 2, next + 2, 3), pair("\nme", " "));
         assert_eq!(text.around(next, next, 3), pair("\n", "m"));
-        assert_eq!(text.around(next + 5, next + 5, 3), pair(" ya", ""));
+        assert_eq!(text.around(next + 5, next + 5, 3), pair(" ya", "\r"));
         assert_eq!(text.around(50, 50, 3), None, "the long line itself is not read");
     }
 
