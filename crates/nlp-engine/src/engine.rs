@@ -155,11 +155,10 @@ fn finished_words_lower(state: &InputState) -> Vec<String> {
                 || (c.is_whitespace() && finished[..at].ends_with(['.', '!', '?']))
         })
         .map_or(0, |(at, c)| at + c.len_utf8());
-    style_profile::context_of_chunk(&finished[start..])
-        .unwrap_or_default()
-        .iter()
-        .map(|w| tr_to_lowercase(w))
-        .collect()
+    // Judged with the sentence before, which may have named a password.
+    let words = style_profile::context_of_chunk(finished).unwrap_or_default();
+    let of_sentence = core_types::words_of(&finished[start..]).len();
+    words[words.len().saturating_sub(of_sentence)..].iter().map(|w| tr_to_lowercase(w)).collect()
 }
 
 /// Session recency cache tracking words and bigrams recently typed by the user.
@@ -3136,6 +3135,13 @@ mod tests {
         assert_eq!(seen("bana ayse.yil"), ["bana"]);
         assert!(seen("bana ayse.yilmaz@ornek.com ").is_empty());
         assert_eq!(seen("bana ayse.yilmaz@ornek.com yaz "), ["yaz"]);
+        for text in [
+            "WhatsApp şifrem kirazli77 ",
+            "Yeni şifrem değişti! kirazli77 ",
+            " kirazli77 ",
+        ] {
+            assert!(!seen(text).contains(&"kirazli77".to_string()), "{text}");
+        }
     }
 
     #[test]
