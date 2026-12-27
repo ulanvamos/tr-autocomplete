@@ -56,9 +56,17 @@ impl InputState {
         self.gap = Some(self.buffer.len());
     }
 
-    /// Keeps the gap at the end when the text behind it is deleted.
+    /// Keeps the gap at the end when the text behind it is deleted, and between two letters when
+    /// NFC joins what stood on both sides of it. The joined letter then counts as before the gap:
+    /// part of it may not have been read, so it must not pass as known.
     fn clamp_gap(&mut self) {
-        self.gap = self.gap.map(|at| at.min(self.buffer.len()));
+        self.gap = self.gap.map(|at| {
+            let mut at = at.min(self.buffer.len());
+            while !self.buffer.is_char_boundary(at) {
+                at += 1;
+            }
+            at
+        });
     }
 
     /// Returns a zero-allocation slice covering the trailing `count` extended grapheme clusters.
@@ -156,6 +164,7 @@ impl InputState {
             let nfc: String = self.buffer.nfc().collect();
             self.buffer = nfc;
         }
+        self.clamp_gap();
         if !self.buffer.is_empty() {
             self.trim_to_capacity();
         }
@@ -374,6 +383,7 @@ impl InputState {
                     self.buffer = nfc;
                 }
             }
+            self.clamp_gap();
             self.trim_to_capacity();
         }
         self.last_accepted = Some(edit);
@@ -514,6 +524,32 @@ fn extract_last_n_words(slice: &str, n: usize, lowercase: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_joining_the_letter_before_a_gap_does_not_break_the_whole_text() {
+        // Typed: the mark arrives right behind the gap and the two become one letter.
+        let mut st = InputState::new();
+        st.push_text("cafe");
+        st.note_gap();
+        st.push_text("\u{301}");
+        assert_eq!(st.whole_text(), "");
+        st.push_text(" bar");
+        assert_eq!(st.whole_text(), " bar");
+
+        // Accepted: the same join, and letters of several bytes replacing the end.
+        for (replaced_chars, inserted_text) in [(0, "\u{301}"), (1, "ş")] {
+            let mut st = InputState::new();
+            st.push_text("cafe");
+            st.note_gap();
+            st.record_accepted(AcceptedEdit {
+                previous_text: "cafe"[4 - replaced_chars..].into(),
+                inserted_text: inserted_text.into(),
+                replaced_chars,
+                timestamp_ms: 0,
+            });
+            assert_eq!(st.whole_text(), "");
+        }
+    }
 
     #[test]
     fn a_space_of_several_bytes_does_not_break_the_finished_text() {
