@@ -1,0 +1,26 @@
+# Separate Synthetic Personal Tuning Dataset (for selecting kNN hyperparameters)
+# Format: <phase:learn|eval>\t<session:1..4>\t<domain:chat|email|tech>\t<sentence>
+learn	1	tech	Sabah Bora ile AtlasDB şemasını gözden geçirdik
+learn	1	tech	FırtınaSDK paketini yeni sürüme güncelledim
+learn	1	tech	LaleUI bileşenlerini test ortamına aldım
+learn	1	email	Teklif dosyasını Selin'e gönderdim
+learn	1	chat	Akşam Bora ile spora gideceğiz
+learn	1	tech	AtlasDB bağlantısında zaman aşımı oluştu
+learn	2	tech	Bugün FırtınaSDK örneklerini yeniledim
+learn	2	tech	LaleUI tarafında tema renklerini düzelttim
+learn	2	email	Sözleşme metnini Bora'ya gönderdim
+learn	2	tech	AtlasDB sorgularını hızlandırmak için indeks ekledim
+learn	3	tech	Öğleden sonra FırtınaSDK belgelerini yazdım
+learn	3	email	Fatura bilgilerini Selin'e gönderdim
+eval	4	tech	Yarın AtlasDB yedeklerini doğrulayacağım
+eval	4	tech	Bugün FırtınaSDK tarafında hata giderdim
+eval	4	tech	Sabah LaleUI menüsünü sadeleştirdim
+eval	4	email	Yeni planı Bora'ya gönderdim
+eval	4	email	Güncel raporu Selin'e gönderdim
+eval	4	chat	Yarın akşam Selin ile yemeğe çıkacağız
+eval	4	tech	Ekip olarak AtlasDB geçişini bitirdik
+eval	4	tech	Yeni sürümde FırtınaSDK hızını artırdım
+eval	4	tech	Bugün LaleUI performansını ölçtüm
+eval	4	chat	Bugün işler beklediğimden hızlı bitti
+eval	4	email	Geri dönüşünüz için teşekkür ederim
+eval	4	tech	Sistem kaynakları normal seviyede çalışıyor

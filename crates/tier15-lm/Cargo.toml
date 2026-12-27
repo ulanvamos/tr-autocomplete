@@ -7,7 +7,10 @@ description = "Pure-Rust in-process GGUF Q8_0 Tier-1.5 Turkish autocomplete & em
 
 [dependencies]
 core-types = { workspace = true }
+bincode = { workspace = true }
 clap = { workspace = true }
 memmap2 = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 unicode-normalization = { workspace = true }

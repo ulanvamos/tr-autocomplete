@@ -123,9 +123,11 @@ pub(crate) fn rank_deasciify_candidates_with_context(
             } else {
                 1.0
             };
-            let s = (kn_prob * order_boost * domain_multiplier(cand.domain_flags, app)
-                + 0.20 * style_boost)
-                .max(0.0);
+            let s = crate::engine::apply_v2_style_boost(
+                kn_prob * order_boost * domain_multiplier(cand.domain_flags, app),
+                style_boost,
+                0.20,
+            );
             (s, kn_order)
         } else {
             let prior =
@@ -179,7 +181,10 @@ pub(crate) fn rank_deasciify_candidates_with_context(
                 } else {
                     1.0
                 };
-                ((kn_prob * order_boost + 0.20 * style_boost).max(0.0), kn_order)
+                (
+                    crate::engine::apply_v2_style_boost(kn_prob * order_boost, style_boost, 0.20),
+                    kn_order,
+                )
             } else {
                 let lex_score = meta.score_for(app) as f32 / 1023.0;
                 let gen_score = meta.general_ppm as f32 / 1023.0;

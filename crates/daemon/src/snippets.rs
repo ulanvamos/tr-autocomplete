@@ -103,10 +103,13 @@ impl SnippetStore {
 
     /// Permanently deletes every shortcut, including the file.
     pub fn clear_all(&mut self) -> Result<(), String> {
-        if let Ok(mut live) = self.shared.write() {
-            live.clear();
-        }
         let removed = secure_file::remove(&self.path);
+        // What is still in the file would be back at the next start, so it stays visible.
+        if removed.is_ok() {
+            if let Ok(mut live) = self.shared.write() {
+                live.clear();
+            }
+        }
         self.blocked &= removed.is_err();
         removed.and(secure_file::remove_set_aside(&self.path))
     }
@@ -194,6 +197,23 @@ mod tests {
             store.set("yeni", "x").unwrap();
             assert_eq!(SnippetStore::open(&path).list().len(), 1);
         }
+    }
+
+    #[test]
+    fn shortcuts_that_could_not_be_deleted_stay_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snippets.dat");
+        let mut store = SnippetStore::open(&path);
+        store.set("adres", "Cadde 12").unwrap();
+        // A directory in place of the file makes the deletion fail.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(store.clear_all().is_err());
+        assert_eq!(store.list()["adres"], "Cadde 12");
+
+        std::fs::remove_dir(&path).unwrap();
+        store.clear_all().unwrap();
+        assert!(store.list().is_empty());
     }
 
     #[test]

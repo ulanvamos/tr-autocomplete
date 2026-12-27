@@ -2,6 +2,7 @@
 //! - `TRFlow.exe` (native Windows GUI binary, `#![windows_subsystem = "windows"]`, zero CMD window)
 //! - `daemon.exe` (console CLI binary for developers & live logs)
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,7 @@ use win_platform::{AcceptKey, ListOpenKey, WinPlatformAdapter};
 
 use crate::apps::{AppInfo, RecentApps};
 use crate::snippets::SnippetStore;
+use crate::word_memory::{self, WordMemoryFile};
 use crate::config::{
     DaemonConfig, DEFAULT_GEMINI_PAUSE_DELAY_MS, DEFAULT_SEMANTIC_PAUSE_DELAY_MS,
 };
@@ -66,6 +68,83 @@ const CPU_SEMANTIC_TIMEOUT_MS: u64 = 450;
 
 /// How often finished downloads and newly selected models are picked up.
 const MODEL_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+/// Minimum typing inactivity gap before advancing the 3-session promotion counter automatically.
+const IDLE_SESSION_GAP: Duration = Duration::from_secs(30 * 60);
+/// Periodic interval for flushing dirty DPAPI-encrypted memory files to disk.
+const MEMORY_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Forgets all learned words, in memory and on disk. What can be deleted is, even if a part fails.
+fn reset_learned<P, E, S, R>(
+    controller: &mut DaemonController<P, E, S, R>,
+    word_file: &mut Option<WordMemoryFile>,
+) -> Result<(), String>
+where
+    P: PlatformAdapter,
+    E: SuggestionEngine,
+    S: StyleProfileStore,
+    R: OverlayRenderer,
+{
+    let mut errors = Vec::new();
+    if let Err(err) = controller.reset_style_profile() {
+        errors.push(format!("Stil profili: {err}"));
+    }
+    let removed = match word_file {
+        Some(file) => file.delete(),
+        // The built-in model is not there, but its file from before may be.
+        None => WordMemoryFile::delete_at(&WordMemoryFile::default_path()),
+    };
+    if let Err(err) = removed {
+        errors.push(format!("Kelime hafızası: {err}"));
+    }
+    if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
+}
+
+/// How long the first note of the tray is left alone. The next one takes its place.
+const NEXT_START_NOTE: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartText {
+    Consent,
+    Warning(String),
+}
+
+/// A note of the tray icon, and how long after the start it is shown.
+#[derive(Debug, PartialEq, Eq)]
+struct StartNote {
+    after: Duration,
+    text: StartText,
+}
+
+/// What the tray icon says after the start, in order.
+fn start_notes(asks_for_consent: bool, warning: Option<String>) -> VecDeque<StartNote> {
+    // Someone who used TR Flow without ever agreeing must not find out by chance.
+    let consent = asks_for_consent.then_some(StartText::Consent);
+    consent
+        .into_iter()
+        .chain(warning.map(StartText::Warning))
+        .enumerate()
+        .map(|(i, text)| StartNote { after: NEXT_START_NOTE * i as u32, text })
+        .collect()
+}
+
+/// Changes the service, its model, address or key, and what `cloud` says about them.
+fn set_cloud(
+    args: &CliArgs,
+    settings: &mut UserSettings,
+    cloud: &mut CloudChoice,
+    service: &str,
+    model: Option<String>,
+    custom_url: Option<String>,
+    key: Option<&str>,
+) -> Result<(), String> {
+    let changed = update_cloud_settings(settings, service, model, custom_url).and_then(|s| match key {
+        Some(key) => save_api_key(s.id, key),
+        None => Ok(()),
+    });
+    // At once: the page may ask for the list of models before the event loop comes round again.
+    *cloud = CloudChoice::from_settings(args, settings);
+    changed
+}
 
 /// Dashboard values that do not come from the controller.
 struct SnapshotExtras {
@@ -521,6 +600,23 @@ fn show_last_app(tray: &TrayService, recent: &RecentApps, settings: &UserSetting
     }));
 }
 
+/// Adds a word the user typed on the page to the word memory.
+fn pin_word(
+    agreed: bool,
+    model: Option<&BuiltinProvider>,
+    file: Option<&WordMemoryFile>,
+    word: &str,
+) -> Result<String, String> {
+    if !agreed {
+        return Err("Önce gizlilik metnini onaylaman gerekiyor; o zamana kadar kelime kaydedilmez."
+            .to_string());
+    }
+    match (model, file) {
+        (Some(model), Some(file)) => file.add(model, word),
+        _ => Err("Yerleşik model hazır değil.".to_string()),
+    }
+}
+
 /// Switches suggestions on or off for one program and remembers it.
 fn set_app_enabled<P, E, S, R>(
     controller: &mut DaemonController<P, E, S, R>,
@@ -776,8 +872,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             .map_err(|e| format!("Hafıza kapatılamadı: {e}"))?;
     }
     let builtin_path = resolve_cli_path(&args.builtin_model);
+    let mut word_file: Option<WordMemoryFile> = None;
     let builtin = match BuiltinProvider::open(&builtin_path, BUILTIN_RULES) {
-        Ok(model) => Some(Arc::new(model)),
+        Ok(model) => {
+            word_file = Some(WordMemoryFile::open(WordMemoryFile::default_path(), &model));
+            Some(Arc::new(model))
+        }
         Err(err) => {
             warn!(error = %err, "The built-in model is not available; using the dictionary alone");
             None
@@ -1064,15 +1164,10 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         }
     };
 
-    if !user_settings.onboarding_dismissed && (args.minimized || !should_open_dashboard) {
-        // Someone who used TR Flow without ever agreeing must not find out by chance.
-        tray.show_note(
-            "TR Flow onayını bekliyor",
-            "Öneriler çalışıyor ama yazdıkların hatırlanmıyor. Onay ekranını açmak için bu simgeye tıkla.",
-        );
-    } else if let Some(warning) = controller.check_startup_warnings() {
-        tray.show_warning_balloon("Windows Metin Önerileri Uyarısı", &warning);
-    }
+    let asks_for_consent =
+        !user_settings.onboarding_dismissed && (args.minimized || !should_open_dashboard);
+    let mut start_notes = start_notes(asks_for_consent, controller.check_startup_warnings());
+    let started_at = Instant::now();
 
     info!(
         gui_mode,
@@ -1095,6 +1190,7 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     let mut last_dashboard_sync = Instant::now();
     let mut last_usage_day_check = Instant::now();
     let mut last_activity_at = Instant::now();
+    let mut last_memory_flush = Instant::now();
     let mut last_metrics_sig = (0u64, 0u64, 0u64, 0u64);
 
     let mut restart: Option<PathBuf> = None;
@@ -1113,6 +1209,19 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
         if let Some(exe) = updater.take_ready() {
             restart = Some(exe);
             break 'event_loop;
+        }
+
+        while start_notes.front().is_some_and(|note| started_at.elapsed() >= note.after) {
+            match start_notes.pop_front().map(|note| note.text) {
+                Some(StartText::Consent) => tray.show_note(
+                    "TR Flow onayını bekliyor",
+                    "Öneriler çalışıyor ama yazdıkların hatırlanmıyor. Onay ekranını açmak için bu simgeye tıkla.",
+                ),
+                Some(StartText::Warning(text)) => {
+                    tray.show_warning_balloon("Windows Metin Önerileri Uyarısı", &text);
+                }
+                None => {}
+            }
         }
 
         while let Ok(cmd) = tray_rx.try_recv() {
@@ -1186,8 +1295,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                     tray.show_status_dialog(&summary);
                 }
                 TrayCommand::ResetProfile => {
-                    if let Err(err) = controller.reset_style_profile() {
-                        warn!(error = %err, "Failed to reset style profile");
+                    if let Err(err) = reset_learned(&mut controller, &mut word_file) {
+                        warn!(error = %err, "Failed to reset what was learned");
+                        tray.show_note("Yazma stili tam silinemedi", &err);
                     }
                 }
                 TrayCommand::Exit => {
@@ -1406,10 +1516,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         };
                         let _ = reply.send(resp);
                     }
-                    DashboardCommand::ResetProfile => {
-                        if let Err(err) = controller.reset_style_profile() {
-                            warn!(error = %err, "Failed to reset style profile from dashboard");
+                    DashboardCommand::ResetProfile { reply } => {
+                        let result = reset_learned(&mut controller, &mut word_file);
+                        if let Err(ref err) = result {
+                            warn!(error = %err, "Failed to reset what was learned");
                         }
+                        let _ = reply.send(result);
                     }
                     DashboardCommand::NotesUpdated => {
                         if let Some(ref rag) = rag_engine {
@@ -1424,12 +1536,15 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         key,
                         reply,
                     } => {
-                        let changed =
-                            update_cloud_settings(&mut user_settings, &service, model, custom_url)
-                                .and_then(|s| match key {
-                                    Some(key) => save_api_key(s.id, &key.0),
-                                    None => Ok(()),
-                                });
+                        let changed = set_cloud(
+                            &args,
+                            &mut user_settings,
+                            &mut cloud,
+                            &service,
+                            model,
+                            custom_url,
+                            key.as_ref().map(|key| key.0.as_str()),
+                        );
                         persist_settings(&user_settings);
                         cloud_changed = true;
                         let _ = reply.send(changed);
@@ -1455,8 +1570,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                                     .lock()
                                     .map_err(|_| "Not deposu kilitlenemedi".to_string())?
                                     .list();
+                                let tier15_mem = controller
+                                    .builtin_provider()
+                                    .map(|b| word_memory::export(b));
                                 serde_json::to_string_pretty(&serde_json::json!({
                                     "stil_profili": style,
+                                    "tier15_kelime_hafizasi": tier15_mem,
                                     "notlar_ve_yakalanan_cumleler": notes,
                                     "kisayollar": snippet_store.lock().map(|s| s.list()).unwrap_or_default(),
                                     "kullanim_istatistikleri": usage.export(),
@@ -1466,12 +1585,61 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                             });
                         let _ = reply.send(res);
                     }
+                    DashboardCommand::GetWordMemory { reply } => {
+                        let res = controller
+                            .style()
+                            .export_json()
+                            .map_err(|e| format!("Stil profili okunamadı: {e}"))
+                            .and_then(|style_json| {
+                                let style: serde_json::Value = serde_json::from_str(&style_json)
+                                    .map_err(|e| format!("Stil profili çözülemedi: {e}"))?;
+                                let tier15_active = controller.builtin_provider().is_some();
+                                let tier15 = controller
+                                    .builtin_provider()
+                                    .map(|b| b.memory_snapshot())
+                                    .unwrap_or_default();
+                                serde_json::to_string(&serde_json::json!({
+                                    "tier15_active": tier15_active,
+                                    "tier15": tier15,
+                                    "problem": word_file.as_ref().and_then(WordMemoryFile::problem),
+                                    "style": style,
+                                }))
+                                .map_err(|e| format!("Kelime hafızası hazırlanamadı: {e}"))
+                            });
+                        let _ = reply.send(res);
+                    }
+                    DashboardCommand::PinWord { word, reply } => {
+                        let res = pin_word(
+                            user_settings.onboarding_dismissed,
+                            controller.builtin_provider().map(Arc::as_ref),
+                            word_file.as_ref(),
+                            &word,
+                        );
+                        let _ = reply.send(res);
+                    }
+                    DashboardCommand::ForgetWord { word, reply } => {
+                        let removed = controller.forget_word(&word);
+                        let mut err_msg: Option<String> = None;
+                        if let Err(e) = controller.style().flush_if_dirty() {
+                            err_msg = Some(format!("Stil profili güncellenemedi: {e}"));
+                        }
+                        if let (Some(model), Some(file)) =
+                            (controller.builtin_provider(), &word_file)
+                        {
+                            if let Err(e) = file.save_forgotten(model) {
+                                err_msg = Some(e);
+                            }
+                        }
+                        let _ = reply.send(match err_msg {
+                            Some(e) => Err(e),
+                            None => Ok(removed),
+                        });
+                    }
                     DashboardCommand::ResetAllData { reply } => {
                         let mut errors: Vec<String> = Vec::new();
-                        if let Err(e) = controller.reset_style_profile() {
-                            errors.push(format!("Stil profili: {e}"));
+                        if let Err(e) = reset_learned(&mut controller, &mut word_file) {
+                            errors.push(e);
                         }
-                        controller.engine().clear_session_cache();
                         if let Err(e) = controller.forget_typing_context() {
                             errors.push(format!("Yazma bağlamı: {e}"));
                         }
@@ -1489,9 +1657,12 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
                         if let Err(e) = cleared {
                             errors.push(e);
                         }
+                        // Notes that could not be deleted are still there.
                         if let Some(ref rag) = rag_engine {
-                            rag.sync_documents(Vec::new());
+                            rag.sync_documents(collect_rag_docs(&notes_store));
                         }
+                        // The built-in model keeps a copy of its own.
+                        share_notes(&notes_store);
                         if let Err(e) = delete_vector_cache() {
                             errors.push(format!("Vektör önbelleği: {e}"));
                         }
@@ -1545,6 +1716,9 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             idle_poll_timeout
         };
         if let Some(action) = controller.platform_mut().recv_event_timeout(poll_timeout) {
+            if last_activity_at.elapsed() >= IDLE_SESSION_GAP {
+                controller.start_new_session();
+            }
             last_activity_at = Instant::now();
             // Read before the key is handled: Enter may move the focus and empty the buffer.
             let sentence = auto_rag_enabled
@@ -1647,6 +1821,18 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
             usage.absorb(&metrics, local_day());
         }
         usage.save_if_due();
+
+        if last_memory_flush.elapsed() >= MEMORY_FLUSH_INTERVAL {
+            last_memory_flush = Instant::now();
+            if let Err(err) = controller.style().flush_in_background() {
+                warn!(error = %err, "Failed periodic flush of style profile");
+            }
+            if let (Some(model), Some(file)) = (controller.builtin_provider(), &word_file) {
+                if let Err(err) = file.save_in_background(model) {
+                    warn!(error = %err, "Failed periodic flush of Tier-1.5 word memory");
+                }
+            }
+        }
 
         // Activate newly installed or selected models without a restart.
         if reload_pending && last_reload_check.elapsed() >= MODEL_RELOAD_INTERVAL {
@@ -1755,6 +1941,11 @@ fn run_daemon(args: CliArgs, gui_mode: bool) -> Result<(), String> {
     if let Err(err) = controller.style().flush_if_dirty() {
         warn!(error = %err, "Failed to flush style profile on shutdown");
     }
+    if let (Some(model), Some(file)) = (controller.builtin_provider(), &word_file) {
+        if let Err(err) = file.save(model) {
+            warn!(error = %err, "Failed to flush Tier-1.5 word memory on shutdown");
+        }
+    }
     tray.shutdown();
     if let Some(exe) = restart {
         let started = std::process::Command::new(&exe)
@@ -1817,6 +2008,50 @@ pub fn run_app(gui_mode: bool) -> ExitCode {
 mod tests {
     use super::*;
     use crate::config::DEFAULT_SETTLE_DELAY_MS;
+
+    #[test]
+    fn no_word_is_added_before_the_user_agrees() {
+        let err = pin_word(false, None, None, "zorbukale").unwrap_err();
+        assert!(err.contains("onay"), "{err}");
+        let err = pin_word(true, None, None, "zorbukale").unwrap_err();
+        assert_eq!(err, "Yerleşik model hazır değil.");
+    }
+
+    #[test]
+    fn the_question_for_consent_does_not_swallow_the_warning() {
+        let texts = |consent, warning: Option<&str>| -> Vec<StartText> {
+            start_notes(consent, warning.map(Into::into)).into_iter().map(|n| n.text).collect()
+        };
+        let warning = || StartText::Warning("uyarı".into());
+        assert_eq!(texts(false, None), []);
+        assert_eq!(texts(false, Some("uyarı")), [warning()]);
+        assert_eq!(texts(true, None), [StartText::Consent]);
+        assert_eq!(texts(true, Some("uyarı")), [StartText::Consent, warning()]);
+
+        // The first at once, the second only when the first has had its time.
+        let after: Vec<_> = start_notes(true, Some("uyarı".into())).iter().map(|n| n.after).collect();
+        assert_eq!(after, [Duration::ZERO, NEXT_START_NOTE]);
+    }
+
+    #[test]
+    fn a_changed_service_is_the_one_asked_for_its_models_right_away() {
+        // With the key given like this, none is read from the disk.
+        let args = CliArgs::try_parse_from(["TRFlow", "--gemini-api-key", "deneme"]).unwrap();
+        let mut settings = UserSettings::default();
+        let mut cloud = CloudChoice {
+            service: cloud_service(CUSTOM_SERVICE_ID).unwrap(),
+            model: "eski".into(),
+            custom_url: "http://localhost:1/v1".into(),
+            key: Some("eski".into()),
+            key_unreadable: false,
+            agreed: true,
+        };
+        let url = "http://localhost:2/v1";
+        set_cloud(&args, &mut settings, &mut cloud, "gemini", Some("yeni".into()), Some(url.into()), None)
+            .unwrap();
+        assert_eq!((cloud.service.id, cloud.model.as_str()), ("gemini", "yeni"));
+        assert_eq!((cloud.custom_url.as_str(), cloud.key.as_deref()), (url, Some("deneme")));
+    }
 
     #[test]
     fn cli_accept_key_and_presets_parse_cleanly() {

@@ -19,6 +19,7 @@ pub mod snippets;
 pub mod tray;
 pub mod update;
 pub mod usage;
+pub mod word_memory;
 
 pub use config::{
     DaemonConfig, DEFAULT_GEMINI_PAUSE_DELAY_MS, DEFAULT_SEMANTIC_PAUSE_DELAY_MS,

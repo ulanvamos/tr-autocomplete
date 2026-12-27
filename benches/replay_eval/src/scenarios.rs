@@ -125,11 +125,21 @@ pub fn build_scenarios() -> Vec<ReplayScenario> {
     ]
 }
 
+/// Which half of each loaded domain file to evaluate (`All`, `First` = tune, `Second` = val).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DevSplit {
+    #[default]
+    All,
+    First,
+    Second,
+}
+
 /// Loads the 4 held-out domain evaluation sets (`chat.txt`, `email_formal.txt`, `tech.txt`,
-/// `general.txt`) from `heldout_dir`.
-pub fn load_heldout_scenarios(
+/// `general.txt`) from `heldout_dir` with an optional deterministic first/second half split.
+pub fn load_heldout_scenarios_split(
     heldout_dir: &Path,
     limit_per_domain: Option<usize>,
+    split: DevSplit,
 ) -> Result<Vec<ReplayScenario>, String> {
     let specs: &[(&'static str, &'static str, &'static str, AppCategory, &'static str)] = &[
         (
@@ -207,6 +217,17 @@ pub fn load_heldout_scenarios(
                 "Held-out file '{}' contained zero valid test sentences",
                 path.display()
             ));
+        }
+
+        if cases.len() >= 2 {
+            let mid = cases.len() / 2;
+            match split {
+                DevSplit::All => {}
+                DevSplit::First => cases.truncate(mid),
+                DevSplit::Second => {
+                    cases = cases.split_off(mid);
+                }
+            }
         }
 
         scenarios.push(ReplayScenario {

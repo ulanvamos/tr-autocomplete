@@ -11,6 +11,7 @@ use std::sync::Arc;
 use core_types::tr_to_lowercase;
 
 use crate::gguf::{f16_to_f32, GgmlDtype, GgufError, GgufFile};
+use crate::memory::WordMemory;
 use crate::pool::MatvecPool;
 use crate::tokenizer::BpeTokenizer;
 
@@ -670,6 +671,156 @@ impl Tier15Model {
             }
         }
         NextWords { probs, followed, tokens_read }
+    }
+
+    /// Returns `true` if `lower` is directly represented as a single space-prefixed word token
+    /// in this model's BPE vocabulary (`word_index`).
+    #[must_use]
+    pub fn has_word_start(&self, lower: &str) -> bool {
+        let idx = self.word_index.partition_point(|(w, _)| w.as_str() < lower);
+        self.word_index
+            .get(idx)
+            .is_some_and(|(w, _)| w.as_str() == lower)
+    }
+
+    /// Like [`Self::pieces`], fused with the user's [`WordMemory`] (bigram interpolation at word
+    /// boundaries, personal OOV prefix injection mid-word, and rejection damping).
+    #[must_use]
+    pub fn pieces_with_memory(
+        &self,
+        next: &NextWords,
+        typed: &str,
+        limit: usize,
+        memory: Option<&WordMemory>,
+        app_tag: u8,
+        prev_word: Option<&str>,
+    ) -> Fitting {
+        let mut fitting = self.pieces(next, typed, limit);
+        let Some(mem) = memory else {
+            return fitting;
+        };
+        let typed_lower = tr_to_lowercase(typed);
+        let query = mem.query(app_tag, &typed_lower, prev_word, limit.min(16));
+
+        // 1. Apply rejection damping to base LM pieces only when rejections actually exist (0-lock fast path!).
+        if mem.has_rejections() {
+            let mut removed_mass = 0.0f32;
+            for piece in &mut fitting.pieces {
+                let low = tr_to_lowercase(&piece.word);
+                let damp = query
+                    .rejections
+                    .get(&low)
+                    .copied()
+                    .unwrap_or_else(|| mem.rejection_factor_for(&low, app_tag));
+                if damp < 0.999 {
+                    let next_p = piece.prob * damp;
+                    removed_mass += piece.prob - next_p;
+                    piece.prob = next_p;
+                }
+            }
+            fitting.all = (fitting.all - removed_mass).max(0.0);
+        }
+
+        // 2. Fuse personal bigram / OOV candidates.
+        if typed_lower.is_empty() {
+            if query.lambda > 0.0 && !query.candidates.is_empty() {
+                let keep = 1.0 - query.lambda;
+                for piece in &mut fitting.pieces {
+                    piece.prob *= keep;
+                }
+                fitting.all *= keep;
+                for cand in query.candidates {
+                    let add_p = query.lambda * cand.prob;
+                    if add_p <= 1e-6 {
+                        continue;
+                    }
+                    if let Some(existing) = fitting
+                        .pieces
+                        .iter_mut()
+                        .find(|p| tr_to_lowercase(&p.word) == cand.lower)
+                    {
+                        let sum = existing.prob + add_p;
+                        let old_w = existing.whole.unwrap_or(0.6);
+                        existing.whole = Some(
+                            ((old_w * existing.prob + add_p) / sum.max(1e-9)).clamp(0.0, 1.0),
+                        );
+                        existing.prob = sum;
+                    } else {
+                        fitting.pieces.push(Piece {
+                            word: cand.word,
+                            prob: add_p,
+                            whole: Some(1.0),
+                        });
+                    }
+                }
+                fitting.all = (fitting.all + query.lambda).min(1.0);
+            }
+        } else if !query.candidates.is_empty() {
+            // Mid-word personal OOV prefix completion.
+            // - Base-vocabulary single-token words are left to the 30M model (unless pinned).
+            // - Unpinned OOV words only intervene when the 30M model has neither a matching
+            //   word-start piece nor a plausible >=4-char known Turkish stem (`long_stem_mass`),
+            //   separating personal OOV terms ("PoyrazAPI", "Nihan") from ordinary Turkish
+            //   inflections of known stems ("güncelledim", "bağlantısını", "sunucusunda").
+            let base_had_pieces = !fitting.pieces.is_empty();
+            let mut long_stem_mass = 0.0f32;
+            if next.probs.len() == self.word_index.len() {
+                for (char_idx, (at, _)) in typed_lower.char_indices().enumerate() {
+                    if char_idx < 4 {
+                        continue;
+                    }
+                    let key = &typed_lower[..at];
+                    let from = self.word_index.partition_point(|(w, _)| w.as_str() < key);
+                    for (i, (w, _)) in self.word_index[from..].iter().enumerate() {
+                        if w != key {
+                            break;
+                        }
+                        long_stem_mass += next.probs[from + i];
+                    }
+                }
+            }
+            let base_knows_stem =
+                base_had_pieces || long_stem_mass >= 0.0005 || fitting.shorter >= 0.01;
+            let mut added_prior = false;
+            for cand in query.candidates {
+                if cand.prob <= 1e-6 {
+                    continue;
+                }
+                if !cand.pinned && (self.has_word_start(&cand.lower) || base_knows_stem) {
+                    continue;
+                }
+                if let Some(existing) = fitting
+                    .pieces
+                    .iter_mut()
+                    .find(|p| tr_to_lowercase(&p.word) == cand.lower)
+                {
+                    let sum = existing.prob + cand.prob;
+                    let old_w = existing.whole.unwrap_or(0.6);
+                    existing.whole = Some(
+                        ((old_w * existing.prob + cand.prob) / sum.max(1e-9)).clamp(0.0, 1.0),
+                    );
+                    existing.prob = sum;
+                    fitting.all += cand.prob;
+                } else {
+                    fitting.pieces.push(Piece {
+                        word: cand.word,
+                        prob: cand.prob,
+                        whole: Some(1.0),
+                    });
+                    fitting.all += cand.prob;
+                    if !added_prior && !cand.pinned {
+                        fitting.all += if cand.promoted { 0.045 } else { 0.075 };
+                        added_prior = true;
+                    }
+                }
+            }
+        }
+
+        fitting.pieces.sort_by(|a, b| b.prob.total_cmp(&a.prob));
+        if limit > 0 && fitting.pieces.len() > limit {
+            fitting.pieces.truncate(limit);
+        }
+        fitting
     }
 
     /// The likeliest beginnings of the next word that fit the letters `typed` so far, best first.

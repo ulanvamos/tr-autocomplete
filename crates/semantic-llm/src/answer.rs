@@ -91,6 +91,15 @@ pub struct LocalAnswer {
     pub typed: String,
 }
 
+/// Why [`LocalAnswer::choose_from_ranked`] stayed silent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnswerSilenceReason {
+    NoCandidates,
+    BelowThreshold { best: f32, required: f32 },
+    LowMargin { best: f32, second: f32, required: f32 },
+    HighEntropy { entropy: f32, max: f32 },
+}
+
 impl LocalAnswer {
     /// Reads the response to a prompt that ended with the letters `typed`, or between two words.
     #[must_use]
@@ -313,6 +322,119 @@ impl LocalAnswer {
         self.choose_from_ranked(&ranked, typed, rules)
     }
 
+    /// Same as [`Self::choose`], with a valid-word common-root fallback when probability mass
+    /// splits across inflected forms of the same Turkish stem (e.g. `öğretm` -> `öğretmen`).
+    #[must_use]
+    pub fn choose_with_roots(
+        &self,
+        words: &[(String, f32)],
+        typed: &str,
+        rules: &SemanticRules,
+        is_valid_word: impl Fn(&str) -> bool,
+    ) -> Option<SemanticCandidate> {
+        let ranked = self.rank(words, typed, rules);
+        if let Some(best) = self.choose_from_ranked(&ranked, typed, rules) {
+            return Some(best);
+        }
+        Self::common_root_fallback(&ranked, typed, rules, is_valid_word)
+    }
+
+    /// Aggregates probability mass of ranked candidates sharing a valid dictionary root word
+    /// (at least 2 chars longer than `typed`, never a non-word fragment).
+    #[must_use]
+    pub fn common_root_fallback(
+        ranked: &[SemanticCandidate],
+        typed: &str,
+        rules: &SemanticRules,
+        is_valid_word: impl Fn(&str) -> bool,
+    ) -> Option<SemanticCandidate> {
+        if typed.is_empty() || typed.contains('\'') || ranked.len() < 2 {
+            return None;
+        }
+        let typed_lower = tr_to_lowercase(typed);
+        let typed_chars = typed_lower.chars().count();
+        if typed_chars < 3 {
+            return None;
+        }
+        let min_root_chars = (typed_chars + 2).max(5);
+        let lowered: Vec<(String, f32)> = ranked
+            .iter()
+            .filter(|c| !c.word.contains(' '))
+            .map(|c| (tr_to_lowercase(&c.word), c.confidence))
+            .collect();
+
+        let mut roots: Vec<String> = Vec::with_capacity(12);
+        for (w, _) in &lowered {
+            if !w.starts_with(typed_lower.as_str()) {
+                continue;
+            }
+            if !w.contains('\'')
+                && w.chars().count() >= min_root_chars
+                && is_valid_word(w)
+                && !roots.iter().any(|r| r == w)
+            {
+                roots.push(w.clone());
+            }
+            for (char_len, (byte_idx, _)) in w.char_indices().enumerate() {
+                if char_len >= min_root_chars {
+                    let prefix = &w[..byte_idx];
+                    if !prefix.contains('\'')
+                        && prefix.starts_with(typed_lower.as_str())
+                        && is_valid_word(prefix)
+                        && !roots.iter().any(|r| r == prefix)
+                    {
+                        roots.push(prefix.to_owned());
+                    }
+                }
+            }
+        }
+
+        let min_family = rules.min_prefix_prob.max(0.42);
+        let mut best: Option<(f32, usize, String)> = None;
+        for root in roots {
+            let mut fam_mass = 0.0f32;
+            let mut own_mass = 0.0f32;
+            let mut fam_count = 0usize;
+            let mut outside_max = 0.0f32;
+            for (w, p) in &lowered {
+                if w == &root {
+                    fam_mass += *p;
+                    own_mass += *p;
+                    fam_count += 1;
+                } else if w.starts_with(root.as_str()) {
+                    fam_mass += *p;
+                    fam_count += 1;
+                } else if *p > outside_max {
+                    outside_max = *p;
+                }
+            }
+            if fam_count < 2
+                || fam_mass < min_family
+                || fam_mass < outside_max * 1.4
+                || own_mass < 0.08
+            {
+                continue;
+            }
+            let r_chars = root.chars().count();
+            let replace = match &best {
+                None => true,
+                Some((best_mass, best_len, _)) => {
+                    fam_mass > *best_mass + 0.03
+                        || ((fam_mass - *best_mass).abs() <= 0.03 && r_chars < *best_len)
+                }
+            };
+            if replace {
+                best = Some((fam_mass.min(0.95), r_chars, root));
+            }
+        }
+
+        let (conf, _, root) = best?;
+        Some(SemanticCandidate {
+            word: root,
+            confidence: conf,
+        })
+    }
+
     /// Same as [`Self::choose`], reusing an already-computed `rank()` slice to avoid duplicate work.
     #[must_use]
     pub fn choose_from_ranked(
@@ -321,14 +443,37 @@ impl LocalAnswer {
         typed: &str,
         rules: &SemanticRules,
     ) -> Option<SemanticCandidate> {
-        let mut best = ranked.first()?.clone();
+        self.diagnose_choose_from_ranked(ranked, typed, rules).ok()
+    }
+
+    /// Same decision as [`Self::choose_from_ranked`], returning the exact reason on silence.
+    pub fn diagnose_choose_from_ranked(
+        &self,
+        ranked: &[SemanticCandidate],
+        typed: &str,
+        rules: &SemanticRules,
+    ) -> Result<SemanticCandidate, AnswerSilenceReason> {
+        let Some(mut best) = ranked.first().cloned() else {
+            return Err(AnswerSilenceReason::NoCandidates);
+        };
         let second = ranked.get(1).map_or(0.0, |c| c.confidence);
 
         if !typed.is_empty() {
-            let clear =
-                best.confidence >= rules.min_prefix_prob && best.confidence >= second * 1.15;
+            if best.confidence < rules.min_prefix_prob {
+                return Err(AnswerSilenceReason::BelowThreshold {
+                    best: best.confidence,
+                    required: rules.min_prefix_prob,
+                });
+            }
+            if best.confidence < second * 1.15 {
+                return Err(AnswerSilenceReason::LowMargin {
+                    best: best.confidence,
+                    second,
+                    required: 1.15,
+                });
+            }
             best.confidence = best.confidence.min(0.95);
-            return clear.then_some(best);
+            return Ok(best);
         }
 
         // Everything not listed counts as one more option.
@@ -340,16 +485,32 @@ impl LocalAnswer {
             .filter(|p| *p > 0.001)
             .map(|p| -p * p.log2())
             .sum();
-        let clear = best.confidence >= rules.min_prob
-            && best.confidence - second >= rules.min_margin
-            && entropy <= rules.max_entropy;
+        if best.confidence < rules.min_prob {
+            return Err(AnswerSilenceReason::BelowThreshold {
+                best: best.confidence,
+                required: rules.min_prob,
+            });
+        }
+        if best.confidence - second < rules.min_margin {
+            return Err(AnswerSilenceReason::LowMargin {
+                best: best.confidence,
+                second,
+                required: rules.min_margin,
+            });
+        }
+        if entropy > rules.max_entropy {
+            return Err(AnswerSilenceReason::HighEntropy {
+                entropy,
+                max: rules.max_entropy,
+            });
+        }
         if let Some(phrase) = &self.phrase {
             let head = phrase.split(' ').next().unwrap_or_default();
             if tr_to_lowercase(head) == tr_to_lowercase(&best.word) {
                 best.word = phrase.clone();
             }
         }
-        clear.then_some(best)
+        Ok(best)
     }
 }
 
@@ -504,5 +665,37 @@ mod tests {
     fn a_word_that_may_be_cut_off_is_not_offered() {
         let a = read(vec![token(" görüş", 0.9, &[]), token("ebil", 0.9, &[])], "limit", "", First);
         assert!(a.guesses.iter().all(|g| g.word != "görüşebil"));
+    }
+
+    #[test]
+    fn common_root_fallback_merges_split_inflections_only_for_valid_words() {
+        let rules = SemanticRules::default();
+        let ranked = vec![
+            SemanticCandidate { word: "öğretmen".into(), confidence: 0.22 },
+            SemanticCandidate { word: "öğretmeni".into(), confidence: 0.20 },
+            SemanticCandidate { word: "öğretmenler".into(), confidence: 0.18 },
+            SemanticCandidate { word: "öğretmenimiz".into(), confidence: 0.14 },
+        ];
+        // Dictionary contains valid root `öğretmen` -> aggregated mass 0.74 emits `öğretmen`.
+        let pick = LocalAnswer::common_root_fallback(&ranked, "öğretm", &rules, |w| {
+            matches!(w, "öğretmen" | "öğretmeni" | "öğretmenler" | "öğretmenimiz")
+        })
+        .expect("valid root should be chosen");
+        assert_eq!(pick.word, "öğretmen");
+
+        // Never emit a non-word fragment when `is_valid_word` returns false for the shared prefix.
+        let fragment_ranked = vec![
+            SemanticCandidate { word: "kütüphaneler".into(), confidence: 0.24 },
+            SemanticCandidate { word: "kütüphanede".into(), confidence: 0.22 },
+            SemanticCandidate { word: "kütüphanesi".into(), confidence: 0.20 },
+        ];
+        assert!(
+            LocalAnswer::common_root_fallback(&fragment_ranked, "kütüp", &rules, |w| {
+                // Suppose only inflections were checked and half-word "kütüphan" is NOT valid
+                w == "kütüphaneler" || w == "kütüphanede" || w == "kütüphanesi"
+            })
+            .is_none(),
+            "half-word fragment must never be suggested"
+        );
     }
 }

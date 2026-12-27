@@ -536,7 +536,8 @@ fn is_sensitive_text(s: &str) -> bool {
 }
 
 /// Checks a piece of a longer token. Years, clock times and small numbers are everyday words
-/// there (`2026'nın`, `15.30'da`, `10:00`), other numbers are codes.
+/// there (`2026'nın`, `15.30'da`, `10:00`), other numbers are codes. Unlike for [`is_year`], a year
+/// is a recent one: behind a label, `1453` is as likely a PIN as a year.
 fn is_sensitive_part(part: &str) -> bool {
     let digits = part.bytes().filter(u8::is_ascii_digit).count();
     let year = part.len() == 4 && (part.starts_with("19") || part.starts_with("20"));
@@ -559,7 +560,7 @@ pub fn is_sensitive_chunk(chunk: &str) -> bool {
     // The comma would split it into two numbers.
     let (stem, ending) = bare.split_once(is_apostrophe).unwrap_or((bare, ""));
     if is_price(stem) && is_ending(ending) {
-        return false;
+        return names_a_password(bare);
     }
     let core = bare.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | ':' | '/'));
     is_sensitive_or_pii(bare)
@@ -888,6 +889,28 @@ mod tests {
             "ZumrutKale adında bir yer",
         ] {
             assert!(!names_a_password(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn a_price_does_not_hide_the_word_for_password() {
+        for named in ["1250,50'şifrem", "1.250,50TL'parola", "(12345,50'şifre)"] {
+            assert!(is_sensitive_chunk(named), "{named}");
+        }
+        for allowed in ["1250,50'ye", "1.250,50TL'lik", "(1250,50)"] {
+            assert!(!is_sensitive_chunk(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn four_digits_behind_a_label_stay_a_code_unless_they_are_a_recent_year() {
+        // On its own `1453'te` is a year. Behind a label the same digits are as likely a PIN, and
+        // every tenth of those starts with a 1.
+        for code in ["kod:1453'te", "pin:1234'tür", "kod=1071'i"] {
+            assert!(is_sensitive_chunk(code), "{code}");
+        }
+        for allowed in ["yıl:1923'te", "tarih:2026'da", "1453'te"] {
+            assert!(!is_sensitive_chunk(allowed), "{allowed}");
         }
     }
 

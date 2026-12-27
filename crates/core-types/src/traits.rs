@@ -71,6 +71,17 @@ pub trait SuggestionEngine: Send + Sync {
 
     /// Whether typed words may be kept for later suggestions. Forgets the ones kept so far.
     fn set_remembering(&self, _on: bool) {}
+
+    /// Forgets what the user typed in this session, if the engine keeps any of it.
+    fn clear_session_cache(&self) {}
+
+    /// Forgets that `word` was typed just now: the user has deleted it at once.
+    fn take_back_word(&self, _word: &str) {}
+
+    /// Returns `true` if `word_lower` is a known complete word in the engine's dictionary.
+    fn contains_word(&self, _word_lower: &str) -> bool {
+        false
+    }
 }
 
 /// Persistent per-app user style & personalization profile contract.
@@ -80,6 +91,9 @@ pub trait StyleProfileStore: Send {
     fn record_rejected(&mut self, app: AppCategory, prev_words: &[String], word: &str);
     fn score_boost(&self, app: AppCategory, prev_words: &[String], candidate: &str) -> f32;
     fn start_new_session(&mut self);
+    fn forget_word(&mut self, _word: &str) -> bool {
+        false
+    }
     fn reset(&mut self) -> Result<(), CoreError>;
     fn export_json(&self) -> Result<String, CoreError>;
 }

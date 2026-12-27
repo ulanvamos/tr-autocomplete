@@ -1,0 +1,292 @@
+# Large Multi-Persona Synthetic Personal Evaluation Dataset (160 eval sentences, 4 personas)
+# Strictly synthetic (zero real user data), varied syntax (no single rigid template),
+# ~25% general Turkish control sentences per persona. DO NOT MODIFY AFTER CREATION.
+# Format: persona\t<name> OR <phase:learn|eval>\t<session:1..5>\t<domain:chat|email|docs|tech>\t<sentence>
+
+persona	BackendEngineer
+learn	1	tech	Sabah toplantısında Bora ile AtlasGW geçiş takvimini gözden geçirdik
+learn	1	tech	Gece yük testinde KayaKV okuma gecikmesi biraz yükseldi
+learn	1	tech	MaviBus kuyruğunda bekleyen mesajlar hızla eridi
+learn	1	tech	SancakCI derleme hattı yeni sürümden sonra daha kararlı çalışıyor
+learn	1	email	Haftalık altyapı notlarını Selin için derleyip paylaştım
+learn	1	chat	Akşam Deniz ile dışarıda yemek yemeyi planlıyoruz
+learn	1	tech	Kuzey yeni AtlasGW yönlendirme kurallarını depoya ekledi
+learn	1	docs	Mimari belgede KayaKV yedekleme adımlarını ayrıntılı yazdım
+learn	1	email	Müşteri geri bildirimlerini Bora ve Selin tarafına aktardım
+learn	1	chat	Öğleden sonra Kuzey ile kısa bir kod incelemesi yapacağız
+learn	2	tech	Bugün AtlasGW tarafındaki zaman aşımı ayarını biraz artırdım
+learn	2	tech	KayaKV kümesinde disk alanı uyarı verdi ve temizlik yaptık
+learn	2	tech	MaviBus tüketicilerini yeniden başlattıktan sonra hata oranı sıfırlandı
+learn	2	tech	SancakCI üzerinde çalışan birim testleri üç dakikaya indi
+learn	2	email	Aylık kapasite özetini Selin ile birlikte düzenledik
+learn	2	chat	Yarın sabah Deniz ile kahve içip planı konuşuruz
+learn	2	tech	Bora yeni izleme panosuna AtlasGW metriklerini ekledi
+learn	2	docs	Sürüm notlarına MaviBus protokol değişikliğini açıkça ekledim
+learn	2	chat	Kuzey birazdan canlı ortam kayıtlarını kontrol edecek
+learn	2	email	Güvenlik tarama raporunu ekip listesine gönderdim
+learn	3	tech	Öğleden sonra AtlasGW önbellek katmanını devreye aldık
+learn	3	tech	KayaKV düğümleri arasındaki eşitleme sorunsuz tamamlandı
+learn	3	tech	MaviBus tarafında yeni konu başlığı tanımladım
+learn	3	tech	SancakCI dağıtım betiğindeki küçük hatayı düzelttim
+learn	3	email	Çeyrek dönem hedeflerini Bora ile tekrar netleştirdik
+learn	3	chat	Akşamüstü Selin ile tasarım toplantısına katılacağım
+learn	3	docs	Kurulum kılavuzunda KayaKV bağlantı dizisini güncelledim
+learn	3	chat	Deniz yarın izinli olacağı için görevleri paylaştık
+learn	3	tech	Kuzey ile birlikte SancakCI günlüklerini satır satır inceledik
+learn	3	email	Bakım penceresi duyurusunu tüm birimlere ulaştırdım
+eval	4	tech	Yeni sürümde AtlasGW bellek tüketimi belirgin şekilde azaldı
+eval	4	tech	Sabah KayaKV düğümlerinin sağlık durumunu kontrol ettim
+eval	4	tech	Gece saatlerinde MaviBus tarafında kısa bir yoğunluk yaşandı
+eval	4	tech	SancakCI boru hattına otomatik sürüm etiketi adımı ekledim
+eval	4	chat	Öğle arasında Bora ile yeni servis mimarisini tartışacağız
+eval	4	email	Toplantı özetini Selin ve ekibine biraz önce gönderdim
+eval	4	chat	Deniz birazdan test ortamındaki değişikliği doğrulayacak
+eval	4	tech	Kuzey ile birlikte AtlasGW hız sınırlarını yeniden ayarladık
+eval	4	docs	Teknik dokümanda KayaKV kurtarma senaryosunu adım adım anlattım
+eval	4	tech	MaviBus mesaj boyut sınırını yapılandırma dosyasından yükselttim
+eval	4	chat	Bugün hava serin ama yürüyüş için gayet güzel görünüyor
+eval	4	email	Gönderdiğiniz belgeler için çok teşekkür ederim
+eval	4	tech	SancakCI derleme önbelleği temizlendikten sonra süre kısaldı
+eval	4	tech	Bora tarafından açılan AtlasGW düzeltmesini inceleyip onayladım
+eval	4	email	Selin yarınki sunumun son halini benimle paylaştı
+eval	4	tech	KayaKV yedekleri bu gece bulut depolamaya sorunsuz aktarıldı
+eval	4	chat	Akşam eve dönerken markete uğrayıp birkaç eksik alacağım
+eval	4	tech	MaviBus bağlantısı kopunca sistem otomatik yeniden deneme yaptı
+eval	4	docs	İzleme rehberine SancakCI uyarı kurallarını ekledik
+eval	4	chat	Kuzey yarın sabah ofise biraz daha erken gelecekmiş
+eval	4	tech	Deniz ile beraber KayaKV sorgu planlarını karşılaştırdık
+eval	4	tech	Sunucu tarafında işlemci kullanımı akşam saatlerinde oldukça sakin
+eval	4	email	Haftalık durum raporunu Bora ile son kez kontrol ettik
+eval	4	tech	AtlasGW günlüklerinde beklenmedik bir yetkilendirme hatası gördüm
+eval	4	chat	Bu hafta iş yoğunluğu tahmin ettiğimden biraz fazla oldu
+eval	5	tech	SancakCI paketleme aşamasında imza doğrulaması başarıyla geçti
+eval	5	docs	Geliştirici el kitabına MaviBus örnek kodlarını yerleştirdim
+eval	5	chat	Selin ile öğleden sonra kullanıcı geri bildirimlerini okuyacağız
+eval	5	tech	KayaKV replikasyon gecikmesi beklenen sınırların içinde kaldı
+eval	5	email	Proje takvimindeki güncellemeyi Kuzey tarafına bildirdim
+eval	5	chat	Hafta sonu biraz dinlenip kitap okumayı düşünüyorum
+eval	5	tech	AtlasGW arka uç havuzuna iki yeni sunucu daha ekledik
+eval	5	chat	Deniz biraz önce yeni sürümün sorunsuz açıldığını yazdı
+eval	5	tech	MaviBus abone gruplarını yeniden dengeli biçimde dağıttım
+eval	5	email	Katılımınız ve değerli katkılarınız için tekrar teşekkürler
+eval	5	tech	Bora ile SancakCI sürüm geçişini adım adım takip ettik
+eval	5	docs	Mimari inceleme raporunda AtlasGW ölçekleme sınırlarını belirttim
+eval	5	chat	Yarın sabah erkenden yola çıkıp toplantıya yetişeceğim
+eval	5	tech	KayaKV tarafında yeni sıkıştırma ayarını test ortamında denedim
+eval	5	email	Müşteri toplantısının notlarını Selin ile paylaştım
+
+persona	ArchitectPM
+learn	1	docs	ÇınarKonut projesi için zemin etüdü raporu bu sabah ulaştı
+learn	1	email	Belediye ruhsat evraklarını Ceren ile birlikte gözden geçirdik
+learn	1	docs	LodosPlaza cephe kaplamasında doğal taş numunesi seçildi
+learn	1	chat	Sabah şantiyede Tolga ile temel demirlerini kontrol ettik
+learn	1	email	TuğlaMim tedarikçisinden güncellenmiş birim fiyat listesi istedik
+learn	1	docs	KemerBlok çatı izolasyonu teknik şartnamesi tamamlandı
+learn	1	chat	Öğleden sonra Hakan ile şantiye ekibine uğrayacağız
+learn	1	email	Haftalık hakediş özetini Defne onayına sundum
+learn	1	docs	ÇınarKonut otopark rampasının eğimi projede revize edildi
+learn	1	chat	Ceren yarın malzeme deposundaki teslimatı karşılayacak
+learn	2	docs	LodosPlaza mekanik tesisat çizimleri mimari planla çakıştırıldı
+learn	2	chat	Tolga şantiyedeki beton döküm programını iki gün öne çekti
+learn	2	email	TuğlaMim firmasından gelen cephe teklifini karşılaştırdım
+learn	2	docs	KemerBlok dış cephe boya tonu yönetim kurulu tarafından onaylandı
+learn	2	chat	Hakan ile akşamüstü yeni arsa ölçümlerini değerlendireceğiz
+learn	2	email	İş güvenliği denetim tutanağını Defne ile paylaştım
+learn	2	docs	ÇınarKonut peyzaj planına yürüyüş yolu ve aydınlatma eklendi
+learn	2	email	Ceren belediyedeki imar görüşmesinden olumlu haberle döndü
+learn	2	docs	LodosPlaza giriş lobisi için akustik tavan detayı çizildi
+learn	2	chat	Tolga yarın sabah vinç kurulumunu bizzat takip edecek
+learn	3	docs	KemerBlok asansör boşluğu ölçüleri sahada yeniden teyit edildi
+learn	3	email	TuğlaMim sevkiyat takvimindeki gecikmeyi yazılı olarak bildirdim
+learn	3	chat	Hakan beton numune sonuçlarının laboratuvardan çıktığını söyledi
+learn	3	docs	ÇınarKonut elektrik proje revizyonu yükleniciye teslim edildi
+learn	3	email	Defne aylık bütçe sapma tablosunu toplantı öncesinde hazırladı
+learn	3	chat	Ceren ile birazdan taşeron sözleşmelerini inceleyeceğiz
+learn	3	docs	LodosPlaza yangın kaçış merdiveni yönetmeliğe göre güncellendi
+learn	3	chat	Tolga şantiye günlüğüne haftalık ilerleme fotoğraflarını yükledi
+learn	3	email	KemerBlok teslim tarihini mal sahiplerine eposta ile duyurduk
+learn	3	docs	TuğlaMim malzemelerinin kalite sertifikaları dosyaya eklendi
+eval	4	docs	ÇınarKonut ikinci etap kaba inşaatı planlanan tarihte bitti
+eval	4	chat	Sabah Ceren ile birlikte numune odasındaki seramiklere baktık
+eval	4	docs	LodosPlaza cam cephe montajı pazartesi günü başlayacak
+eval	4	chat	Tolga birazdan şantiye şefiyle günlük değerlendirme yapacak
+eval	4	email	TuğlaMim tarafından gönderilen yeni fatura kalemlerini inceledim
+eval	4	docs	KemerBlok bodrum kat su yalıtımı ikinci kez test edildi
+eval	4	chat	Hakan ile öğleden sonra yapı denetim uzmanıyla görüşeceğiz
+eval	4	email	Defne mali tablodaki son değişiklikleri bana aktardı
+eval	4	docs	ÇınarKonut bahçe duvarı çizimleri uygulamaya hazır hale geldi
+eval	4	chat	Bugün trafik beklediğimden çok daha akıcı ilerliyor
+eval	4	email	İlginiz ve hızlı geri dönüşünüz için teşekkür ederim
+eval	4	docs	LodosPlaza otopark havalandırma kanalları projeye işlendi
+eval	4	chat	Ceren yarınki toplantı için sunum paftalarını bastırdı
+eval	4	email	TuğlaMim siparişinde eksik kalan paletlerin tamamlanmasını istedik
+eval	4	docs	KemerBlok daire içi doğrama ölçüleri ustalarla paylaşıldı
+eval	4	chat	Akşam eve geçince sıcak bir çay demleyip dinleneceğim
+eval	4	chat	Tolga saha ekibine yeni iş güvenliği ekipmanlarını dağıttı
+eval	4	docs	Hakan tarafından hazırlanan metraj cetveli kontrolden geçti
+eval	4	email	Defne proje takvimindeki kritik eşikleri ekibe hatırlattı
+eval	4	docs	ÇınarKonut sosyal tesis çatısında çelik konstrüksiyon kuruldu
+eval	4	chat	Yarın yağmur bekleniyor o yüzden dış çekimleri erteledik
+eval	4	email	LodosPlaza kira sözleşmesi taslağı hukuk birimine ulaştı
+eval	4	chat	Bu ayki toplantılar gerçekten oldukça verimli geçti
+eval	4	docs	KemerBlok çevre düzenleme keşif özeti güncellendi
+eval	4	email	TuğlaMim ile yeni proje için çerçeve anlaşma görüşüyoruz
+eval	5	chat	Ceren biraz önce belediyeden onay yazısının çıktığını haber verdi
+eval	5	docs	ÇınarKonut örnek daire iç mekan tasarımı büyük beğeni topladı
+eval	5	chat	Hakan yarın sabah şantiyeye beton pompasıyla birlikte gelecek
+eval	5	email	Defne haftalık nakit akışı tablosunu yönetimle paylaştı
+eval	5	chat	Hafta sonu ailece sahilde uzun bir yürüyüş yapmayı planlıyoruz
+eval	5	docs	LodosPlaza aydınlatma otomasyonu için teklif dosyası açıldı
+eval	5	chat	Tolga ile birlikte kat planlarındaki küçük eksikleri not aldık
+eval	5	docs	KemerBlok iskan başvurusu öncesi tüm belgeler toplandı
+eval	5	email	Değerli vaktinizi ayırdığınız için şimdiden teşekkürler
+eval	5	email	TuğlaMim sevkiyatının çarşamba sabahı sahaya ineceği doğrulandı
+eval	5	docs	ÇınarKonut blok girişlerinde mermer kaplama işleri tamamlandı
+eval	5	chat	Öğle yemeğinden sonra biraz yürüyüp hava almak iyi gelecek
+eval	5	chat	Ceren ve Hakan yeni ihale dosyasının son detaylarını konuşuyor
+eval	5	docs	LodosPlaza çatı terasında yeşil alan uygulaması başladı
+eval	5	email	Defne tarafından hazırlanan maliyet analizini onayladım
+
+persona	ClinicalResearcher
+learn	1	docs	Sabah vizitinde Mert ile yoğun bakım hastalarını değerlendirdik
+learn	1	docs	KardiyoLab kan tahlili sonuçları bu sabah sisteme düştü
+learn	1	email	NöroTakip çalışmasının etik kurul dosyası eksiksiz hazırlandı
+learn	1	docs	Zeynep tarafından hazırlanan RitimSkor analizini inceledim
+learn	1	docs	PoliVeri kayıtlarında eksik tarih alanları tek tek düzeltildi
+learn	1	chat	Aylin akşam nöbetini yarın sabaha kadar devralacak
+learn	1	docs	VakaForm şablonuna yeni takip soruları ve not alanı ekledik
+learn	1	chat	Kerem öğleden sonra poliklinik hastalarını devralmaya gelecek
+learn	1	email	Haftalık klinik toplantı gündemini Mert ile paylaştım
+learn	1	docs	KardiyoLab ekokardiyografi ölçümleri hasta dosyasına işlendi
+learn	2	docs	NöroTakip grubundaki katılımcıların altıncı ay kontrolleri tamamlandı
+learn	2	chat	Zeynep istatistik grafikleri için güncel tabloyu istedi
+learn	2	docs	RitimSkor eşik değerleri yeni rehbere göre yeniden kalibre edildi
+learn	2	email	PoliVeri erişim yetkilerinin yenilenmesi için bilgi işleme yazdım
+learn	2	chat	Aylin ile öğle arasında olgu sunumunu prova edeceğiz
+learn	2	docs	VakaForm çıktıları arşiv klasöründe tarih sırasına göre dizildi
+learn	2	chat	Kerem acil servisten gelen konsültasyon talebini yanıtladı
+learn	2	docs	Mert ile birlikte KardiyoLab biyobelirteç verilerini karşılaştırdık
+learn	2	email	NöroTakip ara dönem raporunu araştırma kuruluna ilettim
+learn	2	docs	Zeynep yeni hasta kohortunun RitimSkor dağılımını çıkardı
+learn	3	docs	PoliVeri veri tabanında yinelenen kayıtlar başarıyla temizlendi
+learn	3	chat	Aylin yarınki kongre bildirisi için son slaytları düzenledi
+learn	3	docs	VakaForm dijital giriş ekranında zorunlu alan kontrolleri açıldı
+learn	3	chat	Kerem ile sabah konseyinde nadir bir vakayı tartıştık
+learn	3	docs	KardiyoLab laboratuvar cihazlarının yıllık kalibrasyonu yapıldı
+learn	3	email	NöroTakip makalesinin hakem yanıtlarını Mert ile gözden geçirdik
+learn	3	docs	RitimSkor hesaplama formülü çalışma protokolüne açıkça yazıldı
+learn	3	chat	Zeynep birazdan yeni gönüllü onam formlarını teslim edecek
+learn	3	email	PoliVeri yedekleme çizelgesini bölüm sekreterliğine gönderdim
+learn	3	docs	Aylin tarafından derlenen VakaForm özetleri toplantıda sunuldu
+eval	4	docs	Sabah KardiyoLab raporlarında beklenmedik bir yükselme dikkat çekti
+eval	4	chat	Mert birazdan servis hastalarının taburcu işlemlerini tamamlayacak
+eval	4	docs	NöroTakip çalışmasına bu hafta dört yeni katılımcı dahil edildi
+eval	4	docs	RitimSkor sonuçları ile klinik seyir arasında anlamlı ilişki bulundu
+eval	4	email	PoliVeri dışa aktarım dosyasını Zeynep için şifreleyip gönderdim
+eval	4	chat	Aylin yarın sabah konferans salonunda açılış konuşması yapacak
+eval	4	docs	VakaForm kayıtlarında ilaç dozajı bölümü daha anlaşılır düzenlendi
+eval	4	chat	Kerem ile akşam nöbet değişiminde hastaların durumunu konuştuk
+eval	4	docs	KardiyoLab örneklerinin saklama koşulları standartlara uygun çıktı
+eval	4	chat	Bugün hastane bahçesi güneşli ve oldukça huzurlu görünüyor
+eval	4	email	Nazik davetiniz ve ilginiz için çok teşekkür ederim
+eval	4	docs	NöroTakip takip çizelgesinde randevu aralıkları yeniden düzenlendi
+eval	4	chat	Zeynep yeni analiz sonuçlarını biraz önce çalışma grubuyla paylaştı
+eval	4	docs	RitimSkor puanı yüksek hastalar yakın izlem listesine alındı
+eval	4	email	PoliVeri güncellemesi sırasında sistem kısa süreli bakım moduna girdi
+eval	4	chat	Akşam iş çıkışında eczaneye uğramam gerekecek
+eval	4	docs	Aylin ile birlikte VakaForm rehberindeki örnekleri çoğalttık
+eval	4	chat	Mert öğleden sonra asistan eğitim seminerine katılacak
+eval	4	docs	Kerem tarafından değerlendirilen KardiyoLab EKG kayıtları onaylandı
+eval	4	email	NöroTakip bütçe kalemleri proje ofisi tarafından kabul edildi
+eval	4	chat	Bu hafta uyku düzenimi biraz toparlamaya çalışıyorum
+eval	4	docs	RitimSkor duyarlılık testi bağımsız veri setinde tekrarlandı
+eval	4	chat	Bugünkü toplantı beklenenden erken bittiği için işler yetişti
+eval	4	docs	PoliVeri arayüzüne yeni filtreleme seçenekleri eklendi
+eval	4	email	VakaForm şablonunun son sürümünü tüm merkezlerle paylaştık
+eval	5	chat	Zeynep ve Mert makalenin tartışma bölümünü birlikte yazıyor
+eval	5	docs	KardiyoLab kalite kontrol raporları denetimden tam puan aldı
+eval	5	chat	Aylin yarınki poliklinik listesinin oldukça dolu olduğunu söyledi
+eval	5	docs	NöroTakip veri toplama süreci planlanan takvimde ilerliyor
+eval	5	chat	Hafta sonu şehir dışına çıkıp biraz doğada vakit geçireceğim
+eval	5	docs	RitimSkor algoritması eski yöntemle yan yana kıyaslandı
+eval	5	chat	Kerem yeni gelen laboratuvar cihazının kurulumuna eşlik etti
+eval	5	docs	PoliVeri güvenlik denetimi hiçbir bulgu olmadan sonuçlandı
+eval	5	email	Destekleriniz ve hızlı dönüşünüz için teşekkürler
+eval	5	docs	VakaForm doldurma süresi yeni tasarımla yarı yarıya kısaldı
+eval	5	chat	Mert ile sabah kahvesi içerken yeni çalışma fikrini konuştuk
+eval	5	chat	Yarın öğleden sonra kısa bir mola verip dinleneceğim
+eval	5	docs	KardiyoLab sonuç ekranına otomatik uyarı simgesi yerleştirildi
+eval	5	email	Aylin ve Zeynep adına kongre kayıt belgelerini gönderdim
+eval	5	docs	NöroTakip nihai raporunun ilk taslağı değerlendirmeye açıldı
+
+persona	EcommerceOps
+learn	1	chat	Hafta sonu kampanyasını İrem ile birlikte yayına aldık
+learn	1	tech	KargoHız entegrasyonundaki barkod yazdırma hatası giderildi
+learn	1	email	Barış yarın tedarikçi görüşmesinde yeni sezon ürünlerini seçecek
+learn	1	docs	VitrinPro ana sayfasındaki afiş görsellerini yeniledik
+learn	1	docs	DepoMatik stok sayımı bu sabah eksiksiz tamamlandı
+learn	1	email	Ozan tarafından paylaşılan SepetAkış dönüşüm oranı geçen haftayı geçti
+learn	1	docs	FırsatKart indirim kodları sadık müşteri grubuna tanımlandı
+learn	1	chat	Melis bekleyen iade taleplerini tek tek kontrol ediyor
+learn	1	chat	İrem öğleden sonra sosyal medya reklam bütçesini güncelleyecek
+learn	1	tech	KargoHız takip bağlantıları sipariş epostalarına otomatik eklendi
+learn	2	email	Barış yeni lojistik sözleşmesinin fiyat tablosunu inceledi
+learn	2	docs	VitrinPro mobil görünümünde ürün kartları daha sade düzenlendi
+learn	2	tech	DepoMatik barkod okuyucu eşitlemesi yeniden başlatılınca düzeldi
+learn	2	docs	SepetAkış ödeme adımındaki terk edilme oranı belirgin düştü
+learn	2	chat	Ozan akşam kampanya canlı yayınını teknik olarak takip edecek
+learn	2	email	FırsatKart puan kurallarındaki değişikliği duyuru bültenine ekledik
+learn	2	chat	Melis müşteri destek ekibiyle sabah kısa bir toplantı yaptı
+learn	2	docs	İrem tarafından hazırlanan VitrinPro katalog düzeni onaylandı
+learn	2	tech	KargoHız teslimat süresi raporları günlük panele yansımaya başladı
+learn	2	docs	DepoMatik raf etiketleri yeni kategori kodlarıyla yenilendi
+learn	3	chat	Barış ile öğleden sonra tedarikçi performanslarını değerlendireceğiz
+learn	3	docs	SepetAkış tek tıkla ödeme özelliği kullanıcı testinden geçti
+learn	3	email	FırsatKart iş birliği teklifini marka yöneticisine gönderdim
+learn	3	chat	Ozan yeni reklam metinlerinin dönüşüm rakamlarını paylaştı
+learn	3	chat	Melis yoğun kampanya gününde destek kuyruğunu hızla eritti
+learn	3	tech	VitrinPro arama çubuğuna eş anlamlı kelime desteği eklendi
+learn	3	docs	KargoHız şube dağıtım saatleri müşteri sayfasında güncellendi
+learn	3	docs	DepoMatik kritik stok uyarı seviyesi yeniden belirlendi
+learn	3	email	İrem aylık satış özetini yönetim toplantısı için hazırladı
+learn	3	chat	SepetAkış kupon alanında küçük bir görsel hizalama düzelttik
+eval	4	docs	Sabah DepoMatik raporunda üç üründe stok uyarısı göründü
+eval	4	chat	İrem birazdan yeni indirim duyurusunu uygulama bildiriminden geçecek
+eval	4	tech	KargoHız etiket çıktısı yeni yazıcıda sorunsuz çalışıyor
+eval	4	chat	Barış ile öğle arasında sezon sonu fiyatlandırmasını konuşacağız
+eval	4	docs	VitrinPro kategori sayfalarında filtre hızı gözle görülür arttı
+eval	4	docs	SepetAkış mobil ödeme ekranında kart doğrulama süresi kısaldı
+eval	4	email	Ozan haftalık trafik ve satış grafiğini ekiple paylaştı
+eval	4	docs	FırsatKart üyelerine özel erken erişim saati tanımlandı
+eval	4	chat	Melis müşteri yorumlarındaki kargo memnuniyetini raporladı
+eval	4	chat	Bugün ofiste hava biraz sıcak ama pencereleri açınca ferahladı
+eval	4	email	İş birliğiniz ve hızlı desteğiniz için çok teşekkür ederiz
+eval	4	tech	DepoMatik ile muhasebe yazılımı arasındaki aktarım tamamlandı
+eval	4	chat	İrem yarınki çekim için ürün örneklerini stüdyoya gönderdi
+eval	4	docs	KargoHız aynı gün teslimat bölgesi iki ilçe daha genişledi
+eval	4	docs	VitrinPro öneri bandında çok satan ürünler öne çıkarıldı
+eval	4	chat	Akşam işten çıkınca biraz yürüyüş yapıp kafamı dağıtacağım
+eval	4	email	Barış tedarikçiden gelen yeni sevkiyat tarihini doğruladı
+eval	4	docs	SepetAkış taksit seçenekleri banka listesine göre güncellendi
+eval	4	chat	Ozan reklam gruplarındaki tıklama maliyetini biraz daha düşürdü
+eval	4	docs	FırsatKart kampanya koşulları yardım merkezine açıkça yazıldı
+eval	4	chat	Bu hafta sipariş hacmi beklentimizin üzerinde seyrediyor
+eval	4	chat	Melis yeni başlayan destek uzmanına sistem ekranlarını gösterdi
+eval	4	email	Güncel fiyat listesini inceleyip yarın size dönüş yapacağım
+eval	4	tech	DepoMatik otomatik sipariş öneri modülü teste açıldı
+eval	4	docs	KargoHız iade kodu oluşturma adımı müşteriler için kolaylaştırıldı
+eval	5	chat	İrem ve Ozan yeni yıl kampanyasının takvimini birlikte çiziyor
+eval	5	docs	VitrinPro ürün detay sayfasına beden rehberi tablosu eklendi
+eval	5	chat	Barış yarın sabah depoya inip yeni gelen kolileri inceleyecek
+eval	5	docs	SepetAkış misafir alışveriş akışı yeniden sadeleştirildi
+eval	5	chat	Hafta sonu arkadaşlarla kahvaltıya gitmeyi düşünüyoruz
+eval	5	docs	FırsatKart sadakat puanlarının son kullanım tarihi uzatıldı
+eval	5	chat	Melis biraz önce müşteri memnuniyet anketinin sonuçlarını paylaştı
+eval	5	tech	DepoMatik envanter eşitleme işi gece sorunsuz tamamlandı
+eval	5	email	Nazik geri bildiriminiz için teşekkür eder iyi çalışmalar dileriz
+eval	5	docs	KargoHız teslimat bildirim mesajları daha net bir dille yazıldı
+eval	5	chat	Ozan ile öğleden sonra açılış sayfası denemelerini inceleyeceğiz
+eval	5	chat	Yarın sabah toplantıdan önce kahvemi alıp sakin bir başlangıç yapacağım
+eval	5	docs	VitrinPro ana vitrinindeki koleksiyon sırası yenilendi
+eval	5	email	Barış ve İrem adına tedarikçi davet mektubunu ilettim
+eval	5	docs	SepetAkış kupon doğrulama hızı yoğun trafikte bile stabil kaldı

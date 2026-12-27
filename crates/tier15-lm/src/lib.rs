@@ -9,12 +9,19 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod gguf;
+pub mod memory;
 pub mod model;
 mod pool;
 pub mod rag;
+#[doc(hidden)]
+pub mod test_support;
 pub mod tokenizer;
 
 pub use gguf::{GgmlDtype, GgufError, GgufFile};
+pub use memory::{
+    sanitize_memory_word, MemoryCandidate, MemoryConfig, MemoryQueryResult, WordEntry, WordMemory,
+    WordMemorySnapshot, WordMemorySummaryItem, MEMORY_MIN_SESSIONS_FOR_PROMOTION,
+};
 pub use model::{Fitting, InferenceState, LlamaConfig, NextWords, Piece, Tier15Model};
 pub use rag::{cosine_similarity, EmbeddedRagNote, EmbeddedRagStore};
 pub use tokenizer::{pretokenize_llama3, BpeTokenizer, TokenMeta};
